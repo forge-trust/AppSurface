@@ -92,7 +92,8 @@ internal sealed class SupervisedKeycloakRunStager(
         WriteOwnerFile(WorkerBindings, prepared.WorkerBindingsBytes);
         WriteOwnerJson(PublicConfig, prepared.PublicDocument);
         if (postgres is not null)
-            postgres.Stage(prepared.Workloads.Single(item => item.Plan.Declaration.Name == postgres.Migration.Name).PrivateInputs);
+            postgres.Stage(prepared.Workloads.Single(item => item.Plan.Declaration.Name == postgres.Migration.Name).PrivateInputs,
+                prepared.Secrets);
         foreach (var (plan, inputs) in prepared.Workloads)
         {
             ct.ThrowIfCancellationRequested();

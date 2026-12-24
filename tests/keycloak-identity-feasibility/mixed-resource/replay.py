@@ -18,7 +18,8 @@ import time
 HERE = Path(__file__).resolve().parent
 OBSERVE = runpy.run_path(str(HERE.parent / 'managed-seed-readback.py'))['observe']
 BROWSER = HERE / 'host/bin/browser'
-HOST = HERE / 'host/bin/Release/net10.0/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.dll'
+HOST = HERE / 'host/bin/Release/net10.0/MixedHost.dll'
+INSTRUMENTED = HERE / 'host/bin/StopControl/net10.0/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.dll'
 ENDPOINT = 'unix://' + str(Path.home() / '.docker/run/docker.sock')
 
 
@@ -27,6 +28,9 @@ CONTROLS = {
     'timeout': ('ASKEYC032', 'DatabaseMigration'),
     'cancel': ('ASKEYC032', 'AppHost'),
     'seed-failure': ('ASKEYC031', 'RequiredSeed'),
+    'map-failure': ('ASKEYC031', 'RequiredSeed'),
+    'worker-drift': ('ASKEYC031', 'DatabaseMigration'),
+    'seed-drift': ('ASKEYC031', 'RequiredSeed'),
 }
 
 
@@ -56,6 +60,25 @@ def wait_for(child, path, seconds=180):
         time.sleep(.1)
 
 
+def checkpoint(child, state, name, owner):
+    path = state / name
+    wait_for(child, path)
+    require(path.read_bytes() == owner.encode('ascii'), 'checkpoint belongs to another run')
+
+
+def release(state, name, unchanged):
+    path = state / name
+    pending = path.with_suffix('.pending')
+    with pending.open('xb') as stream:
+        stream.write(b'unchanged' if unchanged else b'drift')
+    pending.rename(path)
+
+
+def require_absent(owner, role):
+    name = f'appsurface-owned-{owner}-{role}'
+    require(not docker('ps', '-aq', '--filter', f'name=^/{name}$'), f'unexpected {role} launch')
+
+
 class Proof:
     def __init__(self):
         self.root = Path(tempfile.mkdtemp(prefix='mixed-', dir=HERE / 'host/bin')).resolve()
@@ -69,17 +92,19 @@ class Proof:
         require(self.daemon and self.volume not in existing and self.volume + '-pg' not in existing,
                 'expected a fresh pair of fixture volumes')
         self.subject = None
+        self.creator = None
 
     def launch(self, name, recover=None):
         case = self.root / name
         case.mkdir()
         data = dict(Root=str(self.root), Case=str(case), Payload=str(HERE),
                     Volume=self.volume, KeycloakPort=self.keycloak, WebPort=self.web,
-                    Scenario=name, RecoverOwner=recover, **(self.secrets if recover is None else {}))
+                    Scenario=name, CreatorOwnerId=self.creator, RecoverOwner=recover, **(self.secrets if recover is None else {}))
         env = dict(os.environ, DOTNET_ENVIRONMENT='Testing', DOCKER_HOST=ENDPOINT,
                    ASPIRE_ALLOW_UNSECURED_TRANSPORT='true')
         with (case / 'host.log').open('wb') as log:
-            child = subprocess.Popen(['dotnet', HOST], cwd=case, env=env, stdin=subprocess.PIPE,
+            host = INSTRUMENTED if name in ('observed', 'uncertain') else HOST
+            child = subprocess.Popen(['dotnet', host], cwd=case, env=env, stdin=subprocess.PIPE,
                                      stdout=log, stderr=subprocess.STDOUT)
         child.stdin.write(json.dumps(data).encode())
         child.stdin.close()
@@ -95,10 +120,14 @@ class Proof:
                 'unexpected host result')
         require(result['StopSeconds'] < 30, 'shutdown exceeded the shared deadline')
         require(result['ActiveRetained'] == (code == 'ASKEYC034'), 'unexpected owner retention')
-        if (case / 'phase-migration-started').exists() and code != 'ASKEYC034':
-            run = self.root / 'runs' / result['OwnerId']
-            require((case / 'preclean').is_file() and not list(run.glob('private-*'))
-                    and not list((self.root / 'leases').glob('*/active.json')), 'stop before clean unverified')
+        run = self.root / 'runs' / result['OwnerId']
+        if case.name == 'observed':
+            require((case / 'preclean').is_file(), 'independent pre-clean inventory missing')
+        if (run / 'state/migration-entered').exists() and code != 'ASKEYC034':
+            require(not list(run.glob('private-*')) and not list((self.root / 'leases').glob('*/active.json'))
+                    and not docker('ps', '-aq', '--filter', 'volume=' + self.volume + '-pg')
+                    and not docker('ps', '-aq', '--filter', 'label=appsurface.run=' + result['OwnerId']),
+                    'incomplete cleanup after shutdown')
         return result
 
     def reject(self):
@@ -115,6 +144,8 @@ class Proof:
         for name, metadata in zip(names, observed):
             require(metadata['Name'] == name and metadata['Driver'] == 'local'
                     and self.volumes.setdefault(name, metadata) == metadata, 'volume changed')
+        expected = f'v1:{self.volume}:{self.volume}-pg:school_portal:{self.creator}'
+        require(observed[1]['Labels'].get('appsurface.postgres') == expected, 'unexpected database binding')
         (self.root / 'inventory.json').write_text(json.dumps(self.volumes))
 
     @contextmanager
@@ -154,7 +185,8 @@ class Proof:
         active, = (self.root / 'leases').glob('*/active.json')
         original = active.read_bytes()
         marker = json.loads(original)
-        require(marker['OwnerId'] == owner and marker['VolumeName'] == self.volume
+        require(marker['Schema'] == 5 and marker['Postgres']['Name'] == self.volume + '-pg'
+                and marker['OwnerId'] == owner and marker['VolumeName'] == self.volume
                 and (run / 'private-reader/password').is_file(), 'recovery owner mismatch')
         ids = [item['Id'] for item in marker['Containers']]
         deadline = time.monotonic() + 30
@@ -208,6 +240,7 @@ class Proof:
             self.check_private(json.dumps([settings['Cmd'], settings['Env'], container['Args']]))
         self.check_private((run / 'public/config.json').read_text())
         pg = inventory[-1]
+        require('POSTGRES_DB=school_portal' in pg['Config']['Env'], 'wrong application database')
         require(not pg['HostConfig']['PortBindings'] and pg['State']['Health']['Status'] == 'healthy',
                 'database is exposed or unhealthy')
         require(docker('exec', pg['Id'], 'sh', '-c', 'pg_isready -h 127.0.0.1 > /dev/null; echo $?') == '2',
@@ -223,6 +256,7 @@ class Proof:
             if role == 'identity-seed':
                 require('/var/run/postgresql' not in mounts, 'identity seed received database socket')
             else:
+                require('PGDATABASE=school_portal' in item['Config']['Env'], 'wrong database consumer')
                 sock = mounts['/var/run/postgresql']
                 require(sock['Name'] == 'mixed-socket-' + owner and not sock['RW'], 'wrong socket grant')
             if role == 'real-web':
@@ -235,45 +269,51 @@ class Proof:
     def exercise(self, name, engine=None):
         child, case = self.launch(name)
         try:
-            wait_for(child, case / 'phase-worker-completed')
+            wait_for(child, case / 'owner')
             owner = (case / 'owner').read_text()
             require(re.fullmatch('[0-9a-f]{32}', owner), 'invalid owner')
             run = self.root / 'runs' / owner
-            certificate = run / 'public/server.crt'
+            state = run / 'state'
+            checkpoint(child, state, 'migration-entered', owner)
+            self.creator = self.creator or owner
             self.inventory(owner)
+            certificate = run / 'public/server.crt'
+            require(json.loads((state / 'worker-result.json').read_text())['result']['Ready'] is True,
+                    'missing realm readiness')
+            require_absent(owner, 'identity-seed')
             before = OBSERVE(self.keycloak, certificate, self.secrets['Admin'])
             require(before['client']['publicClient'] is False, 'client must be confidential')
-            require(not (case / 'phase-migration-intent').exists(), 'early migration')
-            (case / 'worker-completed.release').touch()
-            wait_for(child, case / 'phase-migration-started')
-            require((case / 'phase-postgres-ready').exists(), 'migration bypassed database readiness')
-            if name in CONTROLS:
-                state = run / 'state'
-                if name in ('timeout', 'cancel'):
-                    wait_for(child, state / 'sql-wait', seconds=10)
+            release(state, 'worker-read.release', name != 'worker-drift')
+            if name in ('timeout', 'cancel'):
+                wait_for(child, state / 'sql-wait', seconds=10)
                 if name == 'cancel':
                     child.terminate()
+            if name not in CONTROLS or name == 'seed-drift':
+                checkpoint(child, state, 'mapping-completed', owner)
+                checkpoint(child, state, 'migration-completed', owner)
+                after = OBSERVE(self.keycloak, certificate, self.secrets['Admin'], seed=True)
+                subject = after.pop('seed')['id']
+                require(before == after and subject and self.subject in (None, subject), 'managed drift or subject changed')
+                self.subject = subject
+                require_absent(owner, 'real-web')
+                release(state, 'seed-read.release', name != 'seed-drift')
+            if name in CONTROLS:
                 code, phase = CONTROLS[name]
                 self.finish(child, case, code)
                 require(f'First failure phase: {phase}.' in (case / 'host.log').read_text(), 'wrong failure phase')
-                require(not (case / 'phase-real-web-intent').exists(), 'web crossed failed gate')
+                require(not (case / 'phase-ready').exists(), 'web crossed failed gate')
                 if name == 'seed-failure':
                     receipt = json.loads((state / 'seed-result.json').read_text())
                     require(receipt['code'] == 'InjectedRequiredSeedFailure' and not receipt['createdOrPreserved']
                             and receipt['expectedRunId'] == owner, 'missing injected seed failure')
-                    require(not (case / 'phase-subject-map-intent').exists(), 'mapping crossed failed seed')
-                else:
-                    require(not (case / 'phase-identity-seed-intent').exists(), 'seed crossed failed gate')
+                    require(not (state / 'mapping-completed').exists(), 'mapping crossed failed seed')
+                elif name == 'map-failure':
+                    require((state / 'map-failed').is_file(), 'missing injected mapping failure')
+                elif name != 'seed-drift':
+                    require(not (state / 'seed-result.json').exists(), 'seed crossed failed gate')
                 if name == 'fail':
                     require((state / 'sql-failed').read_text() == '22012', 'missing injected SQL error')
                 return
-            wait_for(child, case / 'phase-seeds-completed')
-            after = OBSERVE(self.keycloak, certificate, self.secrets['Admin'], seed=True)
-            subject = after.pop('seed')['id']
-            require(before == after and subject and self.subject in (None, subject), 'managed drift or subject changed')
-            self.subject = subject
-            require(not (case / 'phase-real-web-intent').exists(), 'early web')
-            (case / 'seeds-completed.release').touch()
             wait_for(child, case / 'phase-ready')
             self.verify_public(run, owner)
             if name == 'loss':
@@ -282,7 +322,7 @@ class Proof:
                 require(child.wait(timeout=5) < 0, 'AppHost loss injection failed')
                 self.recover(owner, run)
                 return
-            if engine and name != 'uncertain':
+            if engine and name not in ('observed', 'uncertain'):
                 self.browser(case, run, subject, engine)
             child.terminate()
             self.finish(child, case, 'ASKEYC034' if name == 'uncertain' else 'Completed')
@@ -297,7 +337,7 @@ class Proof:
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('scenario', choices=['reject', 'fresh', 'restart', 'loss', 'uncertain', 'controls', 'all',
+    parser.add_argument('scenario', choices=['reject', 'fresh', 'restart', 'loss', 'uncertain', 'observed', 'controls', 'all',
                                              *CONTROLS])
     parser.add_argument('--engine', type=Path)
     args = parser.parse_args()
@@ -305,7 +345,7 @@ if __name__ == '__main__':
     if args.engine:
         shutil.copyfile(HERE.parent / 'supervised-browser.mjs', BROWSER / 'supervised-browser.mjs')
     groups = {'restart': ['fresh', 'restart'], 'controls': list(CONTROLS), 'loss': ['loss', 'recovered'],
-              'all': ['reject', 'fresh', 'restart', *CONTROLS, 'uncertain', 'loss', 'recovered']}
+              'all': ['reject', 'fresh', 'restart', *CONTROLS, 'observed', 'uncertain', 'loss', 'recovered']}
     for scenario in groups.get(args.scenario, [args.scenario]):
         if scenario == 'reject':
             proof.reject()

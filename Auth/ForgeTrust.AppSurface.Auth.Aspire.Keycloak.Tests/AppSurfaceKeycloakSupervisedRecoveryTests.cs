@@ -246,6 +246,10 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     [SupportedOSPlatform("macos")]
     [InlineData("verified")]
     [InlineData("verified-with-invalid-startup-settings")]
+    [InlineData("postgres-verified")]
+    [InlineData("postgres-attached")]
+    [InlineData("postgres-changed")]
+    [InlineData("postgres-socket")]
     [InlineData("changed-root")]
     [InlineData("foreign-attachment")]
     [InlineData("observer-nonzero")]
@@ -287,10 +291,19 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             var runPath = TestPathUtils.PathUnder(root, owner);
             Directory.CreateDirectory(runPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             using var process = Process.GetCurrentProcess();
-            var recordBytes = JsonSerializer.SerializeToUtf8Bytes(RecoveryMarkerFixture.Create(
+            var record = RecoveryMarkerFixture.Create(
                 owner, daemon, volume, runPath, process.Id,
                 process.StartTime.ToUniversalTime().Ticks - TimeSpan.TicksPerSecond,
-                mountpoint, new KeycloakVolumeIncarnation(1, 2, 3, 4, 5)));
+                mountpoint, new KeycloakVolumeIncarnation(1, 2, 3, 4, 5));
+            const string data = "school-portal-data";
+            var binding = $"v1:{volume}:{data}:school_portal:{owner}";
+            if (variant.StartsWith("postgres-", StringComparison.Ordinal))
+                record = record with
+                {
+                    Schema = 5,
+                    Postgres = new(data, "local", "local", "created", "/fixture/pg") { PostgresBinding = binding }
+                };
+            var recordBytes = JsonSerializer.SerializeToUtf8Bytes(record);
             // A fresh serialization loses this whitespace. Recovery must restore the bytes it read.
             byte[] original = [.. " \n"u8, .. recordBytes, .. "\n "u8];
             string activeMarkerPath;
@@ -312,6 +325,9 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                     return observedName is null ? string.Empty : containerId;
                 if (filter == "volume=" + volume)
                     Assert.Equal(original, File.ReadAllBytes(activeMarkerPath));
+                if (filter == "volume=" + data && variant == "postgres-attached"
+                    || filter == "volume=mixed-socket-" + owner && variant == "postgres-socket")
+                    return new string('b', 64);
                 return variant == "foreign-attachment" ? new string('b', 64) : string.Empty;
             }
             string Inspect()
@@ -362,7 +378,10 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 switch (args[0])
                 {
                     case "info": return Task.FromResult(daemon);
-                    case "volume" when args[1] == "ls": return Task.FromResult(volume);
+                    case "volume" when args[1] == "ls": return Task.FromResult(volume + "\n" + data);
+                    case "volume" when args is [_, "inspect", data]:
+                        return Task.FromResult(SyntheticDockerVolumeInspection.Serialize(data, "/fixture/pg",
+                            variant == "postgres-changed" ? "replacement" : "created", binding));
                     case "volume" when args[1] == "inspect":
                         var changed = variant == "changed-volume-during-observation" && ++inspectVolumeCount > 1;
                         return Task.FromResult(SyntheticDockerVolumeInspection.Serialize(
@@ -431,11 +450,13 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 Assert.Equal(new AppSurfaceKeycloakSupervisedRecoveryResult("RecoveryOnlyCompleted", false, true), result);
                 recovered = true;
             }
-            if (variant is "verified" or "verified-with-invalid-startup-settings") await Recover();
+            if (variant is "verified" or "verified-with-invalid-startup-settings" or "postgres-verified") await Recover();
             else if (variant == "cancelled-before-clear") await Assert.ThrowsAnyAsync<OperationCanceledException>(Recover);
             else await AssertRecoveryRejectedAsync(Recover, variant switch
             {
                 "changed-root" => "VolumeChanged",
+                "postgres-attached" or "postgres-changed" => "PostgresVolumeChangedOrAttached",
+                "postgres-socket" => "PostgresSocketAttached",
                 "marker-changed-before-clear" => "MarkerChanged",
                 "observer-remove-unacknowledged" => "InventoryUnavailable",
                 "observer-malformed-metadata" or "observer-missing-birth-nanoseconds" or "observer-duplicate-inode" => "MalformedMetadata",
@@ -443,7 +464,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 _ => "StoppedInventoryUnverified"
             });
 
-            Assert.Equal(variant is "verified" or "verified-with-invalid-startup-settings", recovered);
+            Assert.Equal(variant is "verified" or "verified-with-invalid-startup-settings" or "postgres-verified", recovered);
             Assert.Single(actions, verb => verb == "create");
             Assert.Single(actions, verb => verb == "start");
             if (variant is "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero")
@@ -506,6 +527,8 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
         bool OwnerFenceEstablished,
         bool LaunchUncertain)
     {
+        public SupervisedVolume? Postgres { get; init; }
+
         internal static RecoveryMarkerFixture Create(
             string ownerId,
             string daemonId,

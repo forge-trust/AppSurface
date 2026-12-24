@@ -5,7 +5,7 @@ using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakOwners
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
-/// <summary>Internal mixed-resource experiment for one DCP session container and three socket consumers.</summary>
+/// <summary>One pinned DCP session container and three supervised Unix socket consumers.</summary>
 /// <remarks>
 /// DCP owns PostgreSQL. The supervisor never adopts its process or data volume. Only the migration,
 /// application mapping and web workloads receive the owner-specific Unix socket. The diagnostic
@@ -13,11 +13,15 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// </remarks>
 internal sealed class SupervisedPostgresDependency
 {
+    internal const string ResourceName = "app-postgres";
+    internal const string VolumeLabel = "appsurface.postgres";
     internal const string Digest = "a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811";
     internal const string ReaderTarget = "/proof/database";
     private const string Socket = "/var/run/postgresql";
     private readonly string _socketVolume;
-    private readonly string _dataVolume;
+    private readonly AppSurfaceKeycloakPostgresVolume _dataVolume;
+    private readonly string _binding;
+    private SupervisedVolume? _existing;
     private readonly string _name;
     private readonly string _bootstrap;
     private readonly string _reader;
@@ -26,38 +30,28 @@ internal sealed class SupervisedPostgresDependency
     private readonly IResourceAnnotation[] _launch;
     private string? _id;
 
-    /// <summary>Requires the same two distinct secret bindings for both database steps, without resolving them.</summary>
-    internal static bool HasDatabaseBindings(AppSurfaceKeycloakSupervisedWorkload migration,
-        AppSurfaceKeycloakSupervisedWorkload mapping)
-    {
-        var inputs = migration.PrivateInputs;
-        return inputs.Count == 2 && mapping.PrivateInputs.Count == 2
-            && inputs.TryGetValue("DatabasePassword", out var database)
-            && inputs.TryGetValue("ReaderPassword", out var reader)
-            && database.Resource.Secret && reader.Resource.Secret && database.Resource != reader.Resource
-            && inputs.All(pair => mapping.PrivateInputs.TryGetValue(pair.Key, out var value)
-                && value.Resource == pair.Value.Resource);
-    }
-
     /// <summary>Registers a session-only server without a TCP listener, an Aspire endpoint or a projected connection string.</summary>
     internal SupervisedPostgresDependency(IDistributedApplicationBuilder builder, string ownerId, string directory,
-        string volume, IResourceBuilder<ExecutableResource> migration, ExecutableResource mapping, ExecutableResource web)
+        string keycloakVolume, string database, AppSurfaceKeycloakPostgresVolume volume,
+        IResourceBuilder<ExecutableResource> migration, ExecutableResource mapping, ExecutableResource web)
     {
         Migration = migration.Resource;
         _mapping = mapping;
         _web = web;
         _name = "mixed-pg-" + ownerId;
-        _socketVolume = "mixed-socket-" + ownerId;
-        _dataVolume = volume + "-pg";
+        _socketVolume = SocketVolume(ownerId);
+        _dataVolume = volume;
+        _binding = Binding(keycloakVolume, volume.Name, database, volume.CreatorOwnerId ?? ownerId);
         _bootstrap = PathUtils.PathUnder(directory, "private-postgres", "bootstrap");
         _reader = PathUtils.PathUnder(directory, "private-reader");
-        var postgres = builder.AddContainer("app-postgres", "postgres", "16.16")
+        var postgres = builder.AddContainer(ResourceName, "postgres", "16.16")
             .WithImageSHA256(Digest)
             .WithImagePullPolicy(ImagePullPolicy.Never)
             .WithContainerName(_name)
-            .WithVolume(_dataVolume, "/var/lib/postgresql/data")
+            .WithVolume(volume.Name, "/var/lib/postgresql/data")
             .WithVolume(_socketVolume, Socket)
             .WithBindMount(_bootstrap, "/run/secrets/bootstrap", isReadOnly: true)
+            .WithEnvironment("POSTGRES_DB", database)
             .WithEnvironment("POSTGRES_PASSWORD_FILE", "/run/secrets/bootstrap")
             .WithEnvironment("POSTGRES_INITDB_ARGS", "--auth-local=scram-sha-256")
             .WithArgs("-c", "listen_addresses=")
@@ -66,6 +60,16 @@ internal sealed class SupervisedPostgresDependency
         Resource = postgres.Resource;
         migration.WaitFor(postgres);
         _launch = LaunchAnnotations().ToArray();
+    }
+
+    /// <summary>Derives the per-run socket name used for launch and independent stopped-state checks.</summary>
+    internal static string SocketVolume(string ownerId) => "mixed-socket-" + ownerId;
+
+    /// <summary>Prevents either persistent volume from becoming the shared socket mount.</summary>
+    internal static bool DistinctVolumes(string? keycloak, string data, string ownerId)
+    {
+        var socket = SocketVolume(ownerId);
+        return keycloak is not null && keycloak != data && keycloak != socket && data != socket;
     }
 
     /// <summary>The exact DCP resource allowed alongside the supervised handles.</summary>
@@ -78,24 +82,62 @@ internal sealed class SupervisedPostgresDependency
         ContainerMountAnnotation or ContainerRuntimeArgsCallbackAnnotation or CommandLineArgsCallbackAnnotation
         or EnvironmentCallbackAnnotation or ContainerImagePullPolicyAnnotation or ContainerNameAnnotation);
 
-    /// <summary>Refuses a conflicting server, external endpoint, or data already in use before launch.</summary>
-    internal async Task PreflightAsync(SupervisedDocker docker, CancellationToken ct)
+    /// <summary>Rejects launch mutations before contacting Docker or acquiring a lease.</summary>
+    internal void ValidateLaunch()
     {
         if (Resource.Entrypoint is not null
             || Resource.Annotations.Any(a => a is EndpointAnnotation or WaitAnnotation or ExplicitStartupAnnotation or ContainerLifetimeAnnotation)
             || Resource.Annotations.OfType<ContainerImageAnnotation>().Single() is not { Image: "postgres", SHA256: Digest, Registry: null }
             || !LaunchAnnotations().SequenceEqual(_launch, ReferenceEqualityComparer.Instance)
             || Resource.Annotations.OfType<ContainerNameAnnotation>().Single().Name != _name
-            || (await docker.AttachmentsAsync(_dataVolume, ct)).Length != 0
-            || await docker.VolumeAsync(_socketVolume, ct) is not null)
+            || Resource.Annotations.OfType<ContainerImagePullPolicyAnnotation>().Single().ImagePullPolicy != ImagePullPolicy.Never)
             throw new InvalidOperationException();
     }
 
+    /// <summary>Requires a fresh socket and an absent or explicitly bound, detached data volume under the Keycloak lease.</summary>
+    internal async Task PreflightAsync(SupervisedDocker docker, CancellationToken ct)
+    {
+        _existing = await docker.VolumeAsync(_dataVolume.Name, ct);
+        if ((_dataVolume.CreatorOwnerId is null ? _existing is not null : _existing?.PostgresBinding != _binding)
+            || (await docker.AttachmentsAsync(_dataVolume.Name, ct)).Length != 0
+            || await docker.VolumeAsync(_socketVolume, ct) is not null)
+            throw new InvalidOperationException();
+        _ = await docker.ImageIdAsync("postgres:16.16@sha256:" + Digest, ct);
+    }
+
+    /// <summary>Creates only after reservation, then checks the exact binding even if Docker returned an existing volume.</summary>
+    internal async Task<SupervisedVolume> PrepareVolumeAsync(SupervisedDocker docker, IReadOnlyList<string> secrets, CancellationToken ct)
+    {
+        if (SupervisedKeycloakCredentialGuard.ContainsResolvedSecret(secrets, [_binding])) throw new InvalidOperationException();
+        if (_dataVolume.CreatorOwnerId is null)
+            await docker.RunAsync(ct, "volume", "create", "--label", VolumeLabel + "=" + _binding, _dataVolume.Name);
+        var current = await docker.VolumeAsync(_dataVolume.Name, ct);
+        if (current?.PostgresBinding != _binding || _existing is not null && current != _existing
+            || (await docker.AttachmentsAsync(_dataVolume.Name, ct)).Length != 0)
+            throw new InvalidOperationException();
+        return current;
+    }
+
+    // Docker names and accepted database identifiers exclude the separator.
+    private static string Binding(string keycloak, string volume, string database, string creator) =>
+        $"v1:{keycloak}:{volume}:{database}:{creator}";
+
+    /// <summary>Checks all recorded data-volume fields before allowing the stopped-state inventory to run.</summary>
+    internal static bool ValidVolume(SupervisedVolume volume, string? keycloak, string ownerId) =>
+        volume is { Driver: "local", Scope: "local" } && SupervisedDocker.IsSupportedVolumeName(volume.Name)
+        && DistinctVolumes(keycloak, volume.Name, ownerId) && !string.IsNullOrWhiteSpace(volume.CreatedAt)
+        && SupervisedDockerInspectDecoder.IsValidMountpoint(volume.Mountpoint)
+        && volume.PostgresBinding?.Split(':') is ["v1", var boundKeycloak, var name, var database, var creator]
+        && boundKeycloak == keycloak && name == volume.Name && AppSurfaceKeycloakSupervisedPostgres.ValidDatabaseName(database)
+        && ForgeTrust.AppSurface.Auth.Keycloak.KeycloakWorkerProtocol.IsOwnerId(creator);
+
     /// <summary>Stages the same screened migration bindings under the lease. Web only receives the reader file.</summary>
-    internal void Stage(IReadOnlyDictionary<string, string> inputs)
+    internal void Stage(IReadOnlyDictionary<string, string> inputs, IReadOnlyList<string> secrets)
     {
         if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException();
-        if (inputs["DatabasePassword"] == inputs["ReaderPassword"]) throw new InvalidOperationException();
+        // The stager resolves each parameter once. Different parameters can still return the same value.
+        if (inputs.Values.Any(password => secrets.Count(value => value == password) != 1))
+            throw new InvalidOperationException();
         Directory.CreateDirectory(Path.GetDirectoryName(_bootstrap)!, QualifiedLeaseDirectory.PrivateDirectoryMode);
         Directory.CreateDirectory(_reader, QualifiedLeaseDirectory.PrivateDirectoryMode);
         File.WriteAllText(_bootstrap, inputs["DatabasePassword"]);
@@ -130,7 +172,7 @@ internal sealed class SupervisedPostgresDependency
     /// <summary>Requires one exact data-volume attachment and checks its Docker health under the startup token.</summary>
     internal async Task WaitForPostmasterAsync(SupervisedDocker docker, CancellationToken token)
     {
-        _id = (await docker.AttachmentsAsync(_dataVolume, token)).Single();
+        _id = (await docker.AttachmentsAsync(_dataVolume.Name, token)).Single();
         while (await StatusAsync(docker, token) == "starting") await Task.Delay(200, token);
     }
 
@@ -148,11 +190,5 @@ internal sealed class SupervisedPostgresDependency
         if (fields is not [var id, var name, "true", "0", "starting" or "healthy"] || id != _id || name != "/" + _name)
             throw new InvalidOperationException();
         return fields[4];
-    }
-
-    /// <summary>Checks DCP detached the database before cleanup, under the supervisor's existing stop token.</summary>
-    internal async Task VerifyDetachedAsync(SupervisedDocker docker, CancellationToken ct)
-    {
-        if ((await docker.AttachmentsAsync(_dataVolume, ct)).Length != 0) throw new InvalidOperationException();
     }
 }

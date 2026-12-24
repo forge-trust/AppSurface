@@ -52,8 +52,13 @@ internal sealed class SupervisedKeycloakOwnership(
     /// <exception cref="QualifiedOwnershipFailure">The lease cannot create a new marker, including when one already exists.</exception>
     internal void Reserve() => lease.WriteNewActive(JsonSerializer.SerializeToUtf8Bytes(Active));
 
-    /// <summary>Records that the owned runtime and its inputs have been staged.</summary>
-    internal void MarkStagingComplete() => ReplaceMarker(Active with { StagingComplete = true });
+    /// <summary>Records staged inputs and any qualified database identity before DCP can launch.</summary>
+    internal void MarkStagingComplete(SupervisedVolume? postgres) => ReplaceMarker(Active with
+    {
+        StagingComplete = true,
+        Schema = postgres is null ? Active.Schema : ActiveRecord.PostgresSchemaVersion,
+        Postgres = postgres
+    });
 
     /// <summary>Records the owner fence after the anchor acknowledges the connection.</summary>
     internal void MarkOwnerFenceEstablished() => ReplaceMarker(Active with { OwnerFenceEstablished = true });
@@ -159,7 +164,7 @@ internal sealed class SupervisedKeycloakOwnership(
         var intentIndex = owner.Containers.Length;
         ReplaceMarker(owner with
         {
-            Schema = launch.BrandedImage is null ? owner.Schema : ActiveRecord.BrandedSchemaVersion,
+            Schema = launch.BrandedImage is null || owner.Postgres is not null ? owner.Schema : ActiveRecord.BrandedSchemaVersion,
             Containers = [.. owner.Containers, intent]
         });
         await ObserveWorkloadAsync(profile, role + "-intent", ct);
@@ -311,6 +316,20 @@ internal sealed class SupervisedKeycloakOwnership(
                 .Select(c => c.Id).ToHashSet();
             if ((await docker.AttachmentsAsync(owner.VolumeName, ct)).Any(id => !allowed.Contains(id))) throw UnverifiedInventory();
         }
+    }
+
+    /// <summary>After Aspire stop, require the original detached database and only recorded socket consumers.</summary>
+    /// <remarks>DCP owns the server. Never stop or remove an attachment here, including during recovery.</remarks>
+    internal async Task VerifyPostgresDetachedAsync(CancellationToken ct)
+    {
+        if (Active.Postgres is not { } database) return;
+        if (await docker.VolumeAsync(database.Name, ct) != database
+            || (await docker.AttachmentsAsync(database.Name, ct)).Length != 0)
+            throw new QualifiedOwnershipFailure("PostgresVolumeChangedOrAttached");
+        var socket = SupervisedPostgresDependency.SocketVolume(Active.OwnerId);
+        var consumers = Active.Containers.Where(c => c.Mounts.Any(m => m.Volume && m.Source == socket));
+        if ((await docker.AttachmentsAsync(socket, ct)).Except(consumers.Select(c => c.Id)).Any())
+            throw new QualifiedOwnershipFailure("PostgresSocketAttached");
     }
 
     /// <summary>Removes only exact owned containers after reverifying stopped state, in reverse launch order.</summary>
@@ -465,6 +484,7 @@ internal sealed class SupervisedKeycloakOwnership(
             var verifier = new SupervisedKeycloakOwnership(docker, runtimeImage, _lease, Owner);
             await verifier.VerifyStoppedCoreAsync(deadline.Token, this);
             if (beforeClear is not null) await beforeClear(deadline.Token);
+            await verifier.VerifyPostgresDetachedAsync(deadline.Token);
             _lease.ClearActive(deadline, _bytes);
         }
 
@@ -499,6 +519,13 @@ internal sealed class SupervisedKeycloakOwnership(
         /// <summary>Only branded intents require schema 4. Older recovery readers must refuse them.</summary>
         internal const int BrandedSchemaVersion = 4;
 
+        /// <summary>Schema 5 requires a database binding in addition to any branded launch evidence.</summary>
+        internal const int PostgresSchemaVersion = 5;
+
+        /// <summary>Durable, nonsecret Docker volume identity. Earlier schemas must remain byte-compatible.</summary>
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public SupervisedVolume? Postgres { get; init; }
+
         /// <summary>The persisted role for the Aspire host process that owns the lease.</summary>
         internal const string AppHostRole = "apphost";
 
@@ -508,8 +535,9 @@ internal sealed class SupervisedKeycloakOwnership(
             !LaunchUncertain && Volume is not null && StagingComplete
             && OwnerProcess is { Role: AppHostRole, Pid: > 1, StartTimeUtcTicks: > 0 }
             && Containers is not null
-            && Schema == (Containers.Any(container => container?.BrandedLaunchDigest is not null)
-                ? BrandedSchemaVersion : SchemaVersion)
+            && (Postgres is null
+                ? Schema == (Containers.Any(container => container?.BrandedLaunchDigest is not null) ? BrandedSchemaVersion : SchemaVersion)
+                : Schema == PostgresSchemaVersion && SupervisedPostgresDependency.ValidVolume(Postgres, VolumeName, OwnerId))
             && Containers.All(container => container is { Mounts: not null, Ports: not null }
                 && new SupervisedKeycloakContainerProfile(container).HasValidRole
                 && (container.Role != AnchorRole || OwnerFenceEstablished));

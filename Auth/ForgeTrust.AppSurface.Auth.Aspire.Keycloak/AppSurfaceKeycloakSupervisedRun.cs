@@ -220,22 +220,54 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     /// <exception cref="AppSurfaceKeycloakException">The workload is invalid or its name is already in use or reserved for the package.</exception>
     public IResourceBuilder<ExecutableResource> WithWeb(AppSurfaceKeycloakSupervisedWorkload workload) => AddWorkload(workload, web: true);
 
-    /// <summary>Opts the friend fixture into one host-owned PostgreSQL dependency after registering all four workloads.</summary>
-    /// <remarks>The order is migration, identity seed, database mapping and web. No extra workload or arbitrary host handle is accepted.</remarks>
-    internal void ComposePostgres()
+    /// <summary>Registers one Aspire-owned PostgreSQL session and the complete confidential application sequence.</summary>
+    /// <param name="postgres">The dedicated database, separate credentials and four named portable workloads.</param>
+    /// <returns>This run. Call RunAsync with the app built from the same builder.</returns>
+    /// <remarks>
+    /// Use once instead of WithSeed and WithWeb. Requires an explicit persistent Keycloak volume.
+    /// The supervisor waits for the worker and database, then migration, identity seed and subject mapping
+    /// must each exit zero before web starts. Aspire stops the database under the shared shutdown deadline.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">The declaration is null.</exception>
+    /// <exception cref="AppSurfaceKeycloakException">The profile, credentials, workloads or registration order are invalid.</exception>
+    public AppSurfaceKeycloakSupervisedRun WithPostgres(AppSurfaceKeycloakSupervisedPostgres postgres)
     {
-        if (_sealed || _postgres is not null || _options.PersistentVolumeName is not { } volume
-            || _clientMode != KeycloakClientMode.Confidential
-            || _workloads is not [var migration, _, var mapping, { Plan.IsWeb: true } web]
-            || !SupervisedPostgresDependency.HasDatabaseBindings(migration.Plan.Declaration, mapping.Plan.Declaration))
-            throw InvalidRegistration("Invalid database composition.", "Register migration, identity seed, mapping and web in order.");
-        _postgres = new(_builder, OwnerId, RunDirectory, volume, migration.Handle, mapping.Handle.Resource, web.Handle.Resource);
+        ArgumentNullException.ThrowIfNull(postgres);
+        if (_sealed || _workloads.Count != 0 || _options.PersistentVolumeName is not { } volume
+            || _clientMode != KeycloakClientMode.Confidential)
+            throw InvalidRegistration("Invalid PostgreSQL composition.",
+                "Use WithPostgres once on a confidential supervised run with a named Keycloak volume and no other workloads.");
+
+        // Validate the entire group before adding the first completion handle.
+        var consumers = postgres.BindConsumers(_bindings, volume, OwnerId);
+        var migration = CreatePlan(consumers.Migration, web: false);
+        var seed = CreatePlan(postgres.IdentitySeed, web: false);
+        var mapping = CreatePlan(consumers.Mapping, web: false);
+        var web = CreatePlan(consumers.Web, web: true);
+        var names = _builder.Resources.Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!names.Add(SupervisedPostgresDependency.ResourceName)
+            || new[] { migration, seed, mapping, web }.Any(plan => !names.Add(plan.Declaration.Name)))
+            throw InvalidRegistration("Conflicting PostgreSQL resource names.",
+                "Use unique workload names and reserve app-postgres for the database.");
+
+        var migrationHandle = RegisterPlan(migration);
+        RegisterPlan(seed);
+        var mappingHandle = RegisterPlan(mapping);
+        var webHandle = RegisterPlan(web);
+        _postgres = new(_builder, OwnerId, RunDirectory, volume, postgres.DatabaseName, postgres.DataVolume,
+            migrationHandle, mappingHandle.Resource, webHandle.Resource);
+        return this;
     }
 
     private IResourceBuilder<ExecutableResource> AddWorkload(AppSurfaceKeycloakSupervisedWorkload workload, bool web)
     {
         ArgumentNullException.ThrowIfNull(workload);
         ValidateWorkloadRegistration(web);
+        return RegisterPlan(CreatePlan(workload, web));
+    }
+
+    private WorkloadPlan CreatePlan(AppSurfaceKeycloakSupervisedWorkload workload, bool web)
+    {
         ValidateWorkloadDefinition(workload);
         ValidateWorkloadInputs(workload, web);
         var snapshot = workload with
@@ -245,7 +277,11 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             Environment = workload.Environment.ToImmutableDictionary(),
             PrivateInputs = workload.PrivateInputs.ToImmutableDictionary()
         };
-        var plan = new WorkloadPlan(snapshot, web);
+        return new WorkloadPlan(snapshot, web);
+    }
+
+    private IResourceBuilder<ExecutableResource> RegisterPlan(WorkloadPlan plan)
+    {
         var handle = AddLifecycleHandle(plan.Declaration.Name);
         handle.WaitForCompletion(_workloads.LastOrDefault()?.Handle ?? RealmReady.Resource);
         _workloads.Add(new(plan, handle));
@@ -380,11 +416,11 @@ public sealed class AppSurfaceKeycloakSupervisedRun
     {
         var stop = deadline.Token;
         await ownership.VerifyStoppedAsync(stop);
-        if (_postgres is not null) await _postgres.VerifyDetachedAsync(_docker, stop);
+        await ownership.VerifyPostgresDetachedAsync(stop);
         if (InjectUnverifiedStop) throw new IOException();
         if (BeforeCleanObservation is not null) await BeforeCleanObservation(stop);
         await ownership.VerifyStoppedAsync(stop);
-        if (_postgres is not null) await _postgres.VerifyDetachedAsync(_docker, stop);
+        await ownership.VerifyPostgresDetachedAsync(stop);
         await ownership.RemoveStoppedAsync(stop);
         deadline.ThrowIfExpired();
         if (_stager.HasVerifiedRunDirectoryForCleanup())
@@ -407,10 +443,15 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         foreach (var item in _workloads) allowed.Add(item.Handle.Resource);
         if (_postgres is not null)
         {
-            if (!_builder.Resources.Contains(_postgres.Resource)) throw ForSupervisedExecution(OwnershipUnavailable);
+            _postgres.ValidateLaunch();
+            if (allowed.Any(resource => !_builder.Resources.Contains(resource)
+                    || resource.Annotations.OfType<ExplicitStartupAnnotation>().Count() != 1)
+                || !_builder.Resources.Contains(_postgres.Resource))
+                throw ForSupervisedExecution(OwnershipUnavailable);
             allowed.Add(_postgres.Resource);
         }
-        if (_builder.Resources.Any(r => (r is ContainerResource or ExecutableResource or ProjectResource) && !allowed.Contains(r)))
+        if (_builder.Resources.Any(r => !allowed.Contains(r) && r is not ParameterResource
+            && (_postgres is not null || r is ContainerResource or ExecutableResource or ProjectResource)))
             throw ForSupervisedExecution(OwnershipUnavailable);
         if (_workloads.Count == 0 || _workloads.All(w => w.Plan.IsWeb) || _workloads.Count(w => w.Plan.IsWeb) != 1)
             throw ForSupervisedExecution(OwnershipUnavailable);
@@ -425,6 +466,8 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             .Where(m => m.Target == ServerDataDirectory).ToArray();
         if (mounts.Length > 1) throw ForSupervisedExecution(OwnershipUnavailable);
         var volume = mounts.SingleOrDefault()?.Source;
+        if (_postgres is not null && volume != _options.PersistentVolumeName)
+            throw ForSupervisedExecution(OwnershipUnavailable);
         // The legacy boolean can only reuse the exact volume resolved by Aspire. Reject a missing name
         // before writing an owner record, staging a run, or resolving a typed parameter.
         var legacyNamedVolume = _options.UsePersistentDataVolume && _options.PersistentVolumeName is null;
@@ -435,6 +478,7 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         if (_postgres is not null) await _postgres.PreflightAsync(_docker, ct);
         var existing = volume is not null ? await _docker.VolumeAsync(volume, ct) : null;
         if (legacyNamedVolume && existing is null) throw LegacyVolumeUnavailable();
+        if (existing?.PostgresBinding is not null) throw ForSupervisedExecution(OwnershipUnavailable);
         _execution.BrandedImage?.VerifyVolume(daemon, existing);
         using var self = Process.GetCurrentProcess();
         var active = ActiveRecord.CreateReservation(
@@ -456,7 +500,8 @@ public sealed class AppSurfaceKeycloakSupervisedRun
             _bindings, _workloads.Select(item => item.Plan), publicConfiguration, _useHistoricalServerUser,
             LifecycleObservation is { } observe ? token => observe("public-input-rejected", token) : null, _postgres, ct);
         ct.ThrowIfCancellationRequested();
-        ownership.MarkStagingComplete();
+        var database = _postgres is null ? null : await _postgres.PrepareVolumeAsync(_docker, _privateValues, ct);
+        ownership.MarkStagingComplete(database);
         await ObserveLifecycleAsync("staged", ct);
     }
 
