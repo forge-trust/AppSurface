@@ -180,9 +180,9 @@ public sealed class PostgreSqlMixedVersionCompatibilityTests
             .WithDatabase(DatabaseName)
             .WithUsername(MigrationUser)
             .WithPassword(migrationPassword)
-            .WithResourceMapping(ReadPinnedHistoricalRoleRecipe(repositoryRoot), Preview8ContainerRoleRecipePath)
-            .WithResourceMapping(ReadPinnedSchema11RoleRecipe(repositoryRoot), Schema11ContainerRoleRecipePath)
-            .WithResourceMapping(File.ReadAllBytes(currentRoleRecipePath), CurrentContainerRoleRecipePath)
+            .WithResourceMapping(ReadPinnedHistoricalRoleRecipe(repositoryRoot), FilePath.Of(Preview8ContainerRoleRecipePath))
+            .WithResourceMapping(ReadPinnedSchema11RoleRecipe(repositoryRoot), FilePath.Of(Schema11ContainerRoleRecipePath))
+            .WithResourceMapping(File.ReadAllBytes(currentRoleRecipePath), FilePath.Of(CurrentContainerRoleRecipePath))
             .WithCleanUp(true)
             .Build();
         await container.StartAsync();
