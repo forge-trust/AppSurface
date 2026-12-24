@@ -129,6 +129,39 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
         _parent.VerifyArtifactBinding();
     }
 
+    /// <summary>Creates a top-level local file exclusively under the retained output, or writes to managed scratch.</summary>
+    internal static async Task WriteFileAsync(LocalEvidenceOutputClaim? claim, string path, byte[] bytes, CancellationToken token)
+    {
+        if (claim is null)
+        {
+            await File.WriteAllBytesAsync(path, bytes, token);
+            return;
+        }
+
+        claim.VerifyIdentity();
+        await WriteNewAsync(claim._directory, Path.GetFileName(path), bytes, token);
+        claim.VerifyIdentity();
+    }
+
+    /// <summary>Creates a fresh plan or proof directory and writes the initial files through its retained handle.</summary>
+    internal async Task WritePlanAsync(string childName, byte[] plan, string selection, string summary, CancellationToken token)
+    {
+        VerifyIdentity();
+        using var child = _directory.CreateArtifactDirectory(childName);
+        await WriteNewAsync(child, RepositoryEvidenceOutputLayout.PlanFileName, plan, token);
+        await WriteNewAsync(child, RepositoryEvidenceOutputLayout.SelectionFileName, System.Text.Encoding.UTF8.GetBytes(selection), token);
+        await WriteNewAsync(child, RepositoryEvidenceOutputLayout.SummaryFileName, System.Text.Encoding.UTF8.GetBytes(summary), token);
+        child.VerifyArtifactBinding();
+        VerifyIdentity();
+    }
+
+    private static async Task WriteNewAsync(CoverageRunOutputLease directory, string name, byte[] bytes, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await using var stream = directory.OpenArtifactFile(name, createNew: true);
+        await stream.WriteAsync(bytes, token);
+    }
+
     /// <summary>Appends a diagnostic only to an existing regular summary within the claimed proof directory.</summary>
     /// <param name="note">The completed claim or verification failure to report.</param>
     /// <remarks>Never recreate a missing file or follow a replacement path after a failed ownership check.</remarks>

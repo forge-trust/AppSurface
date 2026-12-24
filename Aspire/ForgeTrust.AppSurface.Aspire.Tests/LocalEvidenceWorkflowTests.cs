@@ -1867,6 +1867,27 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Contains("Claim: `NoEvidenceRequired`", summary, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("changed-paths.json")]
+    [InlineData("source-state.json")]
+    [InlineData("evidence-summary.md")]
+    public async Task LocalPlan_PreservesFilesAddedAfterTheOutputClaim(string name)
+    {
+        var fixture = await CreateFixtureAsync();
+        var options = Options(fixture, planOnly: true);
+        var file = TestPathUtils.PathUnder(options.Output!, name);
+        var workflow = new LocalEvidenceWorkflow();
+
+        await Assert.ThrowsAnyAsync<IOException>(() => CaptureConsoleOutputAsync(
+            () => workflow.RunAsync(options, CancellationToken.None), line =>
+            {
+                if (line == "Local evidence output: " + options.Output)
+                    File.WriteAllText(file, "caller data");
+            }));
+
+        Assert.Equal("caller data", await File.ReadAllTextAsync(file));
+    }
+
     [Fact]
     public async Task LocalPlan_UsesThePolicySnapshotCapturedBeforeOutputAnnouncement()
     {

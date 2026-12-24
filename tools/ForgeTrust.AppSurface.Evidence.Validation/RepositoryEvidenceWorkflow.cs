@@ -190,9 +190,11 @@ internal static class RepositoryEvidenceWorkflow
     /// <summary>Runs one explicit repository planning, execution, or gate operation; incomplete evidence returns nonzero.</summary>
     /// <param name="request">Typed operation and trusted plan inputs.</param>
     /// <param name="cancellationToken">Cancels execution and artifact verification.</param>
-    internal static async Task<int> RunAsync(RepositoryEvidenceRequest request, CancellationToken cancellationToken)
+    /// <param name="planClaim">Retained explicit output used when planning a local validation.</param>
+    internal static async Task<int> RunAsync(RepositoryEvidenceRequest request, CancellationToken cancellationToken,
+        LocalEvidenceOutputClaim? planClaim = null)
     {
-        await RunCoreAsync(request, cancellationToken, localExecution: null);
+        await RunCoreAsync(request, cancellationToken, localExecution: null, planClaim);
         return 0;
     }
 
@@ -212,7 +214,7 @@ internal static class RepositoryEvidenceWorkflow
     }
 
     private static async Task<EvidenceManifest?> RunCoreAsync(RepositoryEvidenceRequest request,
-        CancellationToken cancellationToken, LocalExecutionContext? localExecution)
+        CancellationToken cancellationToken, LocalExecutionContext? localExecution, LocalEvidenceOutputClaim? planClaim = null)
     {
         request.Validate();
         var operation = request.Operation;
@@ -277,14 +279,23 @@ internal static class RepositoryEvidenceWorkflow
             };
         }
 
-        managedRun?.OutputClaim?.VerifyIdentity();
-        Directory.CreateDirectory(output);
-        await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanFileName),
-            EvidenceCanonicalJson.Serialize(plan), cancellationToken);
-        await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SelectionFileName),
-            coverageRoute.SerializeSelection(plan), cancellationToken);
         var summaryPath = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
-        await File.WriteAllTextAsync(summaryPath, Summary(plan), cancellationToken);
+        var planBytes = EvidenceCanonicalJson.Serialize(plan);
+        var selection = coverageRoute.SerializeSelection(plan);
+        var summary = Summary(plan);
+        if ((planClaim ?? managedRun?.OutputClaim) is { } claim)
+        {
+            var childName = operation == RepositoryEvidenceOperation.Plan
+                ? RepositoryEvidenceOutputLayout.PlanDirectoryName : RepositoryEvidenceOutputLayout.ProofDirectoryName;
+            await claim.WritePlanAsync(childName, planBytes, selection, summary, cancellationToken);
+        }
+        else
+        {
+            Directory.CreateDirectory(output);
+            await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanFileName), planBytes, cancellationToken);
+            await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SelectionFileName), selection, cancellationToken);
+            await File.WriteAllTextAsync(summaryPath, summary, cancellationToken);
+        }
         if (operation == RepositoryEvidenceOperation.Plan) return null;
 
         var runner = new EvidenceCommandRunner();

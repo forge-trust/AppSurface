@@ -124,15 +124,16 @@ internal sealed class LocalEvidenceWorkflow
         else Directory.CreateDirectory(output);
         var paths = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ChangedPathsFileName);
         var pathsBytes = EvidenceCanonicalJson.Serialize(changes.Paths);
-        await File.WriteAllBytesAsync(paths, pathsBytes, cancellationToken);
+        var claim = managedRun.OutputClaim;
+        await LocalEvidenceOutputClaim.WriteFileAsync(claim, paths, pathsBytes, cancellationToken);
         var sourceStateBytes = JsonSerializer.SerializeToUtf8Bytes(changes, Program.JsonOptions);
-        await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SourceStateFileName),
+        await LocalEvidenceOutputClaim.WriteFileAsync(claim, PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SourceStateFileName),
             sourceStateBytes, cancellationToken);
         if (changes.Paths.Count == 0)
         {
             ValidationConsole.Out.WriteLine("No local changes relative to the selected base; no evidence collected.");
-            await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName),
-                "No changed paths. No evidence claim was produced.\n", cancellationToken);
+            await LocalEvidenceOutputClaim.WriteFileAsync(claim, PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName),
+                "No changed paths. No evidence claim was produced.\n"u8.ToArray(), cancellationToken);
             return LocalEvidenceOutput.RunOutcome.NoChanges;
         }
 
@@ -142,7 +143,7 @@ internal sealed class LocalEvidenceWorkflow
         localPolicy = localPolicy with { Id = localPolicy.Id + "-local-" + changes.SourceDigest };
         var resolvedPolicy = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.LocalPolicyFileName);
         var policyBytes = EvidenceCanonicalJson.Serialize(localPolicy);
-        await File.WriteAllBytesAsync(resolvedPolicy, policyBytes, cancellationToken);
+        await LocalEvidenceOutputClaim.WriteFileAsync(claim, resolvedPolicy, policyBytes, cancellationToken);
         var replayInputs = new LocalEvidenceArchive.ReplayInputs(
             LocalEvidenceArchive.ArchiveEntry.Snapshot(pathsBytes),
             LocalEvidenceArchive.ArchiveEntry.Snapshot(sourceStateBytes),
@@ -154,7 +155,7 @@ internal sealed class LocalEvidenceWorkflow
             Output = planDirectory,
             Scope = request.Scope,
             FullCoverage = request.FullCoverage,
-        }, cancellationToken);
+        }, cancellationToken, claim);
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
         var planBytes = await File.ReadAllBytesAsync(planPath, cancellationToken);
         var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(planBytes);
@@ -213,7 +214,7 @@ internal sealed class LocalEvidenceWorkflow
             if (RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
             {
                 var patch = PathUtils.PathUnder(output, "changed.patch");
-                await git.WriteLocalPatchAsync(repository, changes.BaseCommit, changes.Paths, patch, cancellationToken);
+                await git.WriteLocalPatchAsync(repository, changes.BaseCommit, changes.Paths, patch, cancellationToken, claim);
                 run = run with { DiffFile = patch };
             }
             if (RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile))
@@ -314,7 +315,8 @@ internal sealed class LocalEvidenceWorkflow
         execution.ManagedRun.RecordPhase("packing", commandPending: true);
         var result = await execution.ManagedRun.Settlement.Track(_command)(pack, cancellationToken);
         execution.ManagedRun.RecordPhase("packed");
-        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "package-build.log"), result.StandardOutput + "\n" + result.StandardError, cancellationToken);
+        await LocalEvidenceOutputClaim.WriteFileAsync(execution.ManagedRun.OutputClaim, PathUtils.PathUnder(output, "package-build.log"),
+            System.Text.Encoding.UTF8.GetBytes(result.StandardOutput + "\n" + result.StandardError), cancellationToken);
         ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
         await execution.VerifySourceAsync(cancellationToken);
         return (package, version);
