@@ -39,12 +39,22 @@ Both workers are **pending**. Neither historical repository observations nor fix
 2. Export exact `VERSION`, `SOURCE_REVISION`, `TARGET`, `APPLICATION`, `TRUST_FILE`, `PROTECTED_ROOT` and `PRIOR_RECEIPT` from protected host configuration. Only a separately authorized new scope uses the literal `explicit-first-use`. Run the following stages from that directory. Save command logs and each JSON result independently.
 
 ```sh
-CONSUMER="$OUT/bin/Release/net10.0/Consumer.dll"
-ALPINE_NATIVE_STAGE=acquire dotnet "$CONSUMER"
-# Independently retain the returned ResolutionDigest as RESOLUTION_DIGEST.
-# Disable network access for the builder and host before both remaining steps.
-ALPINE_NATIVE_STAGE=build LOCAL_TAG=local:qualified-first dotnet "$CONSUMER"
-ALPINE_NATIVE_STAGE=rebuild LOCAL_TAG=local:qualified-second dotnet "$CONSUMER"
+(
+    set -eu
+    unset RESOLUTION_DIGEST
+    CONSUMER="$OUT/bin/Release/net10.0/Consumer.dll"
+    ALPINE_NATIVE_STAGE=acquire dotnet "$CONSUMER"
+
+    # Retain this worker's ResolutionDigest from the acquisition JSON independently of archive/.
+    # This pins the receipt and grants no approval.
+    printf 'Disable networking on the builder and host, then paste the retained ResolutionDigest.\n' >&2
+    IFS= read -r RESOLUTION_DIGEST
+    printf '%s\n' "$RESOLUTION_DIGEST" | LC_ALL=C grep -Eq '^[0-9a-f]{64}$'
+    export RESOLUTION_DIGEST
+
+    ALPINE_NATIVE_STAGE=build LOCAL_TAG=local:qualified-first dotnet "$CONSUMER"
+    ALPINE_NATIVE_STAGE=rebuild LOCAL_TAG=local:qualified-second dotnet "$CONSUMER"
+)
 ```
 
 3. Retain `archive/resolution.json`, all objects and each inspection JSON. Bind source revision, package version and archive SHA-256, native worker, repository URL, signed index digest and acquisition UTC, approved policy digest, selected names, versions and hashes, recipe, capture-policy, plan and context digests. Record both exact output manifests, configs, platforms and ordered diff IDs. Compare the same pinned resolution, context, installed inventory, package payloads, runtime observations, theme and launcher on both runs. Docker output identities can differ. Require the wrong-image negative control, both real starts and all [existing scan gates](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/profile-lifecycle.md#required-reevaluation-checklist).
