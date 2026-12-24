@@ -126,7 +126,7 @@ internal static class SnapshotStore
         var drive = new DriveInfo(Path.GetPathRoot(destination)!);
         if (drive.AvailableFreeSpace < aggregate + 1024 * 1024)
             throw new IOException("Insufficient capture capacity.");
-        var stage = Path.Combine(parent, ".capture-" + Guid.NewGuid().ToString("N"));
+        var stage = PathUtils.PathUnder(parent, ".capture-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         SetMode(stage, (int)PrivateDirectory);
         var clock = Stopwatch.StartNew();
