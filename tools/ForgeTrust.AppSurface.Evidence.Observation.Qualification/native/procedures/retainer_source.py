@@ -19,7 +19,8 @@ NONE = (
     "procedures/slot/retain-none.sh.in",
     "f79052752e7b3bca37b2d7ed797ab88ccfa69da4b8779c7dd6b305eb310d2aab",
 )
-RETAINERS = {"None": NONE}
+COLLISION = (NONE[0], "f1283ace6b791125a575f2881a486ca12380031712818f98ccafe4623bdfb5ca")
+RETAINERS = {"None": NONE, "N05": COLLISION, "N06": COLLISION}
 
 
 def _need(condition, code):
@@ -60,7 +61,9 @@ def materialize(case, read_pinned_source):
                   for marker in markers
                   for fragment in (setup, exit_fragment, suffix)),
           "retainer-nested-fragment")
-    script = template.replace(prefix_marker_line, prefix)
+    _need(template.count(b"@SLOT_MEMBERS@") == 1, "retainer-slot-members")
+    extra = b"" if case == "None" else b" negative-descriptor.json negative-account-ids.tsv"
+    script = template.replace(b"@SLOT_MEMBERS@", extra).replace(prefix_marker_line, prefix)
     for marker, fragment, code in (
         (RETAINER_SETUP_MARKER, setup, "retainer-setup-marker"),
         (RETAINER_EXIT_MARKER, exit_fragment, "retainer-exit-marker"),

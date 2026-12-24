@@ -1,6 +1,6 @@
 # Empty Observation worker qualification
 
-This nonpackable executable is the N01–N03 baseline used by the [Linux qualification runner](native/README.md). It accepts only the `EvidencePrivateQualification=None` build selection. The [supervision library](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md) starts it as an isolated worker.
+The [Linux qualification runner](native/README.md) builds this nonpackable executable with [three fixed selections](ObservationQualification.props). The default `EvidencePrivateQualification=None` runs N01–N03. Private builds `N05` and `N06` exercise the [artifact allocation failures](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#protected-artifact-allocation-failures) in separate Linux jobs. The [supervision library](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md) starts it as an isolated worker.
 
 The supervisor and worker roles each take one launcher-supplied input. The runner's fixed procedures own the request, runtime image, native identities, and control socket. Help is available without running either role:
 
@@ -9,7 +9,7 @@ dotnet ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll evidence sup
 dotnet ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll evidence worker --help
 ```
 
-The worker authenticates the supervisor, resolves the bound policy and diff again, allocates the output slot, settles owned work, and writes an informational result. The supervisor verifies the retained bytes after worker exit and joins before reporting the result. Other build selections are rejected; neither a command-line flag nor a serialized record can enroll a verifier.
+The worker authenticates the supervisor, resolves the bound policy and diff again, allocates the output slot, settles owned work, and writes an informational result. The supervisor verifies the retained bytes after worker exit and joins before reporting the result. In the private builds, the supervisor prepares an occupied directory or a symlink before worker startup. Both must stop at exclusive creation without activating an output writer. The build rejects other selections. No command-line flag or serialized record can enroll a verifier.
 
 The executable has no NuGet package and uses the public manifest contract and builder. Observation remains informational when execution succeeds. The [repository evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) selects the solution and patch coverage gates independently, while the public CLI and Aspire SDK retain their existing entrypoints.
 

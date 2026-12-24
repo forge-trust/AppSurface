@@ -1,0 +1,144 @@
+"""Verify a single source-selected slot collision against the original joined output."""
+
+import base64
+import hashlib
+import json
+import re
+
+from baseline_records import ARCHIVE_NAMES as BASELINE_NAMES, decode, require, validate_n03_archive
+from check_slot_identity import require_slot_identity
+
+ARCHIVE_NAMES = BASELINE_NAMES | {"negative-descriptor.json", "negative-account-ids.tsv"}
+SENTINEL = b"issue779-owned-slot-sentinel\n"
+SENTINEL_HASH = hashlib.sha256(SENTINEL).hexdigest()
+MARKER = b"ASEVDOBS:Allocate:Io\n"
+FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
+WORKER_ERROR = b"ASEVD409: Fresh output allocation or activation failed." + FIX
+ROOT_ERROR = b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX
+# The worker terminates before EXIT. Only this specific server failure can accompany a collision.
+CONTROL_FAILURE = {"stage": "WorkerTerminalTaskCompleted", "operation": None,
+                   "error_kind": "Unknown", "diagnostic_code": None}
+ROOT_FAILURE = {"schema": "evidence-native-observation-failure-v4", "phase": "ServerRun",
+                "error_kind": "Admission", "diagnostic_code": "ASEVD410", "account_failure": None,
+                "control_failure": CONTROL_FAILURE, "custody_failure": None}
+ALLOCATION = {"schema": "evidence-allocation-failure-v1", "phase": "Allocation", "operation": "CreateSlot",
+              "stageOutcome": "Failed", "terminalCode": "StageFailed", "errorClass": "Io", "nativeErrno": 17}
+
+
+def _accounts(raw):
+    require(len(raw) <= 128 and re.fullmatch(rb"[1-9][0-9]{0,9}(?:\t[1-9][0-9]{0,9}){4}\n", raw),
+            "slot-account-record")
+    ids = tuple(map(int, raw.split()))
+    require(max(ids) < 2**32 - 1 and ids[0] != ids[2] and len({ids[1], ids[3], ids[4]}) == 3,
+            "slot-account-identities")
+    return ids
+
+
+def _metadata(value, uid, gid, mode):
+    require(type(value) is dict and set(value) == {"device_major", "device_minor", "inode", "uid", "gid",
+                                                 "mode", "links", "length"}
+            and all(type(v) is int and 0 <= v < 2**64 for v in value.values())
+            and max(value["device_major"], value["device_minor"]) < 2**32
+            and value["inode"] and 0 < value["links"] < 2**32
+            and (value["uid"], value["gid"], value["mode"]) == (uid, gid, mode), "slot-metadata")
+
+
+def _inspection(case, before, after, ids):
+    uid, gid, subject, _, results = ids
+    symlink = case == "N06"
+    names = {"parent", "sentinel"} | ({"link", "target"} if symlink else {"slot"})
+    fields = names | {"schema", "phase", "sha256"} | ({"target_sha256"} if symlink else set())
+    schema = "issue779-n06-symlink-inspection-v1" if symlink else "issue779-n05-slot-inspection-v1"
+    for record, phase in ((before, "setup"), (after, "post_join")):
+        require(type(record) is dict and set(record) == fields and record["schema"] == schema
+                and record["phase"] == phase and record["sha256"] == SENTINEL_HASH, "slot-inspection")
+        _metadata(record["parent"], uid, gid, 0o40700)
+        sentinel = record["sentinel"]
+        _metadata(sentinel, 0 if symlink else uid, 0 if symlink else gid, 0o100600)
+        require(sentinel["links"] == 1 and sentinel["length"] == len(SENTINEL), "slot-sentinel")
+        if symlink:
+            _metadata(record["target"], subject, results, 0o40710)
+            _metadata(record["link"], 0, 0, 0o120777)
+            require(record["target_sha256"] == SENTINEL_HASH and record["link"]["links"] == 1
+                    and record["link"]["length"] == len(b"../raw-results"), "slot-link")
+        else:
+            _metadata(record["slot"], uid, gid, 0o40700)
+        require(len({(record[k]["device_major"], record[k]["device_minor"]) for k in names}) == 1
+                and len({record[k]["inode"] for k in names}) == len(names), "slot-identity")
+    require(after == dict(before, phase="post_join"), "slot-substitution")
+
+
+def _worker_stderr(raw, case):
+    data = decode(raw)
+    require(type(data) is dict and set(data) == {"schema", "stdout_base64", "stderr_base64", "stdout_bytes",
+                                                "stderr_bytes", "native_authority"}
+            and data["schema"] == f"issue779-{case.lower()}-joined-worker-raw-v1"
+            and data["native_authority"] is False and data["stdout_base64"] == ""
+            and type(data["stdout_bytes"]) is int and data["stdout_bytes"] == 0
+            and type(data["stderr_bytes"]) is int and 0 < data["stderr_bytes"] <= 2048, "slot-worker-streams")
+    stderr = base64.b64decode(data["stderr_base64"], validate=True)
+    require(base64.b64encode(stderr).decode("ascii") == data["stderr_base64"]
+            and len(stderr) == data["stderr_bytes"], "slot-worker-encoding")
+    failure, newline, tail = stderr.partition(b"\n")
+    require(0 < len(failure) < 1024 and b"\r" not in failure and newline and tail == MARKER + WORKER_ERROR,
+            "slot-worker-terminal")
+    allocation = decode(failure)
+    require(allocation == ALLOCATION and type(allocation["nativeErrno"]) is int, "slot-worker-allocation")
+    return stderr
+
+
+def _fixture_result(members, *, source, base, generation, case):
+    require(case in ("N05", "N06") and members["logs/n01.stdout"] == b""
+            and not {"raw-evidence-plan.json", "raw-evidence-manifest.json", "raw-evidence-summary.json",
+                     "final-files.sha256"}.intersection(members), "slot-no-publication")
+    result = decode(members["fixture-result.json"])
+    run, policy = result["generation"], result["policy_sha256"]
+    require(re.fullmatch("[0-9a-f]{32}", run) and re.fullmatch("[0-9a-f]{64}", policy)
+            and result == {
+                "schema": "issue779-slot-collision-v1", "control": case, "generation": run,
+                "input_generation": generation, "source_revision": source, "base_revision": base,
+                "policy_sha256": policy, "owner_unit": f"appsurface-evidence-owner-{run}.service",
+                "worker_unit": f"appsurface-evidence-worker-{run}.service", "root_exit": 1, "n02_exit": 1,
+                "n03_exit": 0, "n03_result_sha256": result["n03_result_sha256"], "account_disposition": "quarantined",
+                "owned_process_groups_joined": True, "trusted_enabled": False, "native_acceptance": False,
+            } and all(type(result[k]) is int for k in ("root_exit", "n02_exit", "n03_exit"))
+            and all(type(result[k]) is bool for k in ("owned_process_groups_joined", "trusted_enabled", "native_acceptance")),
+            "slot-result")
+    require(members["fixture-stdout.log"].endswith(f"{case}_SLOT_COLLISION_TERMINAL\n".encode()),
+            "slot-fixture-terminal")
+    policy_record = (f"  /run/appsurface-evidence-fixture/{run}/request.json\n"
+                     f"{policy}  /var/lib/appsurface-evidence-fixture/{run}/tool/fixture-policy.json\n").encode()
+    hashes = members["request-policy.sha256"]
+    require(re.fullmatch(rb"[0-9a-f]{64}", hashes[:64]) and hashes[64:] == policy_record, "slot-request-policy")
+    validate_n03_archive(members, source=source, expected_hash=result["n03_result_sha256"])
+    return run, policy
+
+
+def _root_frames(raw):
+    require(len(raw) <= 14336 and b"\r" not in raw, "slot-root-bound")
+    lines = raw.splitlines(keepends=True)
+    require(len(lines) == 7 and all(line.endswith(b"\n") and len(line) <= cap for line, cap in
+            zip(lines, (1025, 1025, 4097, 4097, 64, 1024, 512))), "slot-root-framing")
+    setup, joined, kernel, worker, marker, failure, error = lines
+    require(marker == MARKER and decode(failure) == ROOT_FAILURE and error == ROOT_ERROR, "slot-root-terminal")
+    return decode(setup), decode(joined), kernel, worker
+
+
+def validate(members, *, source, base, generation, case, workflow, entry_sha256):
+    """Require the original private fixture, account, allocator and terminal facts to agree."""
+    try:
+        run, policy = _fixture_result(members, source=source, base=base, generation=generation, case=case)
+        ids = _accounts(members["negative-account-ids.tsv"])
+        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"])
+        _inspection(case, before, after, ids)
+        live = members["worker-live.json"]
+        require(len(live) <= 4096, "slot-identity-bound")
+        descriptor = require_slot_identity(
+            descriptor_raw=members["negative-descriptor.json"], kernel_raw=kernel, generation=run,
+            policy_sha256=policy, account_ids=ids, parent=before["parent"], stdout=b"",
+            stderr=_worker_stderr(worker, case), live=decode(live))
+        require(descriptor["subject_revision"] == source and descriptor["base_revision"] == base
+                and descriptor["workflow_identity"] == workflow and descriptor["entry_sha256"] == entry_sha256,
+                "slot-source-identity")
+    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, json.JSONDecodeError, UnicodeError):
+        raise ValueError("slot-invalid-record") from None

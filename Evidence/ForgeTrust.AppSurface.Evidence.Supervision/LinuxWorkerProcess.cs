@@ -147,6 +147,35 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         return group;
     }
 
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+    /// <summary>Copies detached negative-control kernel facts after the original worker, server, and output joins.</summary>
+    /// <param name="input">Reference-equal original protected launch input.</param>
+    /// <param name="owner">Original authenticated root owner.</param>
+    /// <param name="accounts">Original retained account holder.</param>
+    /// <param name="workspace">Original retained workspace.</param>
+    /// <param name="server">Original control server with joined handlers and a committed READY write.</param>
+    /// <param name="token">Original teardown token. This method creates no deadline or cancellation machinery.</param>
+    /// <returns>Bounded copied data only. It grants no custody, admission, proof, or acceptance.</returns>
+    /// <remarks>
+    /// Uses the same original owner guard and fresh selected-cgroup read used by custody. The worker identity,
+    /// normal terminal sample, joined output receipt, and READY descriptor all come from their retained owners.
+    /// </remarks>
+    internal LinuxNegativeKernelObservation CaptureNegativeObservation(EvidenceProtectedLaunchInput input,
+        LinuxOwnerActivation owner, LinuxRunAccounts accounts, LinuxRunWorkspace workspace,
+        LinuxEmptyObservationControlServer server, CancellationToken token)
+    {
+        var group = RequireCustodyOwnerCore(input, owner, accounts, workspace, server, token);
+        var monitor = _settlement.Monitor;
+        var terminal = _settlement.NaturalTerminal;
+        var output = _settlement.JoinedOutput;
+        if (_worker is null || monitor?.IsCompletedSuccessfully != true || terminal is null || output is null)
+            throw LinuxSystemdBackend.InvalidControl();
+        var readyDescriptorSha256 = server.RequireNegativeReadyDescriptor(input, owner, accounts, workspace, this, token);
+        return LinuxNegativeKernelObservation.CreateDetached(owner.RunId, _worker.SampledFacts,
+            terminal, group, output, readyDescriptorSha256, token);
+    }
+#endif
+
     /// <summary>Reserves the entire one-attempt startup before any native pipe, connection or unit start.</summary>
     /// <remarks>
     /// Registers both pumps before dispatch, captures actual running unit and kernel identity, then seals

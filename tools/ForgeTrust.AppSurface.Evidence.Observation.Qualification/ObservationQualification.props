@@ -2,9 +2,15 @@
   <!-- Preserve the build-property path used by the native N01–N03 runner. -->
   <PropertyGroup>
     <EvidencePrivateQualification Condition="'$(EvidencePrivateQualification)' == ''">None</EvidencePrivateQualification>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N05'">$(DefineConstants);EVIDENCE_PRIVATE_N05</DefineConstants>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N06'">$(DefineConstants);EVIDENCE_PRIVATE_N06</DefineConstants>
   </PropertyGroup>
   <Target Name="ValidateEvidencePrivateQualification" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(EvidencePrivateQualification)' != 'None' and '$(EvidencePrivateQualification)' != 'N05' and '$(EvidencePrivateQualification)' != 'N06'"
+           Text="EvidencePrivateQualification must be None, N05 or N06." />
+  </Target>
+  <Target Name="RejectPrivateEvidenceQualificationPackage" BeforeTargets="Pack">
     <Error Condition="'$(EvidencePrivateQualification)' != 'None'"
-           Text="EvidencePrivateQualification must be None." />
+           Text="Private Evidence qualification images cannot be packed as production packages." />
   </Target>
 </Project>
