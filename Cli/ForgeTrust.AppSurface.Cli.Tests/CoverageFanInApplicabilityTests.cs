@@ -184,7 +184,8 @@ public sealed class CoverageFanInApplicabilityTests
         var workerCommit = fixture.Policy.Source.Commit;
         await fixture.CommitReplayFixtureAsync();
         var comparison = compareToOlderBase ? fixture.BaseCommit : workerCommit;
-        await fixture.ComposeWorkerAsync(comparison, nativeBranchesCovered: 2);
+        fixture.UseV3Contract(comparison);
+        await fixture.ComposeWorkerAsync(nativeBranchesCovered: 2);
         var input = await fixture.ReadV3DiffAsync();
         Assert.Equal(comparison, input.RequestedBase);
         Assert.Equal(comparison, input.MergeBase);
@@ -212,12 +213,17 @@ public sealed class CoverageFanInApplicabilityTests
         await AssertV3ReadOnlyVerifyAsync(fixture, [fixture.NativeCapture], result);
     }
 
-    [Fact]
-    public async Task V3WorkerPatchRejectsABranchMissedByBothPrimaryAndNativeTests()
+    [Theory]
+    [InlineData("codecov", 0)]
+    [InlineData("measurable", 1)]
+    public async Task V3WorkerPatchRejectsABranchMissedByBothPrimaryAndNativeTests(string mode, int coveredLines)
     {
         using var fixture = await Fixture.CreateAsync();
         await fixture.CommitWorkerAsync();
-        await fixture.ComposeWorkerAsync(fixture.BaseCommit, nativeBranchesCovered: 1);
+        fixture.UseV3Contract();
+        // Measurable mode credits the partial line so only the branch threshold can reject the patch.
+        fixture.UsePatchLineMode(mode);
+        await fixture.ComposeWorkerAsync(nativeBranchesCovered: 1);
         var input = await fixture.ReadV3DiffAsync();
 
         var result = await fixture.AcceptV3Async([fixture.NativeCapture], input);
@@ -226,8 +232,10 @@ public sealed class CoverageFanInApplicabilityTests
         Assert.False(result.Accepted);
         Assert.Equal("ASCOV307", Assert.Single(result.Diagnostics).Code);
         AssertValidNonzeroPrimaryAggregate(fixture);
+        Assert.Equal(85m, fixture.Policy.Gate.MinPatchBranch);
         var metrics = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
-        AssertV3Measured(metrics.Composed.Line, changedLines: 1, measurable: 1, covered: 0, percent: 0m);
+        AssertV3Measured(metrics.Composed.Line, changedLines: 1, measurable: 1,
+            covered: coveredLines, percent: coveredLines * 100m);
         AssertV3Measured(metrics.Composed.Branch, changedLines: 1, measurable: 2, covered: 1, percent: 50m);
     }
 
@@ -287,7 +295,7 @@ public sealed class CoverageFanInApplicabilityTests
         using var fixture = await Fixture.CreateAsync();
         await fixture.SelectSourcePatchAsync();
         fixture.UseV3Contract();
-        fixture.UsePatchLineMode(mode);
+        fixture.UsePatchLineMode(mode, minPatchBranch: 0);
         await fixture.CapturePrimaryAsync(Report(aggregate: true, aggregateClasses: 20,
             changedSource: true, changedSourceBranchesCovered: 1));
         await fixture.ComposeAsync([]);
@@ -874,8 +882,15 @@ public sealed class CoverageFanInApplicabilityTests
                 Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: diffBase ?? BaseCommit)
             };
 
-        internal void UsePatchLineMode(string mode) => Policy = Policy with
-        { Gate = Policy.Gate with { PatchLineMode = mode, MinPatchBranch = 0 } };
+        internal void UsePatchLineMode(string mode, decimal? minPatchBranch = null) =>
+            Policy = Policy with
+            {
+                Gate = Policy.Gate with
+                {
+                    PatchLineMode = mode,
+                    MinPatchBranch = minPatchBranch ?? Policy.Gate.MinPatchBranch
+                }
+            };
 
         internal void UseV3AggregateOnlyContract() =>
             Policy = Policy with
@@ -916,10 +931,9 @@ public sealed class CoverageFanInApplicabilityTests
             await CommitPatchAsync();
         }
 
-        internal async Task ComposeWorkerAsync(string comparison, int nativeBranchesCovered)
+        internal async Task ComposeWorkerAsync(int nativeBranchesCovered)
         {
             // Synthetic collector facts exercise composition only. Each case captures its own exact HEAD.
-            UseV3Contract(comparison);
             var supplement = new CoverageSupplement("native-synthetic", CurrentPlatform, "Category=applicability");
             SetSupplements([supplement]);
             await CapturePrimaryAsync(Report(aggregate: true, aggregateClasses: 20, changedSource: true,
