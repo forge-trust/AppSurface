@@ -1239,6 +1239,149 @@
       ]
     },
     {
+      "id": "scoped-config",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [
+        {
+          "id": "scoped-config",
+          "kind": "coverage",
+          "version": "1.0.0",
+          "requiredResources": [],
+          "assertionIds": [
+            "appsurface/coverage/patch-scoped@1"
+          ],
+          "artifactSlots": [
+            {
+              "logicalName": "scoped-coverage-receipt",
+              "relativeRoot": "coverage-scope",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 262144
+            }
+          ],
+          "timeoutSeconds": 3600,
+          "coverageScope": {
+            "projects": [
+              "Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj",
+              "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj",
+              "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests.csproj",
+              "Config/ForgeTrust.AppSurface.Config.LocalSecrets.Tests/ForgeTrust.AppSurface.Config.LocalSecrets.Tests.csproj",
+              "Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj",
+              "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
+              "Console/ForgeTrust.AppSurface.Console.Tests/ForgeTrust.AppSurface.Console.Tests.csproj",
+              "Web/ForgeTrust.AppSurface.Docs.Tests/ForgeTrust.AppSurface.Docs.Tests.csproj",
+              "Web/ForgeTrust.AppSurface.Web.OpenApi.Tests/ForgeTrust.AppSurface.Web.OpenApi.Tests.csproj",
+              "Web/ForgeTrust.AppSurface.Web.Push.Tests/ForgeTrust.AppSurface.Web.Push.Tests.csproj",
+              "Web/ForgeTrust.AppSurface.Web.Scalar.Tests/ForgeTrust.AppSurface.Web.Scalar.Tests.csproj",
+              "Web/ForgeTrust.AppSurface.Web.Tests/ForgeTrust.AppSurface.Web.Tests.csproj",
+              "Web/ForgeTrust.RazorWire.Auth.AspNetCore.Tests/ForgeTrust.RazorWire.Auth.AspNetCore.Tests.csproj",
+              "Web/ForgeTrust.RazorWire.Cli.Tests/ForgeTrust.RazorWire.Cli.Tests.csproj",
+              "Web/ForgeTrust.RazorWire.IntegrationTests/ForgeTrust.RazorWire.IntegrationTests.csproj",
+              "Web/ForgeTrust.RazorWire.Tests/ForgeTrust.RazorWire.Tests.csproj",
+              "examples/aspire-apphost.Tests/AspireAppHostExample.Tests.csproj",
+              "examples/auth-web-razorwire-proof.tests/AuthWebRazorWireProofExample.Tests.csproj",
+              "examples/named-canary-lab.Tests/NamedCanaryLab.Tests.csproj",
+              "examples/product-readiness-lab.Tests/ProductReadinessLab.Tests.csproj",
+              "examples/web-pwa-install.tests/WebPwaInstallExample.Tests.csproj"
+            ],
+            "sources": [
+              {
+                "pattern": "Config/ForgeTrust.AppSurface.Config/**",
+                "assembly": "ForgeTrust.AppSurface.Config"
+              }
+            ],
+            "minPatchLinePercent": 95,
+            "minPatchBranchPercent": 85,
+            "patchLineMode": "codecov",
+            "tolerancePercent": 0.5
+          }
+        },
+        {
+          "id": "package-checks",
+          "kind": "repository-validation",
+          "version": "1.0.0",
+          "requiredResources": [],
+          "assertionIds": [
+            "package/manifest@1",
+            "package/generated-docs@1",
+            "package/archives-and-consumers@1"
+          ],
+          "artifactSlots": [
+            {
+              "logicalName": "result",
+              "relativeRoot": "proof",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 1048576
+            },
+            {
+              "logicalName": "transcript",
+              "relativeRoot": "proof",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 16777216
+            },
+            {
+              "logicalName": "package-manifest",
+              "relativeRoot": "proof",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 2097152
+            },
+            {
+              "logicalName": "package-report",
+              "relativeRoot": "proof",
+              "mediaType": "text/markdown",
+              "required": true,
+              "maximumBytes": 2097152
+            }
+          ],
+          "timeoutSeconds": 3600,
+          "coverageGate": null,
+          "coverageArtifactRetention": "managed"
+        }
+      ],
+      "obligations": [
+        {
+          "id": "scoped-config-0",
+          "riskClass": "repository-change",
+          "rationale": "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
+          "requiredProducerIds": [
+            "scoped-config"
+          ],
+          "requiredAssertionId": "appsurface/coverage/patch-scoped@1"
+        },
+        {
+          "id": "package-checks-0",
+          "riskClass": "repository-change",
+          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
+          "requiredProducerIds": [
+            "package-checks"
+          ],
+          "requiredAssertionId": "package/manifest@1"
+        },
+        {
+          "id": "package-checks-1",
+          "riskClass": "repository-change",
+          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
+          "requiredProducerIds": [
+            "package-checks"
+          ],
+          "requiredAssertionId": "package/generated-docs@1"
+        },
+        {
+          "id": "package-checks-2",
+          "riskClass": "repository-change",
+          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
+          "requiredProducerIds": [
+            "package-checks"
+          ],
+          "requiredAssertionId": "package/archives-and-consumers@1"
+        }
+      ]
+    },
+    {
       "id": "scoped-config-testing",
       "scope": "Targeted",
       "resources": [],
@@ -6812,6 +6955,30 @@
     {
       "id": "scoped-auth-testing:examples/auth-web-razorwire-proof:docs",
       "pattern": "examples/auth-web-razorwire-proof/**/*.md",
+      "profileId": "packages",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-config:Config/ForgeTrust.AppSurface.Config",
+      "pattern": "Config/ForgeTrust.AppSurface.Config/**",
+      "profileId": "scoped-config",
+      "precedence": 40
+    },
+    {
+      "id": "scoped-config:Config/ForgeTrust.AppSurface.Config:project",
+      "pattern": "Config/ForgeTrust.AppSurface.Config/**/*.csproj",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-config:Config/ForgeTrust.AppSurface.Config:lock",
+      "pattern": "Config/ForgeTrust.AppSurface.Config/**/packages*.lock.json",
+      "profileId": "code",
+      "precedence": 50
+    },
+    {
+      "id": "scoped-config:Config/ForgeTrust.AppSurface.Config:docs",
+      "pattern": "Config/ForgeTrust.AppSurface.Config/**/*.md",
       "profileId": "packages",
       "precedence": 50
     },
