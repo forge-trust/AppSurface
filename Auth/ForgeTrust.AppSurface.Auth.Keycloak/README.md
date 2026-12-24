@@ -29,7 +29,7 @@ Current production qualification passes all four retained recipe fixtures: neutr
 
 ## References
 
-- [Corretto and Alpine runtime experiment](docs/alpine-runtime.md) — signed synthetic snapshots, exact offline context and image handoff
+- [Corretto and Alpine runtime packages](docs/alpine-runtime.md) — public preview, protected acceptance, offline replay and native qualification prerequisites
 - [Auth adoption ladder](../../start-here/auth-adoption-ladder.md)
 - [Local identity declarations](../../docs/identity-configuration.md) — immutable, nonsecret client, mapper, origin and Google-provider configuration and validation
 - [Existing local realm adoption](docs/realm-adoption.md) — internal preflight, explicit ownership transfer and recovery for reviewed mappers and a Google broker

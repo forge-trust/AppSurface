@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Core.Embedded;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 /// <summary>A source binding used only at capture; its local path is excluded from canonical identity.</summary>
@@ -22,6 +23,8 @@ internal sealed class SnapshotHandle : IDisposable
     private readonly object sync = new();
     private bool disposed;
     private int active;
+    /// <summary>Retained Alpine objects are named by digest. Private working copies always use material IDs.</summary>
+    internal bool ByDigest { get; init; }
     internal string DirectoryPath { get; }
     internal string Digest { get; }
     internal ImmutableArray<SnapshotFile> Files { get; }
@@ -90,7 +93,7 @@ internal sealed class SnapshotHandle : IDisposable
 internal static class SnapshotStore
 {
     private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-    internal static async Task<SnapshotHandle> CaptureAsync(IEnumerable<CaptureFile> sourceFiles, string recipeDigest, string policyDigest, string absentDestination, CancellationToken cancellationToken, InvocationLimits? limits = null)
+    internal static async Task<SnapshotHandle> CaptureAsync(IEnumerable<CaptureFile> sourceFiles, string recipeDigest, string policyDigest, string absentDestination, CancellationToken cancellationToken, InvocationLimits? limits = null, bool byDigest = false)
     {
         limits ??= new InvocationLimits();
         ValidateLimits(limits);
@@ -129,10 +132,12 @@ internal static class SnapshotStore
         var clock = Stopwatch.StartNew();
         try
         {
-            foreach (var file in files.OrderBy(f => f.Id, StringComparer.Ordinal))
+            // Digest layout is used only for sealing already verified private copies.
+            var objects = byDigest ? files.DistinctBy(f => f.Sha256) : files.AsEnumerable();
+            foreach (var file in objects.OrderBy(f => f.Id, StringComparer.Ordinal))
             {
                 RequireSafeAncestors(Path.GetFullPath(file.SourcePath));
-                await CopyVerifiedAsync(file.SourcePath, Path.Combine(stage, file.Id), file.Sha256, file.Length, file.Mode, clock, limits, operationToken).ConfigureAwait(false);
+                await CopyVerifiedAsync(file.SourcePath, PathUtils.PathUnder(stage, byDigest ? file.Sha256 : file.Id), file.Sha256, file.Length, file.Mode, clock, limits, operationToken).ConfigureAwait(false);
             }
 
             var inventory = files.OrderBy(f => f.Id, StringComparer.Ordinal).Select(f => new SnapshotFile(f.Id, f.Sha256, f.Length, f.Mode)).ToImmutableArray();
@@ -141,7 +146,7 @@ internal static class SnapshotStore
             operationToken.ThrowIfCancellationRequested();
             RequireSafeAncestors(parent);
             Directory.Move(stage, destination);
-            return new SnapshotHandle(destination, Hash(manifest), inventory, recipeDigest, policyDigest);
+            return new SnapshotHandle(destination, Hash(manifest), inventory, recipeDigest, policyDigest) { ByDigest = byDigest };
         }
         finally
         {
@@ -180,11 +185,12 @@ internal static class SnapshotStore
         }
 
         var actual = Directory.EnumerateFileSystemEntries(snapshot.DirectoryPath).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray();
-        var allowed = snapshot.Files.Select(f => f.Id).Append("snapshot.json").Order(StringComparer.Ordinal).ToArray();
+        string ObjectName(SnapshotFile file) => snapshot.ByDigest ? file.Sha256 : file.Id;
+        var allowed = snapshot.Files.Select(ObjectName).Distinct(StringComparer.Ordinal).Append("snapshot.json").Order(StringComparer.Ordinal).ToArray();
         if (!actual.SequenceEqual(allowed))
             throw new InvalidDataException("Captured inventory changed.");
         // This fresh private directory contains only opened, hash-verified copies; later snapshot path mutation cannot affect it.
-        var copies = snapshot.Files.Select(f => new CaptureFile(f.Id, Path.Combine(snapshot.DirectoryPath, f.Id), f.Sha256, f.Length, f.Mode));
+        var copies = snapshot.Files.Select(f => new CaptureFile(f.Id, PathUtils.PathUnder(snapshot.DirectoryPath, ObjectName(f)), f.Sha256, f.Length, f.Mode));
         var remaining = limits.EffectiveDeadline - started.Elapsed;
         if (remaining <= TimeSpan.Zero)
             throw new TimeoutException("Snapshot use deadline exceeded.");
