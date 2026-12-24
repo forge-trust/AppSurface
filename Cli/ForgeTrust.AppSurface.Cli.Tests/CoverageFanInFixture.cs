@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -58,6 +60,33 @@ internal abstract class CoverageFanInFixture : IDisposable
     /// <summary>Commits staged changes with the fixture author, signing and hooks policy.</summary>
     protected Task CommitAsync(string message) =>
         EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
+
+    /// <summary>Reads independent payload bytes without copying locks or the generation marker.</summary>
+    /// <param name="directory">Completed, trusted fixture stage with a flat file inventory.</param>
+    internal static Dictionary<string, byte[]> ReadPayload(string directory) =>
+        Directory.EnumerateFiles(directory).Where(path => !Path.GetFileName(path).StartsWith('.')
+            && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
+            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
+
+    /// <summary>Publishes prepared inputs with fresh ownership in this case's active artifact store.</summary>
+    /// <remarks>Use for downstream faults only. Capture and import tests must run the public operation.</remarks>
+    /// <param name="policy">Original policy, including the run identity and contract version.</param>
+    /// <param name="directory">Case-private destination beneath an existing parent.</param>
+    /// <param name="stage">The stage that originally produced the payload.</param>
+    /// <param name="files">Payload bytes, excluding the original generation marker and locks.</param>
+    /// <param name="replace">True only to replace a generation already owned by this case.</param>
+    /// <param name="imported">True for a capture originally imported from a portable supplement.</param>
+    internal async Task PublishPayloadAsync(CoverageFanInPolicy policy, string directory, string stage,
+        IReadOnlyDictionary<string, byte[]> files, bool replace = false, bool imported = false)
+    {
+        var limits = CoveragePolicyEncoding.Freeze(policy).Limits!;
+        var bounds = new CoverageFanInBounds(limits.XmlBytes, limits.JsonBytes, limits.TotalBytes, limits.Depth,
+            limits.LineRecordsPerReport, limits.XmlElementsPerReport, limits.AttributesPerElement,
+            limits.TokenCharacters, limits.BranchRecordsPerReport, limits.TotalRecords);
+        await CoverageFanInPublication.PublishAsync(directory, Repository, stage,
+            Guid.NewGuid().ToString("N"), CoveragePolicyEncoding.Digest(policy), files, replace, bounds,
+            CancellationToken.None, imported: imported, contractVersion: policy.ContractVersion);
+    }
 
     /// <summary>Restores the caller's home once. A retained baseline must leave later stores alone at disposal.</summary>
     internal void ReleaseArtifactHome()

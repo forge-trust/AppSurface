@@ -123,28 +123,62 @@ In [CLI fan-in tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNative
 an xUnit class fixture can own an immutable Git history or a healthy capture. Give every mutation a
 private copy, output directory and artifact store. Cases that modify Git state need their own checkout.
 The [applicability tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs)
-share a two-commit checkout for the same source patch. Tests that create a different diff or
-choose a Git object format own their working copies.
+share a two-commit checkout for the same source patch. Cases using the same strict v3 diff
+copy the expected patch bytes. Acceptance still reads the live repository. Other cases copy a
+single-commit baseline for the selected Git object format before editing. Each case owns the index, object
+database, and working files in its copy. A patch commit always gets a fresh source identity.
+The [platform parity tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInParityTests.cs)
+capture the primary and import all three supplements once for composition fault cases. Reuse the
+policy and payload bytes only. Publish them in a fresh store with new generation markers and the
+original import status. Verify the healthy composition before relying on rejection cases. Tests of
+capture and import still use fresh runs.
 The [screenshot baseline tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
-copy their small committed tree, including its index and objects. Each case creates its own patch
-commit and verifies the resulting Git identity. Stage new paths explicitly for additions and renames.
+share two read-only replacement histories, one with a measured source edit and one without.
+An independent Git process computes the expected patch hash once per history with a 30-second
+deadline. Each case creates its own policy, reports and output store. For a different edit, copy the committed tree, including its index and objects,
+then commit and verify a new Git identity. Stage new paths explicitly for additions and renames.
 Tracked replacements can use a single `git commit --all`. The
 [native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
 commit their two revisions once and [copy the repository](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#run-git-in-repository-fixtures)
 before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
 its own Git and SDK operations against the private tree when the scenario requires them.
+Submodule cases clone a common read-only remote. Keep the gitlink, replacement refs and index
+flags in each private checkout. Restore the pinned test project only after installing the submodule.
+The [v3 diff tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInV3DiffTests.cs) create one
+Git history per object format. Check every spelling, rename and deletion against the same mixed
+patch, then use separate comparisons for the empty commit and the annotated tag. Build trees
+from Git objects so the filesystem cannot normalize or reject a test filename.
+
+The [test producer fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/TestEvidenceProducerProcessTests.cs)
+shares one successful SDK evaluation, restore and build across four sequential filters of one
+unchanged project. Each filter runs discovery, and each nonempty selection runs the tests again.
+Check the exact process sequence after each filter so a repeated build identifies its triggering case.
+Create a new runner when changing source or build inputs. Keep the build-failure and lock-drift
+checks independent. [Early reuse refusals](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseSessionCoverageTests.cs)
+can use an absent root when the invalid options must fail before any repository or store access.
 
 In [Aspire compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs),
 consumers of the same source-built packages can share a compiler workspace. Verify each owner's
 assembly binding and keep its restore inputs separate from other versions. Opposite preprocessor
-conditions can share a graph when distinct source files identify each expected diagnostic. Keep
-separate Git snapshots for tests that depend on which input changed.
+conditions can share a graph when distinct source files identify each expected diagnostic.
+For reference overrides, give each caller a unique symbol in the shared library. Assert which
+call binds to the framework in both configurations so an assembly from another caller cannot pass.
+Exercise directory and project response files on separate owners alongside a pair of ordinary
+projects. Give the two response files distinct symbols and check that neither reaches the batch.
+For changes to the compiler input list, batch a directly selected project with an initially empty
+owner. Check that only files in the captured compiler arguments reach each owner, including
+late additions with uppercase extensions. Keep separate Git snapshots for tests that depend on
+which input changed.
 The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
 collections on the two existing xUnit threads. The `native-consumer` host runs
 [local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
 that need exclusive access to process state. Keep candidate packaging together because those
 tests share checkout outputs. The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
 shares the archive and committed consumer across cases. Keep the install, proof and mutated files private.
+[Report tamper cases](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)
+can copy the reports from one successful collection for the same consumer commit and CLI package
+hash. Every case runs the installed gate before changing files. Keep source integrity, package
+identity and successful acceptance journeys independent.
 
 Add a host when a serial collection or one long serial class is the last thing running in a
 project that otherwise finishes much earlier. Check the per-host durations that `dotnet test` prints

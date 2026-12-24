@@ -289,52 +289,19 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
     /// <remarks>
     /// The snapshot retains no row payload in its return value. It makes accidental doctor writes, sequence advances,
     /// epoch changes, and retention-function invocation visible to nonmutation proofs.
+    /// Each call reads the catalog once and then batches the current contents in catalog order.
+    /// An absent schema needs only the catalog batch. No state is shared between observations.
     /// </remarks>
     internal async Task<string> ReadDurableStateFingerprintAsync(CancellationToken cancellationToken = default)
     {
         var evidence = new StringBuilder();
         await using var connection = await _administrativeDataSource.OpenConnectionAsync(cancellationToken);
-        var hasSchema = await ScalarBooleanAsync(
-            connection,
-            "SELECT pg_catalog.to_regnamespace('appsurface_durable') IS NOT NULL",
-            cancellationToken);
-        if (!hasSchema)
-        {
-            evidence.Append("schema:absent\n");
-            return HashEvidence(evidence);
-        }
-
-        const string tablesSql = """
-            SELECT relation.relname
-            FROM pg_catalog.pg_class AS relation
-            JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-            WHERE namespace.nspname = 'appsurface_durable' AND relation.relkind IN ('r', 'p')
-            ORDER BY relation.relname
-            """;
         var tables = new List<string>();
-        await using (var command = new NpgsqlCommand(tablesSql, connection))
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
-        {
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                tables.Add(reader.GetString(0));
-            }
-        }
-
-        foreach (var table in tables)
-        {
-            evidence.Append("table:").Append(table).Append('\n');
-            var quotedTable = QuoteIdentifier(table);
-            var sql = $"SELECT pg_catalog.to_jsonb(row_value)::text FROM appsurface_durable.{quotedTable} AS row_value ORDER BY pg_catalog.to_jsonb(row_value)::text";
-            await using var command = new NpgsqlCommand(sql, connection);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                evidence.Append(reader.GetString(0)).Append('\n');
-            }
-        }
-
-        await using (var structure = new NpgsqlCommand("""
+        var sequences = new List<string>();
+        var relations = new StringBuilder();
+        await using var catalog = new NpgsqlBatch(connection);
+        catalog.BatchCommands.Add(new NpgsqlBatchCommand("SELECT pg_catalog.to_regnamespace('appsurface_durable') IS NOT NULL"));
+        catalog.BatchCommands.Add(new NpgsqlBatchCommand("""
             SELECT relation.relname,
                    relation.relkind::text,
                    pg_catalog.pg_get_userbyid(relation.relowner),
@@ -345,68 +312,93 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
             WHERE namespace.nspname = 'appsurface_durable'
               AND relation.relkind IN ('r', 'p', 'i', 'I', 'S')
             ORDER BY relation.relname, relation.relkind
-            """, connection))
-        await using (var reader = await structure.ExecuteReaderAsync(cancellationToken))
+            """));
+        await using (var reader = await catalog.ExecuteReaderAsync(cancellationToken))
         {
+            Assert.True(await reader.ReadAsync(cancellationToken));
+            if (!reader.GetBoolean(0))
+            {
+                evidence.Append("schema:absent\n");
+                return HashEvidence(evidence);
+            }
+
+            Assert.True(await reader.NextResultAsync(cancellationToken));
             while (await reader.ReadAsync(cancellationToken))
             {
-                evidence.Append("relation:").Append(reader.GetString(0)).Append(':')
-                    .Append(reader.GetString(1)).Append(':').Append(reader.GetString(2)).Append(':')
+                var name = reader.GetString(0);
+                var kind = reader.GetString(1);
+                if (kind is "r" or "p")
+                {
+                    tables.Add(name);
+                }
+                else if (kind == "S")
+                {
+                    sequences.Add(name);
+                }
+
+                relations.Append("relation:").Append(name).Append(':')
+                    .Append(kind).Append(':').Append(reader.GetString(2)).Append(':')
                     .Append(reader.GetString(3)).Append(':').Append(reader.GetString(4)).Append('\n');
             }
         }
 
-        const string sequencesSql = """
-            SELECT relation.relname
-            FROM pg_catalog.pg_class AS relation
-            JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-            WHERE namespace.nspname = 'appsurface_durable' AND relation.relkind = 'S'
-            ORDER BY relation.relname
-            """;
-        var sequences = new List<string>();
-        await using (var command = new NpgsqlCommand(sequencesSql, connection))
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        // Keep one ordered result per object, even for empty tables. A fingerprint must observe
+        // every value again after each command, including sequence advances outside transactions.
+        await using var contents = new NpgsqlBatch(connection);
+        foreach (var table in tables)
         {
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                sequences.Add(reader.GetString(0));
-            }
+            contents.BatchCommands.Add(new NpgsqlBatchCommand(
+                $"SELECT pg_catalog.to_jsonb(row_value)::text FROM appsurface_durable.{QuoteIdentifier(table)} AS row_value ORDER BY 1"));
         }
 
         foreach (var sequence in sequences)
         {
-            var quotedSequence = QuoteIdentifier(sequence);
-            var sql = $"SELECT last_value::text, is_called FROM appsurface_durable.{quotedSequence}";
-            await using var command = new NpgsqlCommand(sql, connection);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-            {
-                evidence.Append("sequence:").Append(sequence).Append(':')
-                    .Append(reader.GetString(0)).Append(':').Append(reader.GetBoolean(1)).Append('\n');
-            }
+            contents.BatchCommands.Add(new NpgsqlBatchCommand(
+                $"SELECT last_value::text, is_called FROM appsurface_durable.{QuoteIdentifier(sequence)}"));
         }
 
-        await using (var function = new NpgsqlCommand("""
+        contents.BatchCommands.Add(new NpgsqlBatchCommand("""
             SELECT pg_catalog.pg_get_functiondef(routine.oid), COALESCE(routine.proacl::text, '<default>')
             FROM pg_catalog.pg_proc AS routine
             JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = routine.pronamespace
             WHERE namespace.nspname = 'appsurface_durable'
               AND routine.proname = 'prune_runtime_heartbeats'
             ORDER BY routine.oid
-            """, connection))
-        await using (var reader = await function.ExecuteReaderAsync(cancellationToken))
+            """));
+        contents.BatchCommands.Add(new NpgsqlBatchCommand("""
+            SELECT store_id::text || ':' || COALESCE(active_runtime_epoch::text, 'null')
+            FROM appsurface_durable.store_metadata WHERE singleton
+            """));
+
+        await using var rows = await contents.ExecuteReaderAsync(cancellationToken);
+        foreach (var table in tables)
         {
-            while (await reader.ReadAsync(cancellationToken))
+            evidence.Append("table:").Append(table).Append('\n');
+            while (await rows.ReadAsync(cancellationToken))
             {
-                evidence.Append("function:").Append(reader.GetString(0)).Append(':').Append(reader.GetString(1)).Append('\n');
+                evidence.Append(rows.GetString(0)).Append('\n');
             }
+
+            Assert.True(await rows.NextResultAsync(cancellationToken));
         }
 
-        var epoch = await ScalarTextAsync(
-            connection,
-            "SELECT store_id::text || ':' || COALESCE(active_runtime_epoch::text, 'null') FROM appsurface_durable.store_metadata WHERE singleton",
-            cancellationToken);
-        evidence.Append("identity:").Append(epoch ?? "missing").Append('\n');
+        evidence.Append(relations);
+        foreach (var sequence in sequences)
+        {
+            Assert.True(await rows.ReadAsync(cancellationToken));
+            evidence.Append("sequence:").Append(sequence).Append(':')
+                .Append(rows.GetString(0)).Append(':').Append(rows.GetBoolean(1)).Append('\n');
+            Assert.True(await rows.NextResultAsync(cancellationToken));
+        }
+
+        while (await rows.ReadAsync(cancellationToken))
+        {
+            evidence.Append("function:").Append(rows.GetString(0)).Append(':').Append(rows.GetString(1)).Append('\n');
+        }
+
+        Assert.True(await rows.NextResultAsync(cancellationToken));
+        var epoch = await rows.ReadAsync(cancellationToken) ? rows.GetString(0) : "missing";
+        evidence.Append("identity:").Append(epoch).Append('\n');
         return HashEvidence(evidence);
     }
 
@@ -475,7 +467,7 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
     private async Task InitializeAsync()
     {
         var schemaManager = new PostgreSqlDurableRuntimeSchemaManager(_administrativeDataSource);
-        await schemaManager.ApplyAsync();
+        // CloneAsync has already migrated the template. Validate this clone after configuring its roles and epoch.
         var roleNames = new[] { _ownerRole, _retentionRole, _dispatcherRole, _runtimeRole };
         var passwordLiteral = "'" + PasswordSentinel.Replace("'", "''", StringComparison.Ordinal) + "'";
         var roleSql = string.Join(';', roleNames.Select(role =>
@@ -530,18 +522,6 @@ internal sealed class DurableDoctorFixture : IAsyncDisposable
         Timeout = 5,
         CommandTimeout = 10,
     }.ConnectionString;
-
-    private static async Task<bool> ScalarBooleanAsync(NpgsqlConnection connection, string sql, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(sql, connection);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
-    }
-
-    private static async Task<string?> ScalarTextAsync(NpgsqlConnection connection, string sql, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(sql, connection);
-        return (string?)await command.ExecuteScalarAsync(cancellationToken);
-    }
 
     private static string HashEvidence(StringBuilder evidence) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence.ToString()))).ToLowerInvariant();

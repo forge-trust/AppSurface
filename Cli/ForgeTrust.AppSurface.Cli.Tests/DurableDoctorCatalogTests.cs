@@ -92,6 +92,37 @@ public sealed class DurableDoctorCatalogTests
     }
 
     [Fact]
+    public async Task Fingerprint_observes_rows_sequences_function_changes_and_schema_removal()
+    {
+        await using var fixture = await DurableDoctorFixture.CreateAsync();
+        var original = await fixture.ReadDurableStateFingerprintAsync();
+        await fixture.MutateAsync("""
+            CREATE TABLE appsurface_durable.zz_fingerprint_rows (id integer PRIMARY KEY);
+            CREATE SEQUENCE appsurface_durable.zz_fingerprint_sequence;
+            """);
+        var empty = await fixture.ReadDurableStateFingerprintAsync();
+        Assert.NotEqual(original, empty);
+
+        await fixture.MutateAsync("INSERT INTO appsurface_durable.zz_fingerprint_rows VALUES (1)");
+        Assert.NotEqual(empty, await fixture.ReadDurableStateFingerprintAsync());
+        await fixture.MutateAsync("DELETE FROM appsurface_durable.zz_fingerprint_rows");
+        Assert.Equal(empty, await fixture.ReadDurableStateFingerprintAsync());
+
+        // The first nextval changes is_called while last_value stays at the sequence start.
+        await fixture.MutateAsync("SELECT nextval('appsurface_durable.zz_fingerprint_sequence')");
+        var advanced = await fixture.ReadDurableStateFingerprintAsync();
+        Assert.NotEqual(empty, advanced);
+        await fixture.TrapPruneFunctionBodyAsync();
+        var trapped = await fixture.ReadDurableStateFingerprintAsync();
+        Assert.NotEqual(advanced, trapped);
+
+        await fixture.MutateAsync("DROP SCHEMA appsurface_durable CASCADE");
+        var absent = await fixture.ReadDurableStateFingerprintAsync();
+        Assert.NotEqual(trapped, absent);
+        Assert.Equal(absent, await fixture.ReadDurableStateFingerprintAsync());
+    }
+
+    [Fact]
     public async Task Missing_exact_retention_signature_is_the_only_function_finding()
     {
         await using var fixture = await DurableDoctorFixture.CreateAsync();

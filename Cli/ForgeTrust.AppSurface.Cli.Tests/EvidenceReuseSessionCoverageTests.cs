@@ -61,64 +61,64 @@ public sealed class EvidenceReuseSessionCoverageTests
     [InlineData(-TimeSpan.TicksPerMillisecond)]
     public async Task PreparationRejectsNonPositiveOrInfiniteWaitBudgets(long ticks)
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "invalid wait budget input");
-        await repository.CommitAsync();
+        var root = TestPathUtils.PathUnder(Path.GetTempPath(), "invalid-wait-budget-" + Guid.NewGuid().ToString("N"));
         var producer = new ProbeProducer("invalid-wait-budget-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
-        var store = TestPathUtils.PathUnder(repository.Root, "invalid-wait-budget-store");
-        var options = ReuseOptions(repository.Root, store) with { WaitTimeout = TimeSpan.FromTicks(ticks) };
+        var store = TestPathUtils.PathUnder(root, "store");
+        var artifacts = TestPathUtils.PathUnder(root, "artifacts");
+        var options = ReuseOptions(root, store) with { WaitTimeout = TimeSpan.FromTicks(ticks) };
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => EvidenceProducerReuseSession.PrepareAsync(
             plan, Registrations(producer), new Dictionary<string, string>(), options,
-            _ => TestPathUtils.PathUnder(repository.Root, "invalid-wait-budget-artifacts"), CancellationToken.None));
+            _ => artifacts, CancellationToken.None));
 
         Assert.Equal(0, producer.ExecutionCount);
         Assert.False(Directory.Exists(store));
+        Assert.False(Directory.Exists(root));
     }
 
     [Fact]
     public async Task OversizedCapturedPatchIsRejectedBeforeStoreOrProducerWork()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "oversized patch input");
-        await repository.CommitAsync();
+        var root = TestPathUtils.PathUnder(Path.GetTempPath(), "oversized-patch-" + Guid.NewGuid().ToString("N"));
         var producer = new ProbeProducer("oversized-patch-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
-        var store = TestPathUtils.PathUnder(repository.Root, "oversized-patch-store");
-        var options = ReuseOptions(repository.Root, store) with
+        var store = TestPathUtils.PathUnder(root, "store");
+        var artifacts = TestPathUtils.PathUnder(root, "artifacts");
+        var options = ReuseOptions(root, store) with
         { CapturedPatch = new byte[20 * 1024 * 1024 + 1] };
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => EvidenceProducerReuseSession.PrepareAsync(
             plan, Registrations(producer), new Dictionary<string, string>(), options,
-            _ => TestPathUtils.PathUnder(repository.Root, "oversized-patch-artifacts"), CancellationToken.None));
+            _ => artifacts, CancellationToken.None));
 
         Assert.Equal(0, producer.ExecutionCount);
         Assert.False(Directory.Exists(store));
+        Assert.False(Directory.Exists(root));
     }
 
     [Fact]
     public async Task PreparationRejectsProtectedCiReuseUsingInvocationLocalEnvironment()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "protected context input");
-        await repository.CommitAsync();
+        var root = TestPathUtils.PathUnder(Path.GetTempPath(), "protected-context-" + Guid.NewGuid().ToString("N"));
         var producer = new ProbeProducer("protected-context-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
-        var store = TestPathUtils.PathUnder(repository.Root, "protected-context-store");
-        var options = ReuseOptions(repository.Root, store) with
+        var store = TestPathUtils.PathUnder(root, "store");
+        var artifacts = TestPathUtils.PathUnder(root, "artifacts");
+        var options = ReuseOptions(root, store) with
         { GetEnvironmentVariable = name => name == "GITHUB_ACTIONS" ? "TRUE" : null };
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => EvidenceProducerReuseSession.PrepareAsync(
             plan, Registrations(producer), new Dictionary<string, string>(), options,
-            _ => TestPathUtils.PathUnder(repository.Root, "protected-context-artifacts"), CancellationToken.None));
+            _ => artifacts, CancellationToken.None));
 
         Assert.Contains("reuse.local_only", error.Message, StringComparison.Ordinal);
         Assert.Equal(0, producer.ExecutionCount);
         Assert.False(Directory.Exists(store));
+        Assert.False(Directory.Exists(root));
     }
 
     [Fact]

@@ -174,6 +174,10 @@ For issue #899, six native lifecycle tests passed on macOS ARM64 for current-mou
 together at every metadata check. The directory is last so embedded newlines stay in the path.
 `VerifyMetadataAsync` returns the current format for the immediate diff read. Never reuse a prior
 observation across a proof boundary. Missing fields and shallow history prevent acceptance.
+The [engine](./CoverageFanInEngine.cs) uses the initialization check for the first checkout
+observation. Later source checks reread metadata, including the check immediately before publication.
+For each submodule, one Git invocation reads the commit and checkout root together. The engine
+checks both against the pinned values and requires a clean status before inspecting the child index.
 
 The supported [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md) maps frozen typed requests into internal `CoverageFanInEngineRequest`/`CoverageFanInExpected` snapshots. The engine returns an internal bounded result, not a CLI or Aspire object. The new facade has intentional friend access; consumers still cannot import orchestration, native filesystem, collector, gate or storage implementation types from this support package.
 

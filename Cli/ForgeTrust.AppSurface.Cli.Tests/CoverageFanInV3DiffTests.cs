@@ -1,5 +1,6 @@
-using System.Diagnostics;
 using System.Text;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
@@ -9,99 +10,111 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageFanInV3DiffTests
 {
     [Theory]
-    [InlineData("sha1", "manifest")]
-    [InlineData("sha256", "manifest")]
-    [InlineData("sha1", "space")]
-    [InlineData("sha1", "unicode")]
-    [InlineData("sha1", "quote")]
-    [InlineData("sha1", "replacement")]
-    [InlineData("sha1", "rename")]
-    [InlineData("sha1", "deletion")]
-    [InlineData("sha1", "empty")]
-    [InlineData("sha1", "tag-object")]
-    [InlineData("sha256", "tag-object")]
-    public async Task RealPinnedObjectViewsHaveExactPortableCorrespondence(string format, string shape)
+    [InlineData("sha1")]
+    [InlineData("sha256")]
+    public async Task RealPinnedObjectViewsHaveExactPortableCorrespondence(string format)
     {
         using var temp = TestDirectory.Create();
         var root = temp.Path;
-        async Task<string> GitWithInput(string? input, params string[] args)
-        {
-            using var process = new Process { StartInfo = new("git") { WorkingDirectory = root, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true } };
-            foreach (var arg in args) process.StartInfo.ArgumentList.Add(arg);
-            process.Start();
-            var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
-            if (input is not null) await process.StandardInput.WriteAsync(input);
-            process.StandardInput.Close();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await process.WaitForExitAsync(timeout.Token);
-            Assert.True(process.ExitCode == 0, await stderr);
-            return (await stdout).TrimEnd('\r', '\n');
-        }
-        Task<string> Git(params string[] args) => GitWithInput(null, args);
-        await Git("init", "--object-format=" + format);
-        await Git("config", "user.email", "fixture@example.invalid"); await Git("config", "user.name", "Fixture");
-        var name = shape switch { "space" => "with space.cs", "unicode" => "café.cs", "quote" => "quote\".cs", "replacement" => "�.cs", _ => "file.cs" };
-        string basis;
-        string head;
-        string tree;
-        if (shape == "quote")
-        {
-            // Keep this Windows-invalid name in Git objects, never in the working tree.
-            var beforeBlob = await GitWithInput("before\n", "hash-object", "-w", "--stdin");
-            var beforeTree = await GitWithInput($"100644 blob {beforeBlob}\t{name}\0", "mktree", "-z");
-            basis = await GitWithInput("fixture baseline\n", "commit-tree", beforeTree);
-            var afterBlob = await GitWithInput("after\n", "hash-object", "-w", "--stdin");
-            var afterTree = await GitWithInput($"100644 blob {afterBlob}\t{name}\0", "mktree", "-z");
-            head = await GitWithInput("fixture change\n", "commit-tree", afterTree, "-p", basis);
-            await Git("update-ref", "HEAD", head);
-            tree = afterTree;
-        }
-        else
-        {
-            File.WriteAllText(Path.Join(root, name), "before\n");
-            await Git("add", "."); await Git("commit", "-m", "fixture baseline");
-            basis = await Git("rev-parse", "HEAD");
-            if (shape == "rename") File.Move(Path.Join(root, name), Path.Join(root, "renamed.json"));
-            else if (shape == "deletion") File.Delete(Path.Join(root, name));
-            else if (shape != "empty") File.WriteAllText(Path.Join(root, name), "after\n");
-            await Git("add", "-A"); await Git("commit", "--allow-empty", "-m", "fixture change");
-            head = await Git("rev-parse", "HEAD"); tree = await Git("rev-parse", "HEAD^{tree}");
-        }
-        var policy = CoverageFanInPolicyTests.Policy() with
-        {
-            Source = new(head, tree, "10.0.402", "Release"),
-            ContractVersion = 3,
-            ReportProfileId = "coverlet-collector-cobertura-v1",
-            Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: basis)
-        };
-        if (shape == "tag-object")
-        {
-            await Git("tag", "-a", "baseline", basis, "-m", "annotated baseline");
-            policy = policy with { Gate = policy.Gate with { DiffBase = await Git("rev-parse", "refs/tags/baseline") } };
-        }
-        var request = new CoverageFanInEngineRequest(new(CoveragePolicyEncoding.ToElement(policy), CoveragePolicyEncoding.Digest(policy)), root);
-        var context = new CoverageFanInDiffContext(request, new CoverageFanInBudget(policy.Limits?.TotalBytes ?? 1L << 32));
+        await EvidenceGitTestRunner.RunAsync(root, "init", "--object-format=" + format);
+
+        // Use Git objects for the whole patch. A quote is not a legal Windows filename and
+        // filesystem normalization must not change the spelling of either Unicode name.
+        string[] modified = ["file.cs", "with space.cs", "café.cs", "quote\".cs", "\uFFFD.cs"];
+        var oldBlob = await WriteObjectAsync("before\n", "hash-object", "-w", "--stdin");
+        var newBlob = await WriteObjectAsync("after\n", "hash-object", "-w", "--stdin");
+        var removedBlob = await WriteObjectAsync("deleted\n", "hash-object", "-w", "--stdin");
+        var beforeTree = await WriteObjectAsync(
+            Entries(oldBlob) + $"100644 blob {oldBlob}\tmove.cs\0" + $"100644 blob {removedBlob}\tremoved.cs\0", "mktree", "-z");
+        var afterTree = await WriteObjectAsync(Entries(newBlob) + $"100644 blob {oldBlob}\trenamed.json\0", "mktree", "-z");
+        var basis = await WriteObjectAsync("fixture baseline\n", "commit-tree", beforeTree);
+        var head = await WriteObjectAsync("fixture change\n", "commit-tree", afterTree, "-p", basis);
+        await EvidenceGitTestRunner.RunAsync(root, "update-ref", "HEAD", head);
+
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        await context.InitializeAsync(deadline.Token);
-        if (shape == "tag-object")
-        {
-            var refusal = await Assert.ThrowsAsync<CoverageFanInEvidenceException>(() => context.ReadAsync(deadline.Token));
-            Assert.Equal("identity-mismatch", refusal.Cause);
-            return;
-        }
+        var context = await OpenAsync(basis, head, deadline.Token);
         var input = await context.ReadAsync(deadline.Token);
+        AssertEndpoints(input, basis, head);
         var changes = CoverageFanInDiffParser.Parse(input);
-        Assert.Equal(basis, input.RequestedBase); Assert.Equal(basis, input.MergeBase); Assert.Equal(head, input.Head);
-        Assert.Equal(format == "sha1" ? 40 : 64, input.ObjectIdLength);
-        if (shape == "empty") { Assert.Empty(changes); Assert.Empty(input.Patch); return; }
-        var change = Assert.Single(changes);
-        Assert.Equal(shape == "rename" ? "renamed" : shape == "deletion" ? "deleted" : "modified", change.Kind);
-        Assert.Equal(name, change.OldPath);
-        Assert.Equal(shape == "rename" ? "renamed.json" : shape == "deletion" ? null : name, change.NewPath);
-        if (shape is "rename" or "deletion") Assert.Empty(change.AddedRanges);
-        else Assert.Equal(new CoverageFanInAddedRange(1, 1), Assert.Single(change.AddedRanges));
+        Assert.Equal(modified.Length + 2, changes.Count);
+        foreach (var path in modified)
+        {
+            var change = Assert.Single(changes, entry => entry.OldPath == path);
+            Assert.Equal("modified", change.Kind);
+            Assert.Equal(path, change.NewPath);
+            Assert.Equal(new CoverageFanInAddedRange(1, 1), Assert.Single(change.AddedRanges));
+        }
+
+        var rename = Assert.Single(changes, entry => entry.Kind == "renamed");
+        Assert.Equal("move.cs", rename.OldPath);
+        Assert.Equal("renamed.json", rename.NewPath);
+        Assert.Empty(rename.AddedRanges);
+        var deletion = Assert.Single(changes, entry => entry.Kind == "deleted");
+        Assert.Equal("removed.cs", deletion.OldPath);
+        Assert.Null(deletion.NewPath);
+        Assert.Empty(deletion.AddedRanges);
         var replay = await context.ReadAsync(deadline.Token);
-        Assert.Equal(input.Patch, replay.Patch); Assert.Equal(input.Raw, replay.Raw);
+        Assert.Equal(input.Patch, replay.Patch);
+        Assert.Equal(input.Raw, replay.Raw);
+
+        // The two commits differ but the tree stays identical.
+        var emptyHead = await WriteObjectAsync("empty change\n", "commit-tree", afterTree, "-p", head);
+        await EvidenceGitTestRunner.RunAsync(root, "update-ref", "HEAD", emptyHead);
+        using var emptyDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var emptyContext = await OpenAsync(head, emptyHead, emptyDeadline.Token);
+        var empty = await emptyContext.ReadAsync(emptyDeadline.Token);
+        AssertEndpoints(empty, head, emptyHead);
+        Assert.Empty(CoverageFanInDiffParser.Parse(empty));
+        Assert.Empty(empty.Patch);
+
+        await EvidenceGitTestRunner.RunIdentityFixtureAsync(root, "tag", "-a", "baseline", basis, "-m", "annotated baseline");
+        var tag = (await EvidenceGitTestRunner.RunAsync(root, "rev-parse", "refs/tags/baseline")).Trim();
+        using var tagDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var tagContext = await OpenAsync(tag, emptyHead, tagDeadline.Token);
+        var refusal = await Assert.ThrowsAsync<CoverageFanInEvidenceException>(() => tagContext.ReadAsync(tagDeadline.Token));
+        Assert.Equal("identity-mismatch", refusal.Cause);
+
+        string Entries(string blob) => string.Concat(modified.Select(name => $"100644 blob {blob}\t{name}\0"));
+
+        void AssertEndpoints(CoverageFanInDiffInput view, string parent, string commit)
+        {
+            Assert.Equal(parent, view.RequestedBase);
+            Assert.Equal(parent, view.MergeBase);
+            Assert.Equal(commit, view.Head);
+            Assert.Equal(format == "sha1" ? 40 : 64, view.ObjectIdLength);
+        }
+
+        async Task<CoverageFanInDiffContext> OpenAsync(string parent, string commit, CancellationToken token)
+        {
+            var policy = CoverageFanInPolicyTests.Policy() with
+            {
+                Source = new(commit, afterTree, "10.0.402", "Release"),
+                ContractVersion = 3,
+                ReportProfileId = "coverlet-collector-cobertura-v1",
+                Gate = new(CoverageGateMode.AggregateAndPatch, DiffBase: parent)
+            };
+            var request = new CoverageFanInEngineRequest(new(CoveragePolicyEncoding.ToElement(policy), CoveragePolicyEncoding.Digest(policy)), root);
+            var diff = new CoverageFanInDiffContext(request, new CoverageFanInBudget(policy.Limits?.TotalBytes ?? 1L << 32));
+            await diff.InitializeAsync(token);
+            return diff;
+        }
+
+        async Task<string> WriteObjectAsync(string input, params string[] args)
+        {
+            var environment = Environment.GetEnvironmentVariables().Keys.Cast<string>()
+                .Where(name => name.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase))
+                .ToDictionary(name => name, _ => (string?)null, StringComparer.Ordinal);
+            environment["GIT_CONFIG_NOSYSTEM"] = "1";
+            environment["GIT_CONFIG_GLOBAL"] = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await CliWrap.Cli.Wrap("git")
+                .WithWorkingDirectory(root)
+                .WithEnvironmentVariables(environment)
+                .WithArguments(["-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", .. args])
+                .WithStandardInputPipe(PipeSource.FromBytes(Encoding.UTF8.GetBytes(input)))
+                .ExecuteBufferedAsync(timeout.Token);
+            return result.StandardOutput.TrimEnd('\r', '\n');
+        }
     }
 
     [Theory]

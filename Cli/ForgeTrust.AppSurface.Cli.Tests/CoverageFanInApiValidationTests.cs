@@ -260,8 +260,12 @@ public sealed class CoverageFanInApiValidationTests
         using var temp = TestDirectory.Create();
         Directory.CreateDirectory(Path.Join(temp.Path, ".git"));
         const string changedPath = "private-source-name.cs";
+        var configurationReads = 0;
+        var metadataReads = 0;
         var runner = new IdentityRunner((command, _) =>
         {
+            if (command.Arguments.Contains("config")) configurationReads++;
+            if (command.Arguments.Contains("--is-shallow-repository")) metadataReads++;
             var response = command.Arguments.Contains("status")
                 ? new CoverageRunProcessResult(0, $" M {changedPath}\n", StandardOutput: $" M {changedPath}\n")
                 : IdentityResult(command, temp.Path, index: string.Empty);
@@ -282,7 +286,60 @@ public sealed class CoverageFanInApiValidationTests
         Assert.Equal("source", diagnostic.Field);
         Assert.Contains("clean checkout", diagnostic.Recovery, StringComparison.Ordinal);
         Assert.DoesNotContain(changedPath, diagnostic.Recovery, StringComparison.Ordinal);
+        Assert.Equal(1, configurationReads);
+        Assert.Equal(1, metadataReads);
         Assert.False(Directory.Exists(output));
+    }
+
+    [Theory]
+    [InlineData("missing-root")]
+    [InlineData("different-root")]
+    [InlineData("different-head")]
+    [InlineData("dirty")]
+    public async Task CombinedSubmoduleIdentityRejectsChangedInputsBeforeReadingTheChildIndex(string fault)
+    {
+        using var temp = TestDirectory.Create();
+        var repository = CoverageRunOutputLease.NormalizePlatformPath(temp.Path);
+        var child = CoverageRunOutputLease.NormalizePlatformPath(temp.CreateDirectory("child"));
+        var commit = new string('d', 40);
+        var index = $"H 160000 {commit} 0\tchild\0";
+        var probes = new List<string>();
+        var runner = new IdentityRunner((command, _) =>
+        {
+            if (command.WorkingDirectory == repository)
+                return Task.FromResult(IdentityResult(command, repository, index));
+
+            Assert.Equal(child, command.WorkingDirectory);
+            var probe = string.Join(" ", command.Arguments.Skip(3));
+            probes.Add(probe);
+            var output = probe switch
+            {
+                "rev-parse HEAD --show-toplevel" => fault switch
+                {
+                    "missing-root" => commit,
+                    "different-root" => $"{commit}\n{repository}",
+                    "different-head" => $"wrong\n{child}",
+                    _ => $"{commit}\r\n{child}",
+                },
+                "status --porcelain --untracked-files=all --ignore-submodules=none" => " M changed.cs",
+                _ => throw new Xunit.Sdk.XunitException($"Unexpected child command {probe}"),
+            };
+            return Task.FromResult(new CoverageRunProcessResult(0, output));
+        });
+        var request = new CoverageFanInEngineRequest(Expected(), repository, temp.CreateDirectory("out"))
+        { IdentityRunner = runner };
+
+        var result = await CoverageFanInEngine.ExecuteAsync("compose", request with
+        {
+            PrimaryCaptureDirectory = temp.CreateDirectory("primary"),
+            SupplementaryCaptureDirectories = [],
+        }, CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null), CancellationToken.None);
+
+        Assert.Equal("Rejected", result.Outcome);
+        Assert.Equal("ASCOV302", Assert.Single(result.Diagnostics).Code);
+        Assert.Equal(fault == "dirty" ? 2 : 1, probes.Count);
+        Assert.Equal("rev-parse HEAD --show-toplevel", probes[0]);
+        Assert.False(result.Committed);
     }
 
     [Fact]
