@@ -544,7 +544,7 @@ internal sealed class RepositoryGitChanges
         foreach (var relative in ParsePathList(await GitBytes(root, cancellationToken, "ls-files", "--others", "--exclude-standard", "-z")))
         {
             if (!paths.Any(path => path.Path == relative)) throw new InvalidOperationException("Local source changed before patch capture.");
-            var full = Path.Join(root, relative);
+            var full = PathUtils.PathUnder(root, relative);
             if (new FileInfo(full).LinkTarget is not null) continue;
             var info = new FileInfo(full);
             if (info.Length > MaximumOutputBytes) throw new InvalidOperationException("Untracked patch input exceeds its byte limit.");

@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using ForgeTrust.AppSurface.Core;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Coverage.CoverageFileSystemInterop;
 
@@ -248,7 +249,7 @@ internal sealed partial class CoverageRunOutputLease
     {
         ValidateArtifactComponent(name);
         var parentHandle = _outputHandle ?? throw new ObjectDisposedException(nameof(CoverageRunOutputLease));
-        var child = AcquireArtifactDirectory(Path.Join(_outputPath, name), createMissing: false, requirePrivate, allowWindowsRenameSharing);
+        var child = AcquireArtifactDirectory(PathUtils.PathUnder(_outputPath, name), createMissing: false, requirePrivate, allowWindowsRenameSharing);
         if (child is null)
         {
             VerifyBinding();
@@ -292,7 +293,7 @@ internal sealed partial class CoverageRunOutputLease
         VerifyBinding();
         if (OperatingSystem.IsWindows())
         {
-            var path = Path.Join(_outputPath, name);
+            var path = PathUtils.PathUnder(_outputPath, name);
             if (Directory.Exists(path) || File.Exists(path)) throw new IOException("Artifact destination already exists.");
             beforeCreate?.Invoke();
             VerifyBinding();
@@ -338,11 +339,12 @@ internal sealed partial class CoverageRunOutputLease
         SafeFileHandle handle;
         if (OperatingSystem.IsWindows())
         {
+            var path = PathUtils.PathUnder(_outputPath, name);
             try
             {
                 handle = createNew
-                    ? CreateArtifactWindowsFile(Path.Join(_outputPath, name))
-                    : OpenWindowsFile(Path.Join(_outputPath, name), access == FileAccess.Write ? WindowsGenericWrite : WindowsGenericRead,
+                    ? CreateArtifactWindowsFile(path)
+                    : OpenWindowsFile(path, access == FileAccess.Write ? WindowsGenericWrite : WindowsGenericRead,
                         WindowsOpenExisting, shareMode: WindowsShareRead);
             }
             catch (IOException exception) when (!createNew && exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 })
@@ -351,7 +353,7 @@ internal sealed partial class CoverageRunOutputLease
             }
             try
             {
-                VerifyWindowsPathIdentity(handle, Path.Join(_outputPath, name));
+                VerifyWindowsPathIdentity(handle, path);
                 RejectWindowsWrongKind(handle, expectDirectory: false);
                 RejectWindowsHardLinkedArtifact(handle, name);
                 if (requirePrivate) ValidateArtifactPrivateAccess(handle, directory: false);
@@ -471,10 +473,11 @@ internal sealed partial class CoverageRunOutputLease
         if (replaceFile) destination.ValidateOwnedGateArtifact(destinationName);
         if (OperatingSystem.IsWindows())
         {
+            var sourcePath = PathUtils.PathUnder(_outputPath, sourceName);
             using var handle = source.IsDirectory
-                ? OpenWindowsFile(Path.Join(_outputPath, sourceName), WindowsGenericRead | WindowsDelete,
+                ? OpenWindowsFile(sourcePath, WindowsGenericRead | WindowsDelete,
                     flags: WindowsBackupSemantics | WindowsOpenReparsePoint, shareMode: WindowsShareRead | WindowsShareWrite | WindowsShareDelete)
-                : OpenWindowsFile(Path.Join(_outputPath, sourceName), WindowsGenericRead | WindowsDelete,
+                : OpenWindowsFile(sourcePath, WindowsGenericRead | WindowsDelete,
                     flags: WindowsOpenReparsePoint | (durableDirectoryEntry ? WindowsWriteThrough : 0),
                     shareMode: WindowsShareRead | WindowsShareDelete);
             VerifyEntryIdentity(handle, source, sourceName);
