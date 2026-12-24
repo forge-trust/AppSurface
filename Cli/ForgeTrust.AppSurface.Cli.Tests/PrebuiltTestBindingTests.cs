@@ -149,11 +149,9 @@ public sealed class PrebuiltTestBindingTests
         }
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task ControllerRequiresCurrentExclusivePinsAndAnUnmodifiedResultSet()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var temp = new PrivateRoot();
         var state = TestPathUtils.PathUnder(temp.Path, "state");
         var checkout = Directory.CreateDirectory(TestPathUtils.PathUnder(temp.Path, "checkout")).FullName;
@@ -199,11 +197,9 @@ public sealed class PrebuiltTestBindingTests
         await Assert.ThrowsAsync<EvidenceCliException>(() => next.CheckRevisionAsync(default));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task InventoryCoversOnlyRegularFilesAndSeparatesDeclaredMounts()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var temp = new PrivateRoot();
         var root = Directory.CreateDirectory(TestPathUtils.PathUnder(temp.Path, "checkout")).FullName;
         var source = TestPathUtils.PathUnder(temp.Path, "snapshot");
@@ -241,11 +237,9 @@ public sealed class PrebuiltTestBindingTests
             TestPathUtils.PathUnder(root, "linked-directory", "new")));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task GraphUsesActualReleasePropertiesAndTransitiveReferences()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         var graph = await TestBuildGraph.EvaluateAsync("x.csproj", [".", "lib"], true, (dir, args) =>
         {
             Assert.Contains("-p:Configuration=Release", args);
@@ -304,11 +298,9 @@ public sealed class PrebuiltTestBindingTests
         Assert.Contains("bin", TestBuildGraph.Mounts(["."]));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task SharedUnrelatedProjectsStayReadOnlyAndCannotEnterTheSelectedGraph()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         const string selected = "suite/Tests.csproj";
         const string referenced = "runtimes/arm64.csproj";
         var roots = TestBuildGraph.Directories([
@@ -332,12 +324,9 @@ public sealed class PrebuiltTestBindingTests
             }));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task GraphRejectsIncompleteEvaluationsAndNoncanonicalReferences()
     {
-        if (OperatingSystem.IsWindows())
-            return;
-
         foreach (var response in new[]
         {
             new ChildProcessResult(false, 0, "", ""),
@@ -373,11 +362,9 @@ public sealed class PrebuiltTestBindingTests
         Assert.Equal("x.csproj", TestBuildGraph.Parse(Evaluation("x.csproj", "VSTestConsolePath", ""), "x.csproj", true).Project);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task InventoryRejectsAliasesUndeclaredOutputsAndInvalidNames()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var temp = new PrivateRoot();
         var root = TestPathUtils.PathUnder(temp.Path, "checkout");
         var sibling = TestPathUtils.PathUnder(temp.Path, "checkout-copy");
@@ -412,11 +399,9 @@ public sealed class PrebuiltTestBindingTests
         Assert.Throws<InvalidDataException>(() => TestBuildInventory.Read(empty, 3));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task InventoryRejectsExcessiveDepthAndSparseFileSizeBeforeReading()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var temp = new PrivateRoot();
         var deep = TestPathUtils.PathUnder(temp.Path, "deep");
         Directory.CreateDirectory(deep);
@@ -504,11 +489,9 @@ public sealed class PrebuiltTestBindingTests
         }
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task JobRejectsRelativeWorkspaceAndMalformedTreeIdentity()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var temp = new PrivateRoot();
         var checkout = TestPathUtils.PathUnder(temp.Path, "checkout");
         var state = TestPathUtils.PathUnder(temp.Path, "state");

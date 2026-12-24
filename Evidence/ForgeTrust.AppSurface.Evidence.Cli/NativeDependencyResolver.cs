@@ -13,6 +13,8 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// fixed environment, including no loader overrides. It must reject failed or truncated output.
 /// Only trusted image tools run. ELF files are read as data and are never executed.
 /// The digest binds the image loader facts, cache, file bytes, and resolved edges.
+/// A symbolic PIE apphost must match the pinned SDK template byte for byte. It may only be an
+/// executable root, and all of its native dependencies still go through the ordinary loader checks.
 /// </remarks>
 internal static class NativeDependencyResolver
 {
@@ -74,6 +76,15 @@ internal static class NativeDependencyResolver
         dd if="$1" bs=1048576 skip="$2" count=1 status=none | base64 -w 0
         """;
 
+    // Resolve the template independently of the sealed output. Ambiguous SDK installations fail closed.
+    private const string AppHostDigestScript = """
+        set -eu
+        set -- /usr/share/dotnet/sdk/*/AppHostTemplate/apphost
+        [ "$#" -eq 1 ] && [ -f "$1" ] && [ "$(readlink -f -- "$1")" = "$1" ] || exit 1
+        digest=$(sha256sum -- "$1")
+        printf '%s' "${digest%% *}"
+        """;
+
     /// <summary>Returns a deterministic lowercase SHA-256 of the validated native closure.</summary>
     /// <param name="targetDirectory">Host directory containing the sealed Release output.</param>
     /// <param name="containerTargetDirectory">Absolute container path of the same output.</param>
@@ -118,7 +129,8 @@ internal static class NativeDependencyResolver
 
     private static InvalidDataException Invalid(string reason) => new(reason);
 
-    private sealed record Elf(string[] Needed, string? Soname, string? Rpath, string? Runpath, bool Executable);
+    private sealed record Elf(string[] Needed, string? Soname, string? Rpath, string? Runpath, bool Executable,
+        bool RequiresAppHostMatch);
 
     private sealed record NativeFile(string Path, string Digest, Elf Elf);
 
@@ -137,6 +149,7 @@ internal static class NativeDependencyResolver
         private readonly SortedSet<string> _bindings = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _resolvedNames = new(StringComparer.Ordinal);
         private readonly HashSet<string> _contexts = new(StringComparer.Ordinal);
+        private string? _appHostDigest;
         private long _totalBytes;
         private int _edges;
 
@@ -152,7 +165,7 @@ internal static class NativeDependencyResolver
                 throw Invalid("Pinned loader is missing.");
             }
 
-            ReadHostFiles();
+            await ReadHostFilesAsync().ConfigureAwait(false);
             var roots = _files.Values.Where(file => IsTargetPath(file.Path)).ToArray();
             var referenced = roots.SelectMany(file => file.Elf.Needed).ToHashSet(StringComparer.Ordinal);
             var visited = new HashSet<string>(StringComparer.Ordinal);
@@ -163,12 +176,9 @@ internal static class NativeDependencyResolver
             }
 
             // Disconnected cycles have no unreferenced root.
-            foreach (var root in roots.OrderBy(file => file.Path, StringComparer.Ordinal))
+            foreach (var root in roots.OrderBy(file => file.Path, StringComparer.Ordinal).Where(file => !visited.Contains(file.Path)))
             {
-                if (!visited.Contains(root.Path))
-                {
-                    await VisitAsync(root, [], visited, new HashSet<string>(StringComparer.Ordinal)).ConfigureAwait(false);
-                }
+                await VisitAsync(root, [], visited, new HashSet<string>(StringComparer.Ordinal)).ConfigureAwait(false);
             }
 
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -240,7 +250,7 @@ internal static class NativeDependencyResolver
             }
         }
 
-        private void ReadHostFiles()
+        private async Task ReadHostFilesAsync()
         {
             var pending = new Stack<string>();
             pending.Push(hostRoot);
@@ -285,7 +295,7 @@ internal static class NativeDependencyResolver
                     var isElf = read == 4 && magic.AsSpan().SequenceEqual(new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F' });
                     if (!isElf)
                     {
-                        if (Regex.IsMatch(FileName(path), @"\.so(?:\.[0-9]+)*\z", RegexOptions.CultureInvariant))
+                        if (IsLibraryPath(path))
                         {
                             throw Invalid("Native library is not an ELF file.");
                         }
@@ -297,7 +307,7 @@ internal static class NativeDependencyResolver
                     var bytes = new byte[size];
                     stream.Position = 0;
                     stream.ReadExactly(bytes);
-                    AddFile(path, bytes);
+                    await AddFileAsync(path, bytes).ConfigureAwait(false);
                 }
             }
         }
@@ -312,7 +322,7 @@ internal static class NativeDependencyResolver
             return (int)size;
         }
 
-        private NativeFile AddFile(string path, byte[] bytes)
+        private async Task<NativeFile> AddFileAsync(string path, byte[] bytes)
         {
             if (_files.Count >= MaxElfFiles)
             {
@@ -320,6 +330,20 @@ internal static class NativeDependencyResolver
             }
 
             var file = new NativeFile(path, Hash(bytes), ParseElf(bytes));
+            if (file.Elf.RequiresAppHostMatch)
+            {
+                if (!IsTargetPath(path) || IsLibraryPath(path))
+                {
+                    throw Invalid("A symbolic apphost cannot be a native library or image dependency.");
+                }
+
+                _appHostDigest ??= await CallAsync(AppHostDigestScript).ConfigureAwait(false);
+                if (file.Digest != _appHostDigest)
+                {
+                    throw Invalid("Native executable does not match the pinned SDK apphost template.");
+                }
+            }
+
             _files.Add(path, file);
             _bindings.Add("file:" + path + ":" + file.Digest);
             return file;
@@ -358,7 +382,7 @@ internal static class NativeDependencyResolver
                 chunk.CopyTo(bytes, offset);
             }
 
-            return AddFile(found.Path, bytes);
+            return await AddFileAsync(found.Path, bytes).ConfigureAwait(false);
         }
 
         private async Task<Probe?[]> ProbeAsync(string[] paths)
@@ -535,6 +559,11 @@ internal static class NativeDependencyResolver
                 var child = _files.GetValueOrDefault(resolved)
                     ?? await ReadImageFileAsync(resolved).ConfigureAwait(false)
                     ?? throw Invalid("Native dependency disappeared.");
+                if (child.Elf.RequiresAppHostMatch)
+                {
+                    throw Invalid("An SDK apphost cannot satisfy a native dependency.");
+                }
+
                 _bindings.Add("edge:" + file.Path + ":" + name + ":" + child.Path);
                 await VisitAsync(child, descendants, visited, stack).ConfigureAwait(false);
             }
@@ -653,6 +682,9 @@ internal static class NativeDependencyResolver
 
     private static string FileName(string path) => path[(path.LastIndexOf('/') + 1)..];
 
+    private static bool IsLibraryPath(string path) =>
+        Regex.IsMatch(FileName(path), @"\.so(?:\.[0-9]+)*\z", RegexOptions.CultureInvariant);
+
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private static Elf ParseElf(byte[] bytes)
@@ -738,6 +770,15 @@ internal static class NativeDependencyResolver
             return Offset(checked(segment.Offset + (address - segment.Address)), size);
         }
 
+        // ELF dynamic tags that may occur only once in the supported loader profile.
+        const ulong dtStrtab = 5;
+        const ulong dtStrsz = 10;
+        const ulong dtSoname = 14;
+        const ulong dtRpath = 15;
+        const ulong dtRunpath = 29;
+        const ulong dtFlags = 30;
+        const ulong dtFlags1 = 0x6ffffffb;
+
         var needed = new List<ulong>();
         var single = new Dictionary<ulong, ulong>();
         var terminated = false;
@@ -761,20 +802,25 @@ internal static class NativeDependencyResolver
                 Require(needed.Count < 256);
                 needed.Add(value);
             }
-            else if (tag is 5 or 10 or 14 or 15 or 29 or 30 or 0x6ffffffb)
+            else if (tag is dtStrtab or dtStrsz or dtSoname or dtRpath or dtRunpath or dtFlags or dtFlags1)
             {
                 Require(single.TryAdd(tag, value));
             }
         }
 
-        Require(terminated && single.ContainsKey(5) && single.ContainsKey(10));
-        if ((single.GetValueOrDefault(30UL) & ~0x19UL) != 0
-            || (single.GetValueOrDefault(0x6ffffffbUL) & ~0x08000089UL) != 0)
+        Require(terminated && single.ContainsKey(dtStrtab) && single.ContainsKey(dtStrsz));
+        var flags = single.GetValueOrDefault(dtFlags);
+        var flags1 = single.GetValueOrDefault(dtFlags1);
+        // The SDK's PIE has DF_SYMBOLIC | DF_BIND_NOW and DF_1_PIE | DF_1_NOW. Its shape alone
+        // grants no admission. AddFileAsync checks the entire file against the sealed SDK image.
+        var requiresAppHostMatch = flags == 0x0a && flags1 == 0x08000001 && U16(16) == 3 && hasInterpreter
+            && !single.ContainsKey(dtSoname) && !single.ContainsKey(dtRpath) && !single.ContainsKey(dtRunpath);
+        if (!requiresAppHostMatch && ((flags & ~0x19UL) != 0 || (flags1 & ~0x08000089UL) != 0))
         {
-            throw Invalid($"Unsupported ELF dynamic flags {single.GetValueOrDefault(30UL):x}/{single.GetValueOrDefault(0x6ffffffbUL):x}.");
+            throw Invalid($"Unsupported ELF dynamic flags {flags:x}/{flags1:x}.");
         }
-        var stringAddress = single[5];
-        var stringSize = single[10];
+        var stringAddress = single[dtStrtab];
+        var stringSize = single[dtStrsz];
         Require(stringSize is > 0 and <= 16 * 1024 * 1024);
         var table = MappedOffset(stringAddress, stringSize);
         string GetString(ulong index)
@@ -786,13 +832,13 @@ internal static class NativeDependencyResolver
         var names = needed.Select(GetString).ToArray();
         Require(names.All(IsName) && names.Distinct(StringComparer.Ordinal).Count() == names.Length);
         string? soname = null;
-        if (single.TryGetValue(14, out var sonameIndex))
+        if (single.TryGetValue(dtSoname, out var sonameIndex))
         {
             soname = GetString(sonameIndex);
             Require(IsName(soname));
         }
 
-        return new Elf(names, soname, single.TryGetValue(15, out var rpath) ? GetString(rpath) : null,
-            single.TryGetValue(29, out var runpath) ? GetString(runpath) : null, executable);
+        return new Elf(names, soname, single.TryGetValue(dtRpath, out var rpath) ? GetString(rpath) : null,
+            single.TryGetValue(dtRunpath, out var runpath) ? GetString(runpath) : null, executable, requiresAppHostMatch);
     }
 }

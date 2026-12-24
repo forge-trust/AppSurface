@@ -137,9 +137,9 @@ internal static class ProtectedTestRuntime
             }
 
             var nativeMagic = new byte[4];
-            foreach (var name in native)
+            foreach (var path in native.Select(name => files[name]))
             {
-                using var stream = File.OpenRead(files[name]);
+                using var stream = File.OpenRead(path);
                 Require(stream.ReadAtLeast(nativeMagic, nativeMagic.Length, throwOnEndOfStream: false) == nativeMagic.Length
                     && nativeMagic.AsSpan().SequenceEqual(new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F' }), "native image");
             }
@@ -217,11 +217,6 @@ internal static class ProtectedTestRuntime
         catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException
             or BadImageFormatException or ArgumentException or InvalidOperationException or FormatException or OverflowException or KeyNotFoundException)
         {
-            if (error is InvalidDataException)
-            {
-                throw;
-            }
-
             throw new InvalidDataException("Protected test runtime validation failed.");
         }
     }
@@ -554,13 +549,11 @@ internal static class ProtectedTestRuntime
         Require(output is not null && output.Length <= MaxFiles * 400, "framework hashes");
         var sizes = new SortedDictionary<string, int>(StringComparer.Ordinal);
         long total = 0;
-        foreach (var line in output!.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var parts in output!.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(static line => line.Split(' ')))
         {
-            var parts = line.Split(' ');
-            Require(parts.Length == 3 && TestBuildIdentity.IsDigest(parts[0]) && names.Contains(parts[2])
-                && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var size)
-                && size > 0 && size <= maxAssemblySize, "framework hash");
-            var length = int.Parse(parts[1], CultureInfo.InvariantCulture);
+            Require(parts.Length == 3 && TestBuildIdentity.IsDigest(parts[0]) && names.Contains(parts[2]), "framework hash");
+            Require(int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var length)
+                && length is > 0 and <= maxAssemblySize, "framework hash");
             Require(hashes.TryAdd(parts[2], parts[0]) && sizes.TryAdd(parts[2], length)
                 && (total += length) <= maxTotalSize, "framework size");
         }
@@ -569,8 +562,11 @@ internal static class ProtectedTestRuntime
         var buffers = sizes.ToDictionary(p => p.Key, p => new MemoryStream(p.Value), StringComparer.Ordinal);
         try
         {
-            var blocks = sizes.SelectMany(p => Enumerable.Range(0, (p.Value + blockSize - 1) / blockSize)
-                .Select(index => (Name: p.Key, Index: index))).ToArray();
+            var blocks = sizes.SelectMany(file => Enumerable.Range(0, (file.Value + blockSize - 1) / blockSize)
+                .Select(index => (
+                    Name: file.Key,
+                    Index: index.ToString(CultureInfo.InvariantCulture),
+                    Length: Math.Min(blockSize, file.Value - index * blockSize)))).ToArray();
             // Pack small facade assemblies together while keeping even a full encoded batch below 5 MiB.
             for (var offset = 0; offset < blocks.Length;)
             {
@@ -579,8 +575,7 @@ internal static class ProtectedTestRuntime
                 var budget = 3 * blockSize;
                 while (offset < blocks.Length && offset - start < 128)
                 {
-                    var next = blocks[offset];
-                    budget -= Math.Min(blockSize, sizes[next.Name] - next.Index * blockSize);
+                    budget -= blocks[offset].Length;
                     if (budget < 0)
                         break;
                     offset++;
@@ -590,7 +585,7 @@ internal static class ProtectedTestRuntime
                 foreach (var block in batch)
                 {
                     readArgs.Add(block.Name);
-                    readArgs.Add(block.Index.ToString(CultureInfo.InvariantCulture));
+                    readArgs.Add(block.Index);
                 }
 
                 var encoded = await runShell(readArgs, cancellationToken);
@@ -601,11 +596,9 @@ internal static class ProtectedTestRuntime
                 {
                     var parts = lines[i].Split(' ');
                     var block = batch[i];
-                    Require(parts.Length == 3 && parts[0] == block.Name
-                        && parts[1] == block.Index.ToString(CultureInfo.InvariantCulture), "framework block identity");
+                    Require(parts.Length == 3 && parts[0] == block.Name && parts[1] == block.Index, "framework block identity");
                     var bytes = Convert.FromBase64String(parts[2]);
-                    Require(bytes.Length == Math.Min(blockSize, sizes[block.Name] - block.Index * blockSize),
-                        "framework block size");
+                    Require(bytes.Length == block.Length, "framework block size");
                     buffers[block.Name].Write(bytes);
                 }
             }

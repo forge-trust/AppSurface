@@ -14,6 +14,12 @@ the host and owns the Docker daemon; fixture containers receive no daemon socket
 On an ARM64 Mac, `create-fixture.sh` uses a pinned GCC container to create the
 fixture. The protected gate still requires the Linux ARM64 worker proof.
 
+The [native resolver test](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/NativeDependencyResolverTests.cs)
+checks the real ARM64 apphost and its libraries against the pinned image, then checks that a one-byte
+change is rejected. After pulling the image below, run
+`APPSURFACE_TEST_PINNED_ARM64_IMAGE=1 dotnet test Cli/ForgeTrust.AppSurface.Cli.Tests --filter FullyQualifiedName~PinnedArm64ImageResolvesApphost`.
+The separate sandbox probe uses `APPSURFACE_TEST_PROTECTED_DOCKER=1`. Both report a skip by default.
+
 With absolute paths to the candidate CLI and the installed preview.15 CLI, run
 the following from the repository root. The root must be absent and its parent
 must already exist.

@@ -411,14 +411,9 @@ public sealed class ProtectedTestSandboxTests
         Assert.Equal(creates, runner.Creates.Count);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task LinkedMountPoint_IsRejectedBeforeDocker()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         using var fixture = new Fixture();
         var runner = new ScriptedRunner();
         var sandbox = fixture.Create(runner);
@@ -430,7 +425,7 @@ public sealed class ProtectedTestSandboxTests
         Assert.Equal(6, runner.Creates.Count);
     }
 
-    [LiveDockerFact]
+    [LiveDockerFact("APPSURFACE_TEST_PROTECTED_DOCKER")]
     public async Task LiveDocker_ProvesBoundaryAndRunsPinnedSdk()
     {
         await using var fixture = new Fixture();
@@ -449,17 +444,6 @@ public sealed class ProtectedTestSandboxTests
             ["-c", "printf '%s|%s|%s' \"$HOME\" \"$NUGET_PACKAGES\" \"$DOTNET_CLI_HOME\"; exit 7"], runtimeScratch, default);
         Assert.Equal(7, runtime.ExitCode);
         Assert.Equal("/tmp|/packages|/tmp", runtime.StandardOutput);
-    }
-
-    private sealed class LiveDockerFactAttribute : FactAttribute
-    {
-        public LiveDockerFactAttribute()
-        {
-            if (Environment.GetEnvironmentVariable("APPSURFACE_TEST_PROTECTED_DOCKER") != "1")
-            {
-                Skip = "Set APPSURFACE_TEST_PROTECTED_DOCKER=1 to run the local pinned Docker probe.";
-            }
-        }
     }
 
     private sealed class Fixture : IDisposable, IAsyncDisposable

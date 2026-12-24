@@ -139,6 +139,12 @@ framework-dependent outputs with standard managed assets and Linux ARM64 native 
 folders. Keep the [ordinary workflow](#build-configuration-and-locked-restore) for multi-platform
 asset layouts. Do not remove assets from a build to make it pass.
 
+The [pinned ARM64 SDK](https://github.com/forge-trust/AppSurface/blob/main/scripts/ci/prebuilt-tests/README.md#local-run) ships an apphost
+template with the ELF `DF_SYMBOLIC` flag. The pilot accepts this executable only when its entire
+SHA-256 matches the single SDK template in the read-only image. Its dependencies still undergo
+the same native checks. A patched copy, a library using that flag, or an apphost used as a
+dependency fails validation. Use the ordinary workflow for customized apphosts.
+
 ### Build configuration and locked restore
 
 With a string project path the test producer defaults to `Release`. Use `appsurface evidence run --configuration Debug` for a project that needs Debug. The producer uses the same configuration for project evaluation, restore, build, discovery, and execution.

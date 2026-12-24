@@ -141,9 +141,8 @@ internal sealed class ProtectedTestSandbox
                 (PathUtils.PathUnder(packages, "proof"), ProbeRole.Packages),
                 (PathUtils.PathUnder(feed, "proof"), ProbeRole.ReadOnly)
             };
-            foreach (var project in projects)
+            foreach (var root in projects.Select(project => ProjectHostPath(source, project)))
             {
-                var root = ProjectHostPath(source, project);
                 files.Add((PathUtils.PathUnder(root, "bin", "proof"), ProbeRole.Bin));
                 files.Add((PathUtils.PathUnder(root, "obj", "proof"), ProbeRole.Obj));
             }

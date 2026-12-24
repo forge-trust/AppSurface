@@ -528,6 +528,8 @@ public sealed class NativeDependencyResolverTests
     }
 
     [Theory]
+    [InlineData(30UL, 0x02UL)]
+    [InlineData(30UL, 0x0aUL)]
     [InlineData(30UL, 0x20UL)]
     [InlineData(0x6ffffffbUL, 0x800UL)]
     public async Task RejectsUnsupportedDynamicFlags(ulong tag, ulong flags)
@@ -545,6 +547,67 @@ public sealed class NativeDependencyResolverTests
         using var fixture = new Fixture();
         fixture.Write("control.so", Elf([], extraTag: (tag, flags)));
         Assert.Matches("^[0-9a-f]{64}$", await fixture.ValidateAsync());
+    }
+
+    [Fact]
+    public async Task SymbolicPieRequiresTheExactSdkTemplateAndItsEntireDependencyClosure()
+    {
+        using var fixture = new Fixture();
+        var template = Elf(["libc.so.6"], interpreter: true, extraTag: (30, 0x0a), flags1: 0x08000001);
+        fixture.Write("app", template);
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateAsync());
+
+        fixture.AppHostDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(template));
+        Assert.Matches("^[0-9a-f]{64}$", await fixture.ValidateAsync());
+        Assert.Contains("/lib/aarch64-linux-gnu/libc.so.6", fixture.Probed);
+
+        var altered = template.ToArray();
+        altered[^1] ^= 1; // Change padding without changing any ELF metadata.
+        fixture.Write("app", altered);
+        var mismatch = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateAsync());
+        Assert.Contains("apphost template", mismatch.Message, StringComparison.Ordinal);
+
+        fixture.Write("app", template);
+        fixture.ImageFiles[Libc] = Elf(["missing.so"]);
+        var missing = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateAsync());
+        Assert.Contains("missing or ambiguous", missing.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("no-interpreter")]
+    [InlineData("not-pie")]
+    [InlineData("extra-flag")]
+    [InlineData("nodeflib")]
+    [InlineData("soname")]
+    [InlineData("rpath")]
+    [InlineData("runpath")]
+    [InlineData("library")]
+    [InlineData("image")]
+    [InlineData("dependency")]
+    public async Task MatchingSdkDigestCannotAuthorizeOtherElfRolesOrFlags(string change)
+    {
+        using var fixture = new Fixture();
+        var bytes = Elf(["libc.so.6"],
+            search: change is "rpath" or "runpath" ? "$ORIGIN" : null, runpath: change == "runpath",
+            executable: change == "not-pie", interpreter: change != "no-interpreter",
+            soname: change == "soname" ? "control.so" : null,
+            extraTag: (30, change == "extra-flag" ? 0x2aUL : 0x0aUL),
+            flags1: change == "nodeflib" ? 0x08000801UL : 0x08000001UL);
+        fixture.AppHostDigest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+        if (change == "image")
+        {
+            fixture.ImageFiles[Loader] = bytes;
+        }
+        else
+        {
+            fixture.Write(change == "library" ? "libcontrol.so.1" : "app", bytes);
+            if (change == "dependency")
+            {
+                fixture.Write("other", Elf(["app"], "$ORIGIN", executable: true));
+            }
+        }
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateAsync());
     }
 
     [Fact]
@@ -658,14 +721,9 @@ public sealed class NativeDependencyResolverTests
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateAsync());
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task RejectsLinkedOutputRoot()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         using var fixture = new Fixture();
         var target = TestPathUtils.PathUnder(fixture.Root, "target");
         var link = TestPathUtils.PathUnder(fixture.Root, "link");
@@ -709,24 +767,26 @@ public sealed class NativeDependencyResolverTests
     }
 
     // Opt in to check the actual pinned image. No host mounts or network access are used.
-    [Fact]
+    [LiveDockerFact("APPSURFACE_TEST_PINNED_ARM64_IMAGE")]
     public async Task PinnedArm64ImageResolvesApphostAndLibcClosureWhenEnabled()
     {
-        if (Environment.GetEnvironmentVariable("APPSURFACE_TEST_PINNED_ARM64_IMAGE") != "1")
-        {
-            return;
-        }
-
         using var fixture = new Fixture();
         // The SDK template is read as data. Neither it nor the synthetic control is executed.
         var template = await RunDockerAsync(
             ["-c", "base64 -w 0 -- \"$1\"", "sh",
                 "/usr/share/dotnet/packs/Microsoft.NETCore.App.Host.linux-arm64/10.0.16/runtimes/linux-arm64/native/apphost"],
             default);
-        fixture.Write("app", Convert.FromBase64String(template));
+        var appHost = Convert.FromBase64String(template);
+        fixture.Write("app", appHost);
         fixture.Write("libcontrol.so", Elf(["libc.so.6"]));
         var digest = await NativeDependencyResolver.ValidateAsync(fixture.Root, ContainerRoot, RunDockerAsync, default);
         Assert.Matches("^[0-9a-f]{64}$", digest);
+
+        appHost[12] ^= 1; // ELF identification padding, outside the dynamic tags and program headers.
+        fixture.Write("app", appHost);
+        var mismatch = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            NativeDependencyResolver.ValidateAsync(fixture.Root, ContainerRoot, RunDockerAsync, default));
+        Assert.Contains("apphost template", mismatch.Message, StringComparison.Ordinal);
     }
 
     private static async Task<string> RunDockerAsync(IReadOnlyList<string> arguments, CancellationToken token)
@@ -756,7 +816,7 @@ public sealed class NativeDependencyResolverTests
 
     private static byte[] Elf(string[] needed, string? search = null, bool runpath = false,
         bool executable = false, (ulong Tag, ulong Value)? extraTag = null, string? soname = null,
-        bool interpreter = false, string? legacyPath = null)
+        bool interpreter = false, string? legacyPath = null, ulong? flags1 = null)
     {
         var bytes = new byte[4096];
         void U16(int offset, ushort value) => BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(offset), value);
@@ -827,6 +887,11 @@ public sealed class NativeDependencyResolverTests
             tags.Add(extra);
         }
 
+        if (flags1 is { } flags)
+        {
+            tags.Add((0x6ffffffb, flags));
+        }
+
         tags.Add((0, 0));
         U64(120 + 32, (ulong)tags.Count * 16);
         for (var i = 0; i < tags.Count; i++)
@@ -849,6 +914,9 @@ public sealed class NativeDependencyResolverTests
         };
         internal List<string> Probed { get; } = [];
         internal string? Failure { get; init; }
+
+        /// <summary>Independent SDK template digest returned by the pinned image, empty when unavailable.</summary>
+        internal string AppHostDigest { get; set; } = "";
 
         internal void Write(string relative, byte[] bytes)
         {
@@ -892,6 +960,12 @@ public sealed class NativeDependencyResolverTests
             if (script.Contains("glibc-hwcaps", StringComparison.Ordinal))
             {
                 return Task.FromResult(Failure == "directory" ? "bad" : "ok\n");
+            }
+
+            if (script.Contains("AppHostTemplate/apphost", StringComparison.Ordinal))
+            {
+                Assert.Empty(args);
+                return Task.FromResult(AppHostDigest);
             }
 
             if (script.Contains("readlink -f", StringComparison.Ordinal))

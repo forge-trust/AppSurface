@@ -15,13 +15,11 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// </summary>
 public sealed class ProtectedTestBuildTests
 {
-    [Theory]
+    [NonWindowsTheory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ProtectedRunUsesOneBuildAndVerifiesIndependentPlanAndOriginalPublication(bool locked)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare(locked);
         await worker.Explain();
@@ -49,7 +47,7 @@ public sealed class ProtectedTestBuildTests
         await worker.Reject(worker.Verify(run: "retry"), "ASEVD223");
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("source", "source inventory mismatch")]
     [InlineData("checkout", "input inventory mismatch")]
     [InlineData("feed", "input inventory mismatch")]
@@ -66,8 +64,6 @@ public sealed class ProtectedTestBuildTests
     [InlineData("lost", "ASEVD223")]
     public async Task AdmissionRechecksEveryRetainedBoundary(string change, string reason)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -94,7 +90,7 @@ public sealed class ProtectedTestBuildTests
         Assert.Empty(worker.Docker.Containers);
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("probe")]
     [InlineData("evaluation")]
     [InlineData("restore")]
@@ -107,8 +103,6 @@ public sealed class ProtectedTestBuildTests
     [InlineData("native")]
     public async Task IncompletePreparationCannotPublishABuildPin(string failure)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker { Failure = failure };
         await worker.Reject(worker.Prepare(), "ASEVD223");
         Assert.False(File.Exists(worker.Record));
@@ -117,7 +111,7 @@ public sealed class ProtectedTestBuildTests
         Assert.Empty(worker.Docker.Containers);
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("missing")]
     [InlineData("skipped")]
     [InlineData("failed")]
@@ -130,8 +124,6 @@ public sealed class ProtectedTestBuildTests
     [InlineData("oversize results")]
     public async Task AFailedPhaseCannotCloseTheClaim(string failure)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -152,11 +144,9 @@ public sealed class ProtectedTestBuildTests
         Assert.Empty(worker.Docker.Containers);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task RehashedSuccessCannotReplacePinnedResultsOrBypassReceiptReconciliation()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -186,11 +176,9 @@ public sealed class ProtectedTestBuildTests
         await worker.Reject(worker.Verify(gate: false, omitExpected: true), "ASEVD223");
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task BuildChannelRejectsUndeclaredInvocationsBeforeLaunch()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -209,11 +197,9 @@ public sealed class ProtectedTestBuildTests
         Assert.Equal(["restore", "build"], worker.Phases);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task InterruptedBuildCannotSealOrPublish()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker { InterruptAfter = "build" };
         await worker.Reject(worker.Prepare(), "ASEVD223");
         Assert.Equal(["restore", "build"], worker.Phases);
@@ -222,13 +208,11 @@ public sealed class ProtectedTestBuildTests
         Assert.False(File.Exists(PathUnder(worker.State, "active-container")));
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("discover")]
     [InlineData("summary")]
     public async Task InterruptedRunCannotPublishAfterDiscoveryOrReporting(string stop)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -241,11 +225,9 @@ public sealed class ProtectedTestBuildTests
         Assert.False(File.Exists(PathUnder(worker.State, "active-container")));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task SummaryWriteFailureLeavesTheCompletedBundleIneligible()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -256,14 +238,12 @@ public sealed class ProtectedTestBuildTests
         Assert.Equal(["restore", "build", "discover", "run"], worker.Phases);
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData(false, "tests", "--expected-test-build-sha256")]
     [InlineData(true, "tests", "ASEVD213")]
     [InlineData(false, "absent-profile", "ASEVD162")]
     public async Task UnboundRetryInvalidatesPreviousSuccessfulPublication(bool invalidReuse, string profile, string reason)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -285,14 +265,12 @@ public sealed class ProtectedTestBuildTests
         Assert.Equal(["restore", "build", "discover", "run"], worker.Phases);
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("APPSURFACE_TEST_FEED")]
     [InlineData("APPSURFACE_TEST_REVISION")]
     [InlineData("GITHUB_RUN_ATTEMPT")]
     public async Task RetryRevokesBeforeCheckingOtherJobInputsAndReleasesTheLease(string setting)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -318,11 +296,9 @@ public sealed class ProtectedTestBuildTests
             null, null, run: true));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task UnconfirmedContainerQuarantinesJobAndPreservesMountedScratch()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
@@ -340,11 +316,9 @@ public sealed class ProtectedTestBuildTests
         Assert.Equal(creates, worker.Docker.Creates.Count);
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task InvalidPreparationAndExplanationNeverOverwriteOutputs()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         var prepare = new EvidencePrepareTestsCommand(new EvidenceCliWorkflow(new EvidencePlanner()))
         {
@@ -365,11 +339,9 @@ public sealed class ProtectedTestBuildTests
         Assert.False(File.Exists(worker.Manifest));
     }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task ControllerWithholdsAdmissionWhenPinOrSelectionIsUnavailable()
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Reject(worker.Run(pin: "x"), "required");
@@ -391,14 +363,12 @@ public sealed class ProtectedTestBuildTests
         Assert.False(Directory.Exists(PathUnder(worker.Root, "contended")));
     }
 
-    [Theory]
+    [NonWindowsTheory]
     [InlineData("environment", "worker environment")]
     [InlineData("runtime", "runtime identity")]
     [InlineData("native", "runtime identity")]
     public async Task EvenAnInternallyConsistentRecordRequiresLiveResolution(string field, string reason)
     {
-        if (OperatingSystem.IsWindows())
-            return;
         using var worker = new Worker();
         await worker.Prepare();
         var record = EvidenceCanonicalJson.Deserialize<TestBuildRecord>(File.ReadAllBytes(worker.Record));
@@ -418,12 +388,9 @@ public sealed class ProtectedTestBuildTests
 
     private enum Handoff { Empty, BuildPinned, ResultPinned, Admitted }
 
-    [Fact]
+    [NonWindowsFact]
     public async Task OnlyTheCurrentOwnerCanVerifyACompletePublicationAfterInterruption()
     {
-        if (OperatingSystem.IsWindows())
-            return;
-
         using var worker = new Worker();
         await worker.Prepare();
         await worker.Explain();
