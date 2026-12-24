@@ -136,7 +136,7 @@ class CaptureTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
-    def test_msbuild_properties_define_only_the_two_private_symbols(self):
+    def test_msbuild_properties_define_each_private_selector_and_common_slot_symbol(self):
         root = ET.parse(ROOT.parent / "ObservationQualification.props").getroot()
         definitions = {}
         for element in root.findall("./PropertyGroup/DefineConstants"):
@@ -144,21 +144,24 @@ class BuildTests(unittest.TestCase):
             self.assertIsNotNone(match)
             definitions[match.group(1)] = element.text
         self.assertEqual({
-            "N05": "$(DefineConstants);EVIDENCE_PRIVATE_N05",
-            "N06": "$(DefineConstants);EVIDENCE_PRIVATE_N06",
+            "N05": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N05",
+            "N06": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N06",
+            "N07": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N07",
+            "N08": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N08",
+            "N09": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N09",
         }, definitions)
         error = root.find("./Target[@Name='ValidateEvidencePrivateQualification']/Error")
         self.assertIsNotNone(error)
-        self.assertIn("'$(EvidencePrivateQualification)' != 'None'", error.attrib["Condition"])
-        self.assertIn("'$(EvidencePrivateQualification)' != 'N05'", error.attrib["Condition"])
-        self.assertIn("'$(EvidencePrivateQualification)' != 'N06'", error.attrib["Condition"])
+        for selector in ("None", "N05", "N06", "N07", "N08", "N09"):
+            self.assertIn("'$(EvidencePrivateQualification)' != '" + selector + "'", error.attrib["Condition"])
         package_guard = root.find("./Target[@Name='RejectPrivateEvidenceQualificationPackage']/Error")
         self.assertIsNotNone(package_guard)
         self.assertEqual("'$(EvidencePrivateQualification)' != 'None'", package_guard.attrib["Condition"])
 
     def test_fixed_selector_case_sets_and_helper_binding(self):
-        expected = {"None": ("N01", "N02", "N03"), "N05": ("N05",), "N06": ("N06",)}
-        self.assertEqual(("None", "N05", "N06"), binding.SELECTORS)
+        expected = {"None": ("N01", "N02", "N03"), "N05": ("N05",), "N06": ("N06",),
+                    "N07": ("N07",), "N08": ("N08",), "N09": ("N09",)}
+        self.assertEqual(("None", "N05", "N06", "N07", "N08", "N09"), binding.SELECTORS)
         self.assertEqual(expected, binding.CASE_SETS)
         for selector in expected:
             with self.subTest(selector=selector):

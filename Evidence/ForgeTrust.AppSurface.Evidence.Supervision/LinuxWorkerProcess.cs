@@ -147,7 +147,20 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         return group;
     }
 
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+    private Task<bool>? _cancellationPhase;
+
+    /// <summary>Requires the on-time first phase frame from this worker's original stderr collector.</summary>
+    /// <remarks>The READY handler owns this wait. A missing frame never triggers a signal.</remarks>
+    internal async Task WaitForCancellationPhaseAsync(CancellationToken token)
+    {
+        var phase = _cancellationPhase ?? throw LinuxSystemdBackend.InvalidControl();
+        if (!await phase.WaitAsync(token).ConfigureAwait(false))
+            throw LinuxSystemdBackend.InvalidControl();
+    }
+#endif
+
+#if EVIDENCE_PRIVATE_SLOT
     /// <summary>Copies detached negative-control kernel facts after the original worker, server, and output joins.</summary>
     /// <param name="input">Reference-equal original protected launch input.</param>
     /// <param name="owner">Original authenticated root owner.</param>
@@ -271,6 +284,9 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             _outputDeadline = CancellationTokenSource.CreateLinkedTokenSource(_owner.TeardownCancellation);
             _outputDeadline.CancelAfter(_owner.Remaining);
             _pipes = LinuxOutputPipes.Create();
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+            _cancellationPhase = _pipes.ObserveCancellationPhase();
+#endif
             _ = _pipes.BeginCollectAsync(_outputDeadline.Token);
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(_jobDeadline.Token);
             startup.CancelAfter(TimeSpan.FromTicks(Math.Min(_owner.Remaining.Ticks,

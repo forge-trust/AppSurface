@@ -33,8 +33,14 @@ internal sealed class LinuxEmptyObservationControlServer
     private readonly ControlFailureRecorder _failureRecorder;
     private int _ioJoined;
     private int _localOwnersClosed;
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
     private string? _negativeReadyDescriptorSha256;
+#if EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+    /// <summary>Gets the original workspace observation only after the selected operation completed.</summary>
+    internal byte[]? AllocationCheckpoint { get; private set; }
+    /// <summary>Gets the successful pidfd signal number, or zero when the case sent no signal.</summary>
+    internal int AllocationSignal { get; private set; }
+#endif
 #endif
     private readonly LinuxControlFailureLatch _failures = new();
 
@@ -109,7 +115,7 @@ internal sealed class LinuxEmptyObservationControlServer
         owner.RequireControlIdentity(token);
     }
 
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
     /// <summary>Returns the original descriptor digest after the original READY write and server drain.</summary>
     /// <remarks>The digest remains observation data only. It cannot replace the sealed-workspace comparison.</remarks>
     internal string RequireNegativeReadyDescriptor(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
@@ -318,7 +324,7 @@ internal sealed class LinuxEmptyObservationControlServer
         var isCleanupRequest = false;
         var stage = LinuxControlFailureStage.RequestLifetime;
         EvidenceControlOperation? operation = null;
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
         string? readyDescriptorSha256 = null;
 #endif
         try
@@ -377,8 +383,13 @@ internal sealed class LinuxEmptyObservationControlServer
                         claim = _sequence.ClaimReady();
                         stage = LinuxControlFailureStage.ReadyData;
                         response = _worker.CreateReadyData(io.Token).ReadyBytes;
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
                         readyDescriptorSha256 = _workspace.DescriptorSha256 ?? throw Rejected();
+#if EVIDENCE_PRIVATE_N07
+                        // Substitute only after sealing READY against the original parent, before the
+                        // authenticated worker can read that response and begin its allocation.
+                        AllocationCheckpoint = _workspace.CaptureAllocationCheckpoint(_owner, _accounts, io.Token);
+#endif
 #endif
                         break;
                     case EvidenceStopControlRequest:
@@ -426,18 +437,30 @@ internal sealed class LinuxEmptyObservationControlServer
                 if (claim is not null)
                 {
                     stage = LinuxControlFailureStage.ReplyCommit;
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
                     var committedReady = claim.Operation == EvidenceControlOperation.Ready;
                     if (committedReady && readyDescriptorSha256 is null) throw Rejected();
 #endif
                     _sequence.CompleteWrite(claim, true);
-#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+#if EVIDENCE_PRIVATE_SLOT
                     if (committedReady
                         && Interlocked.CompareExchange(ref _negativeReadyDescriptorSha256, readyDescriptorSha256, null) is not null)
                         throw Rejected();
 #endif
                     committedExit = claim.Operation == EvidenceControlOperation.Exit;
                     claim = null;
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+                    // The original READY handler owns the wait and the signal. No new timeout
+                    // or unjoined task can outlive its existing request and worker deadline.
+                    if (committedReady)
+                    {
+                        await _worker.WaitForCancellationPhaseAsync(io.Token).ConfigureAwait(false);
+                        var identity = _worker.RequireWorker(io.Token);
+                        var checkpoint = _workspace.CaptureAllocationCheckpoint(_owner, _accounts, io.Token);
+                        AllocationSignal = LinuxAllocationCancellation.Send(_worker, identity, _owner, io.Token);
+                        AllocationCheckpoint = checkpoint;
+                    }
+#endif
                 }
             }
             catch (Exception error) when (Recoverable(error))
