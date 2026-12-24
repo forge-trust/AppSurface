@@ -14,10 +14,7 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 internal sealed class ProtectedTestSandbox
 {
     private readonly string _image;
-    private readonly string _source;
-    private readonly string _packages;
-    private readonly string _feed;
-    private readonly string[] _projects;
+    private readonly MountLayout _layout;
     private readonly IChildProcessRunner _runner;
     private readonly uint _uid;
     private readonly uint _gid;
@@ -69,20 +66,21 @@ internal sealed class ProtectedTestSandbox
         }
 
         _image = image!;
-        _source = HostPath(source);
-        _packages = HostPath(packages);
-        _feed = HostPath(feed);
-        _projects = projectDirectories.Select(RelativeDirectory).ToArray();
+        _layout = new MountLayout(
+            Source: HostPath(source),
+            Packages: HostPath(packages),
+            Feed: HostPath(feed),
+            Projects: projectDirectories.Select(RelativeDirectory).ToArray());
         _runner = runner;
         (_uid, _gid) = identity;
-        if (_projects.Length == 0 || _projects.Distinct(StringComparer.OrdinalIgnoreCase).Count() != _projects.Length
-            || _projects.Any(p => p.Split('/').Any(s =>
+        if (_layout.Projects.Length == 0 || _layout.Projects.Distinct(StringComparer.OrdinalIgnoreCase).Count() != _layout.Projects.Length
+            || _layout.Projects.Any(p => p.Split('/').Any(s =>
                 s.Equals("bin", StringComparison.OrdinalIgnoreCase) || s.Equals("obj", StringComparison.OrdinalIgnoreCase))))
         {
             throw Failure("setup", "projects");
         }
 
-        RequireSeparate("setup", _source, _packages, _feed);
+        RequireSeparate("setup", _layout.Source, _layout.Packages, _layout.Feed);
     }
 
     /// <summary>Runs one phase after a successful live probe, checking the boundary before starting the command.</summary>
@@ -104,16 +102,15 @@ internal sealed class ProtectedTestSandbox
         }
 
         var working = RelativeDirectory(workingDirectory);
-        if (working != "." && !_projects.Contains(working, StringComparer.Ordinal))
+        if (working != "." && !_layout.Projects.Contains(working, StringComparer.Ordinal))
         {
             throw Failure(phase, "working-directory");
         }
 
         var scratch = HostPath(scratchDirectory);
-        RequireSeparate(phase, _source, _packages, _feed, scratch);
+        RequireSeparate(phase, _layout.Source, _layout.Packages, _layout.Feed, scratch);
         RequireEmptyDirectory(scratch, phase);
-        return await RunContainerAsync(phase, working, arguments, _source, _packages, _feed, _projects, scratch,
-            cancellationToken).ConfigureAwait(false);
+        return await RunContainerAsync(phase, working, arguments, _layout, scratch, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Proves the live daemon, image, access flags, host writes and teardown with disposable fixtures.</summary>
@@ -124,7 +121,7 @@ internal sealed class ProtectedTestSandbox
     {
         _probed = false;
         var scratch = HostPath(scratchDirectory);
-        RequireSeparate("probe", _source, _packages, _feed, scratch);
+        RequireSeparate("probe", _layout.Source, _layout.Packages, _layout.Feed, scratch);
         RequireEmptyDirectory(scratch, "probe");
         var fixture = PathUtils.PathUnder(scratch, "probe-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(fixture);
@@ -135,6 +132,7 @@ internal sealed class ProtectedTestSandbox
             var packages = PathUtils.PathUnder(fixture, "packages");
             var feed = PathUtils.PathUnder(fixture, "feed");
             string[] projects = [".", "nested/project"];
+            var layout = new MountLayout(Source: source, Packages: packages, Feed: feed, Projects: projects);
             var files = new List<(string Path, ProbeRole Role)>
             {
                 (PathUtils.PathUnder(source, "source-proof"), ProbeRole.ReadOnly),
@@ -186,7 +184,7 @@ internal sealed class ProtectedTestSandbox
                 try
                 {
                     result = await RunContainerAsync(phase, ".", ["/bin/sh", "-c", script, "probe",
-                            packageMode, binMode, objMode], source, packages, feed, projects, temporary, cancellationToken,
+                            packageMode, binMode, objMode], layout, temporary, cancellationToken,
                         probeCommand: true).ConfigureAwait(false);
                 }
                 catch (InvalidDataException)
@@ -264,33 +262,41 @@ internal sealed class ProtectedTestSandbox
         }
     }
 
-    private async Task<ChildProcessResult> RunContainerAsync(
-        string phase, string working, IReadOnlyList<string> arguments, string source, string packages, string feed,
-        IReadOnlyList<string> projects, string scratch, CancellationToken cancellationToken, bool probeCommand = false)
+    /// <summary>Groups the roots for one real or disposable sandbox. Scratch belongs to a single launch.</summary>
+    private sealed record MountLayout(string Source, string Packages, string Feed, string[] Projects)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        foreach (var root in new[] { source, packages, feed, scratch })
+        /// <summary>Checks the directories again at launch and grants write access only for the specified phase.</summary>
+        internal IReadOnlyList<Mount> CreateMounts(string phase, string scratch)
         {
-            RequireDirectory(root, phase);
-        }
-
-        var mounts = new List<Mount>
-        {
-            new(source, "/src", false), new(packages, "/packages", phase == "restore"),
-            new(feed, "/feed", false), new(scratch, "/tmp", true)
-        };
-        foreach (var project in projects)
-        {
-            var host = ProjectHostPath(source, project);
-            var target = ContainerProjectPath(project);
-            foreach (var role in new[] { "bin", "obj" })
+            foreach (var root in new[] { Source, Packages, Feed, scratch })
             {
-                var directory = PathUtils.PathUnder(host, role);
-                RequireDirectory(directory, phase);
-                mounts.Add(new Mount(directory, ContainerPath(target, role), role == "bin" ? phase == "build" : phase is "restore" or "build"));
+                RequireDirectory(root, phase);
             }
-        }
 
+            var mounts = new List<Mount>
+            {
+                new(Source, "/src", false), new(Packages, "/packages", phase == "restore"),
+                new(Feed, "/feed", false), new(scratch, "/tmp", true)
+            };
+            foreach (var project in Projects)
+            {
+                var host = ProjectHostPath(Source, project);
+                var target = ContainerProjectPath(project);
+                foreach (var role in new[] { "bin", "obj" })
+                {
+                    var directory = PathUtils.PathUnder(host, role);
+                    RequireDirectory(directory, phase);
+                    var writable = role == "bin" ? phase == "build" : phase is "restore" or "build";
+                    mounts.Add(new Mount(directory, ContainerPath(target, role), writable));
+                }
+            }
+
+            return mounts;
+        }
+    }
+
+    private async Task<string> InspectImageAsync(string phase, string scratch, CancellationToken cancellationToken)
+    {
         var daemon = await DockerAsync(["info", "--format", "{{.OSType}}/{{.Architecture}}"], scratch, cancellationToken)
             .ConfigureAwait(false);
         if (!daemon.SucceededWithCompleteOutput || daemon.StandardOutput.Trim() is not ("linux/arm64" or "linux/aarch64"))
@@ -307,6 +313,16 @@ internal sealed class ProtectedTestSandbox
             throw Failure(phase, "image");
         }
 
+        return imageParts[1];
+    }
+
+    private async Task<ChildProcessResult> RunContainerAsync(
+        string phase, string working, IReadOnlyList<string> arguments, MountLayout layout,
+        string scratch, CancellationToken cancellationToken, bool probeCommand = false)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var mounts = layout.CreateMounts(phase, scratch);
+        var imageId = await InspectImageAsync(phase, scratch, cancellationToken).ConfigureAwait(false);
         var name = "appsurface-protected-" + Guid.NewGuid().ToString("N");
         var create = new List<string>
         {
@@ -355,7 +371,7 @@ internal sealed class ProtectedTestSandbox
 
             var inspected = await DockerAsync(["inspect", "--type", "container", name], scratch, cancellationToken)
                 .ConfigureAwait(false);
-            if (!inspected.SucceededWithCompleteOutput || !ValidInspection(inspected.StandardOutput, imageParts[1], mounts))
+            if (!inspected.SucceededWithCompleteOutput || !ValidInspection(inspected.StandardOutput, imageId, mounts))
             {
                 throw Failure(phase, "mount-inspection");
             }

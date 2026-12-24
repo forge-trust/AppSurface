@@ -97,7 +97,7 @@ internal static class ProtectedTestRuntime
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            Require(Regex.IsMatch(framework ?? "", @"\Anet[1-9][0-9]?\.[0-9]\z", RegexOptions.CultureInvariant), "framework");
+            Require(framework is not null && Regex.IsMatch(framework, @"\Anet[1-9][0-9]?\.[0-9]\z", RegexOptions.CultureInvariant), "framework");
             Require(Path.IsPathFullyQualified(targetDirectory) && Path.IsPathFullyQualified(assemblyPath), "root");
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDirectory));
             var assembly = Path.GetFullPath(assemblyPath);
@@ -105,97 +105,18 @@ internal static class ProtectedTestRuntime
                 && Path.GetExtension(assembly) == ".dll" && IsPart(Path.GetFileName(assembly)), "assembly path");
 
             var files = Inventory(root, cancellationToken);
-            var assemblyName = Path.GetFileName(assembly);
-            var stem = Path.GetFileNameWithoutExtension(assemblyName);
-            var depsName = stem + ".deps.json";
-            var configName = stem + ".runtimeconfig.json";
-            Require(files.ContainsKey(assemblyName) && files.ContainsKey(Adapter), "required files");
-            Require(files.TryGetValue(depsName, out var depsPath), "required files");
-            Require(files.TryGetValue(configName, out var configPath), "required files");
-
-            foreach (var name in files.Keys)
-            {
-                Require(!name.EndsWith(".runtimeconfig.dev.json", StringComparison.OrdinalIgnoreCase)
-                    && (!name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase) || name == configName)
-                    && (!name.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase) || name == depsName)
-                    && (!name.EndsWith(".testadapter.dll", StringComparison.OrdinalIgnoreCase) || name == Adapter)
-                    && !name.EndsWith(".dll.config", StringComparison.OrdinalIgnoreCase), "extra loader configuration");
-            }
-
-            using var config = ReadJson(configPath);
-            ValidateConfig(config.RootElement, framework!);
-            using var deps = ReadJson(depsPath);
-            var manifest = ReadDependencies(deps.RootElement, framework!, assemblyName, files);
-            var managed = manifest.Managed;
-            var native = manifest.Native;
-            Require(managed.Contains(assemblyName) && managed.Contains("testhost.dll"), "test host");
-            Require(managed.Add(Adapter), "adapter collision");
-
-            foreach (var name in files.Keys.Where(n => n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))
-            {
-                Require(managed.Contains(name) || native.Contains(name), "undeclared dll");
-            }
-
-            var nativeMagic = new byte[4];
-            foreach (var path in native.Select(name => files[name]))
-            {
-                using var stream = File.OpenRead(path);
-                Require(stream.ReadAtLeast(nativeMagic, nativeMagic.Length, throwOnEndOfStream: false) == nativeMagic.Length
-                    && nativeMagic.AsSpan().SequenceEqual(new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F' }), "native image");
-            }
-
-            var identities = new Dictionary<string, ManagedIdentity>(StringComparer.OrdinalIgnoreCase);
-            var references = new List<ManagedIdentity>();
-            foreach (var name in managed.Order(StringComparer.Ordinal))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var identity = ReadAssembly(files[name], references);
-                Require(string.Equals(identity.Name, Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase),
-                    "assembly identity");
-                var separator = name.LastIndexOf('/');
-                var culture = separator < 0 ? "" : name[..separator];
-                Require(identity.Culture == culture
-                    && (!manifest.DeclaredVersions.TryGetValue(name, out var declared) || identity.Version == declared),
-                    "assembly culture or version");
-                var key = IdentityKey(identity.Name, identity.Culture);
-                Require(identities.TryAdd(key, identity), "managed collision");
-            }
-
-            var prefix = framework![3..];
+            var manifest = ReadOutputManifest(files, Path.GetFileName(assembly), framework);
+            var (identities, references) = ReadManagedIdentities(files, manifest, cancellationToken);
+            var prefix = framework[3..];
             var frameworkOutput = await runShell(["-c", ReadFramework, "sh", prefix], cancellationToken);
-            Require(frameworkOutput is not null && frameworkOutput.Length <= MaxJsonBytes + 256, "framework output");
-            var first = frameworkOutput!.IndexOf('\n');
-            var second = first < 0 ? -1 : frameworkOutput.IndexOf('\n', first + 1);
-            Require(first > 0 && second > first, "framework header");
-            var version = frameworkOutput[..first];
-            var frameworkHash = frameworkOutput[(first + 1)..second];
-            Require(Version.TryParse(version, out var parsed) && parsed!.Build >= 0 && parsed.Revision < 0
-                && version.StartsWith(prefix + ".", StringComparison.Ordinal) && TestBuildIdentity.IsDigest(frameworkHash), "framework version");
-            using var frameworkDeps = ParseJson(Encoding.UTF8.GetBytes(frameworkOutput[(second + 1)..]));
-            var frameworkAssemblies = ReadFrameworkAssemblies(frameworkDeps.RootElement, version);
-            Require(identities.Keys.All(key => !frameworkAssemblies.ContainsKey(key)), "framework assembly collision");
-            var usedFramework = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var reference in references)
-            {
-                var key = IdentityKey(reference.Name, reference.Culture);
-                if (identities.TryGetValue(key, out var local))
-                {
-                    Require(!frameworkAssemblies.ContainsKey(key) && Compatible(reference, local), "ambiguous or incompatible managed reference");
-                }
-                else
-                {
-                    Require(frameworkAssemblies.TryGetValue(key, out var available)
-                        && reference.Culture.Length == 0 && reference.Version <= available!, "unresolved managed reference");
-                    usedFramework.Add(reference.Name + ".dll");
-                }
-            }
-
+            var (version, frameworkHash, frameworkAssemblies) = ParseFramework(frameworkOutput, prefix);
+            var usedFramework = ResolveFrameworkReferences(identities, references, frameworkAssemblies);
             var frameworkHashes = await ReadFrameworkIdentities(
                 version, usedFramework, frameworkAssemblies, references, runShell, cancellationToken);
 
             using var binding = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             Add(binding, "protected-test-runtime-v1");
-            Add(binding, framework!);
+            Add(binding, framework);
             Add(binding, version);
             Add(binding, frameworkHash);
             foreach (var (name, hash) in frameworkHashes)
@@ -219,6 +140,114 @@ internal static class ProtectedTestRuntime
         {
             throw new InvalidDataException("Protected test runtime validation failed.");
         }
+    }
+
+    private static DependencyManifest ReadOutputManifest(
+        IReadOnlyDictionary<string, string> files, string assemblyName, string framework)
+    {
+        var stem = Path.GetFileNameWithoutExtension(assemblyName);
+        var depsName = stem + ".deps.json";
+        var configName = stem + ".runtimeconfig.json";
+        Require(files.ContainsKey(assemblyName) && files.ContainsKey(Adapter), "required files");
+        Require(files.TryGetValue(depsName, out var depsPath), "required files");
+        Require(files.TryGetValue(configName, out var configPath), "required files");
+
+        foreach (var name in files.Keys)
+        {
+            Require(!name.EndsWith(".runtimeconfig.dev.json", StringComparison.OrdinalIgnoreCase)
+                && (!name.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase) || name == configName)
+                && (!name.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase) || name == depsName)
+                && (!name.EndsWith(".testadapter.dll", StringComparison.OrdinalIgnoreCase) || name == Adapter)
+                && !name.EndsWith(".dll.config", StringComparison.OrdinalIgnoreCase), "extra loader configuration");
+        }
+
+        using var config = ReadJson(configPath);
+        ValidateConfig(config.RootElement, framework);
+        using var deps = ReadJson(depsPath);
+        var manifest = ReadDependencies(deps.RootElement, framework, assemblyName, files);
+        var managed = manifest.Managed;
+        var native = manifest.Native;
+        Require(managed.Contains(assemblyName) && managed.Contains("testhost.dll"), "test host");
+        Require(managed.Add(Adapter), "adapter collision");
+
+        foreach (var name in files.Keys.Where(n => n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))
+        {
+            Require(managed.Contains(name) || native.Contains(name), "undeclared dll");
+        }
+
+        var nativeMagic = new byte[4];
+        foreach (var path in native.Select(name => files[name]))
+        {
+            using var stream = File.OpenRead(path);
+            Require(stream.ReadAtLeast(nativeMagic, nativeMagic.Length, throwOnEndOfStream: false) == nativeMagic.Length
+                && nativeMagic.AsSpan().SequenceEqual(new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F' }), "native image");
+        }
+
+        return manifest;
+    }
+
+    private static (Dictionary<string, ManagedIdentity> Identities, List<ManagedIdentity> References) ReadManagedIdentities(
+        IReadOnlyDictionary<string, string> files, DependencyManifest manifest, CancellationToken cancellationToken)
+    {
+        var identities = new Dictionary<string, ManagedIdentity>(StringComparer.OrdinalIgnoreCase);
+        var references = new List<ManagedIdentity>();
+        foreach (var name in manifest.Managed.Order(StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var identity = ReadAssembly(files[name], references);
+            Require(string.Equals(identity.Name, Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase),
+                "assembly identity");
+            var separator = name.LastIndexOf('/');
+            var culture = separator < 0 ? "" : name[..separator];
+            Require(identity.Culture == culture
+                && (!manifest.DeclaredVersions.TryGetValue(name, out var declared) || identity.Version == declared),
+                "assembly culture or version");
+            var key = IdentityKey(identity.Name, identity.Culture);
+            Require(identities.TryAdd(key, identity), "managed collision");
+        }
+
+        return (identities, references);
+    }
+
+    private static (string Version, string Hash, Dictionary<string, Version> Assemblies) ParseFramework(
+        string frameworkOutput, string prefix)
+    {
+        Require(frameworkOutput is not null && frameworkOutput.Length <= MaxJsonBytes + 256, "framework output");
+        var first = frameworkOutput.IndexOf('\n');
+        var second = first < 0 ? -1 : frameworkOutput.IndexOf('\n', first + 1);
+        Require(first > 0 && second > first, "framework header");
+        var version = frameworkOutput[..first];
+        var frameworkHash = frameworkOutput[(first + 1)..second];
+        Require(Version.TryParse(version, out var parsed) && parsed.Build >= 0 && parsed.Revision < 0
+            && version.StartsWith(prefix + ".", StringComparison.Ordinal) && TestBuildIdentity.IsDigest(frameworkHash), "framework version");
+        using var frameworkDeps = ParseJson(Encoding.UTF8.GetBytes(frameworkOutput[(second + 1)..]));
+        var frameworkAssemblies = ReadFrameworkAssemblies(frameworkDeps.RootElement, version);
+        return (version, frameworkHash, frameworkAssemblies);
+    }
+
+    private static SortedSet<string> ResolveFrameworkReferences(
+        IReadOnlyDictionary<string, ManagedIdentity> identities,
+        IReadOnlyList<ManagedIdentity> references,
+        IReadOnlyDictionary<string, Version> frameworkAssemblies)
+    {
+        Require(identities.Keys.All(key => !frameworkAssemblies.ContainsKey(key)), "framework assembly collision");
+        var usedFramework = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var reference in references)
+        {
+            var key = IdentityKey(reference.Name, reference.Culture);
+            if (identities.TryGetValue(key, out var local))
+            {
+                Require(!frameworkAssemblies.ContainsKey(key) && Compatible(reference, local), "ambiguous or incompatible managed reference");
+            }
+            else
+            {
+                Require(frameworkAssemblies.TryGetValue(key, out var available)
+                    && reference.Culture.Length == 0 && reference.Version <= available!, "unresolved managed reference");
+                usedFramework.Add(reference.Name + ".dll");
+            }
+        }
+
+        return usedFramework;
     }
 
     private static Dictionary<string, string> Inventory(string root, CancellationToken cancellationToken)

@@ -20,13 +20,13 @@ export GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-forge-trust/AppSurface}
 export GITHUB_RUN_ID=${GITHUB_RUN_ID:-958}
 export GITHUB_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT:-1}
 export APPSURFACE_TEST_FEED="$root/feed"
-export APPSURFACE_TEST_REVISION
-APPSURFACE_TEST_REVISION=$(git -C "$root/fixture" rev-parse HEAD)
 export TIMEFORMAT='elapsed %3R seconds'
 mkdir "$root/logs"
 started=$SECONDS
 
 invoke() {
+  local checkout=$1
+  shift
   (cd "$checkout" && PATH="$root/observer:$PATH" "$cli" evidence "$@")
 }
 
@@ -59,46 +59,42 @@ expect_rejection() {
   echo "$label rejected as expected"
 }
 
-prepare() {
-  local name=$1
-  export APPSURFACE_TEST_STATE="$root/state-$name"
+bound() {
+  local checkout=$1 record=$2 pin=$3
+  shift 3
+  invoke "$checkout" "$@" --test-build "$record" --expected-test-build-sha256 "$pin"
+}
+
+baseline() (
+  local checkout="$root/fixture" record="$root/prepared-baseline/test-build.json" pin
+  export APPSURFACE_TEST_STATE="$root/state-baseline"
   export APPSURFACE_TEST_REVISION
   APPSURFACE_TEST_REVISION=$(git -C "$checkout" rev-parse HEAD)
-  timed "$name prepare" invoke prepare-tests --policy evidence.policy.json --profile pilot \
-    --locked-mode --output "$root/prepared-$name"
-  record="$root/prepared-$name/test-build.json"
+  timed "baseline prepare" invoke "$checkout" prepare-tests --policy evidence.policy.json --profile pilot \
+    --locked-mode --output "$root/prepared-baseline"
   pin=$(pin_record "$record")
-}
+  local -a launch=(bound "$checkout" "$record" "$pin")
+  local -a gate=("${launch[@]}" verify "$root/run/evidence-manifest.json" --plan "$root/expected/evidence-plan.json" --for-gate)
+  before=$(python3 "$here/check.py" inventory "$APPSURFACE_TEST_STATE/source")
+  timed "explain" "${launch[@]}" explain --policy evidence.policy.json --profile pilot --output "$root/expected"
+  timed "run" "${launch[@]}" run --policy evidence.policy.json --profile pilot --output "$root/run"
+  python3 "$here/check.py" markers "$APPSURFACE_TEST_STATE"
+  cmp "$root/expected/evidence-plan.json" "$root/run/evidence-plan.json"
+  timed "gate" "${gate[@]}"
+  after=$(python3 "$here/check.py" inventory "$APPSURFACE_TEST_STATE/source")
+  [[ "$before" == "$after" ]] || { echo "Build outputs changed after preparation" >&2; exit 1; }
 
-bound() {
-  invoke "$@" --test-build "$record" --expected-test-build-sha256 "$pin"
-}
-
-checkout="$root/fixture"
-prepare baseline
-before=$(python3 "$here/check.py" inventory "$APPSURFACE_TEST_STATE/source")
-timed "explain" bound explain --policy evidence.policy.json --profile pilot --output "$root/expected"
-timed "run" bound run --policy evidence.policy.json --profile pilot --output "$root/run"
-python3 "$here/check.py" markers "$APPSURFACE_TEST_STATE"
-cmp "$root/expected/evidence-plan.json" "$root/run/evidence-plan.json"
-timed "gate" bound verify "$root/run/evidence-manifest.json" --plan "$root/expected/evidence-plan.json" --for-gate
-after=$(python3 "$here/check.py" inventory "$APPSURFACE_TEST_STATE/source")
-[[ "$before" == "$after" ]] || { echo "Build outputs changed after preparation" >&2; exit 1; }
-
-# Clone the sealed source at the original logical path. The controller, record,
-# pins, checkout, result and expected plan stay in place throughout both gates.
-state="$APPSURFACE_TEST_STATE"
-source_tree="$state/source"
-native=tests/Pilot.Tests/bin/Release/net10.0/libpilot_native.so
-mv "$source_tree" "$root/pristine"
-cp -Rp "$root/pristine" "$source_tree"
-cmp "$root/pristine/$native" "$source_tree/$native"
-cp "$state/result.pin" "$root/original-result.pin"
-gate() {
-  bound verify "$root/run/evidence-manifest.json" --plan "$root/expected/evidence-plan.json" --for-gate
-}
-timed "unchanged clone gate" gate
-python3 - "$source_tree/$native" <<'PY'
+  # Clone the sealed source at the original logical path. The controller, record,
+  # pins, checkout, result and expected plan stay in place throughout both gates.
+  state="$APPSURFACE_TEST_STATE"
+  source_tree="$state/source"
+  native=tests/Pilot.Tests/bin/Release/net10.0/libpilot_native.so
+  mv "$source_tree" "$root/pristine"
+  cp -Rp "$root/pristine" "$source_tree"
+  cmp "$root/pristine/$native" "$source_tree/$native"
+  cp "$state/result.pin" "$root/original-result.pin"
+  timed "unchanged clone gate" "${gate[@]}"
+  python3 - "$source_tree/$native" <<'PY'
 import os
 import pathlib
 import sys
@@ -112,52 +108,59 @@ with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as replacement:
 os.chmod(temporary, mode)
 os.replace(temporary, path)
 PY
-python3 "$here/check.py" substitution "$state" "$root/pristine" "$native"
-expect_rejection "changed gate" 'output inventory mismatch' gate
-cmp "$state/result.pin" "$root/original-result.pin"
-[[ "$(pin_record "$record")" == "$pin" ]]
-# Return only the pristine build tree, without writing either pin. A second
-# command must lose the lease, and cancelling the owner must revoke success.
-mv "$source_tree" "$root/substituted"
-mv "$root/pristine" "$source_tree"
-(
-  cd "$checkout"
-  PATH="$root/observer:$PATH" python3 "$here/handoff.py" "$cli" evidence run \
-    --policy evidence.policy.json --profile pilot --output "$root/interrupted" \
-    --test-build "$record" --expected-test-build-sha256 "$pin"
+  python3 "$here/check.py" substitution "$state" "$root/pristine" "$native"
+  expect_rejection "changed gate" 'output inventory mismatch' "${gate[@]}"
+  cmp "$state/result.pin" "$root/original-result.pin"
+  [[ "$(pin_record "$record")" == "$pin" ]]
+  # Return only the pristine build tree, without writing either pin. A second
+  # command must lose the lease, and cancelling the owner must revoke success.
+  mv "$source_tree" "$root/substituted"
+  mv "$root/pristine" "$source_tree"
+  (
+    cd "$checkout"
+    PATH="$root/observer:$PATH" python3 "$here/handoff.py" "$cli" evidence run \
+      --policy evidence.policy.json --profile pilot --output "$root/interrupted" \
+      --test-build "$record" --expected-test-build-sha256 "$pin"
+  )
+  expect_rejection "cancelled stale gate" 'ASEVD223:.*\(verification\)' "${gate[@]}"
+  mv "$source_tree" "$root/pristine"
+  mv "$root/substituted" "$source_tree"
+  expect_rejection "changed run" 'output inventory mismatch' "${launch[@]}" run --policy evidence.policy.json \
+    --profile pilot --output "$root/run-rejected"
+  mv "$state" "$root/retired"
+  expect_rejection "lost controller" 'ASEVD223:.*\(worker state\)' "${gate[@]}"
 )
-expect_rejection "cancelled stale gate" 'ASEVD223:.*\(verification\)' gate
-mv "$source_tree" "$root/pristine"
-mv "$root/substituted" "$source_tree"
-expect_rejection "changed run" 'output inventory mismatch' bound run --policy evidence.policy.json \
-  --profile pilot --output "$root/run-rejected"
-mv "$state" "$root/retired"
-expect_rejection "lost controller" 'ASEVD223:.*\(worker state\)' gate
 
-checkout="$root/unsafe-fixture"
-export APPSURFACE_TEST_STATE="$root/state-unsafe"
-export APPSURFACE_TEST_REVISION
-APPSURFACE_TEST_REVISION=$(git -C "$checkout" rev-parse HEAD)
-expect_rejection "unsafe native" 'native|RUNPATH|ELF' invoke prepare-tests --policy evidence.policy.json \
-  --profile pilot --locked-mode --output "$root/prepared-unsafe"
-python3 "$here/check.py" no-markers "$APPSURFACE_TEST_STATE"
+unsafe_native() (
+  checkout="$root/unsafe-fixture"
+  export APPSURFACE_TEST_STATE="$root/state-unsafe"
+  export APPSURFACE_TEST_REVISION
+  APPSURFACE_TEST_REVISION=$(git -C "$checkout" rev-parse HEAD)
+  expect_rejection "unsafe native" 'native|RUNPATH|ELF' invoke "$checkout" prepare-tests --policy evidence.policy.json \
+    --profile pilot --locked-mode --output "$root/prepared-unsafe"
+  python3 "$here/check.py" no-markers "$APPSURFACE_TEST_STATE"
+)
 
-checkout="$root/ordinary-fixture"
 # The old package must first accept the ordinary policy, then reject the new shape.
 old_invoke() {
+  local checkout=$1
+  shift
   (cd "$checkout" && "$old_cli" evidence "$@")
 }
-timed "old reader ordinary policy" old_invoke explain --policy evidence.policy.json \
-  --path tests/Pilot.Tests/Sample.cs --output "$root/old-ordinary"
-checkout="$root/fixture"
-expect_rejection "old reader prebuilt policy" '^ASEVD205:.*\.test\.projects\[0\]\.path' old_invoke explain --policy evidence.policy.json \
-  --path tests/Pilot.Tests/Sample.cs --output "$root/old-prebuilt"
-checkout="$root/ordinary-fixture"
+
+compatibility() (
+  timed "old reader ordinary policy" old_invoke "$root/ordinary-fixture" explain --policy evidence.policy.json \
+    --path tests/Pilot.Tests/Sample.cs --output "$root/old-ordinary"
+  expect_rejection "old reader prebuilt policy" '^ASEVD205:.*\.test\.projects\[0\]\.path' old_invoke "$root/fixture" explain --policy evidence.policy.json \
+    --path tests/Pilot.Tests/Sample.cs --output "$root/old-prebuilt"
+)
+
 # This isolated rollback performs an ordinary restore and build. The native control
 # and /proc/self/maps assertion require Linux, including on a macOS controller.
 ordinary() {
+  local checkout="$root/ordinary-fixture"
   if [[ "$(uname -s)" == Linux ]]; then
-    invoke "$@"
+    invoke "$checkout" "$@"
     return
   fi
   local tool payload
@@ -175,12 +178,20 @@ ordinary() {
     --workdir /checkout --entrypoint dotnet "$APPSURFACE_TEST_IMAGE" \
     "/tool/${payload#"$tool/"}" evidence "$@"
 }
-mkdir "$root/ordinary-run"
-unset APPSURFACE_TEST_STATE APPSURFACE_TEST_FEED APPSURFACE_TEST_REVISION
-export NUGET_PACKAGES="$root/stage/packages"
-export RestoreSources="$root/feed"
-export APPSURFACE_FIXTURE_MARKER_PATH="$root/ordinary-markers"
-timed "ordinary rollback" ordinary run --policy evidence.policy.json --profile pilot --locked-mode --output "$root/ordinary-run"
-timed "ordinary gate" ordinary verify "$root/ordinary-run/evidence-manifest.json" \
-  --plan "$root/ordinary-run/evidence-plan.json" --for-gate
+
+rollback() (
+  mkdir "$root/ordinary-run"
+  unset APPSURFACE_TEST_STATE APPSURFACE_TEST_FEED APPSURFACE_TEST_REVISION
+  export NUGET_PACKAGES="$root/stage/packages"
+  export RestoreSources="$root/feed"
+  export APPSURFACE_FIXTURE_MARKER_PATH="$root/ordinary-markers"
+  timed "ordinary rollback" ordinary run --policy evidence.policy.json --profile pilot --locked-mode --output "$root/ordinary-run"
+  timed "ordinary gate" ordinary verify "$root/ordinary-run/evidence-manifest.json" \
+    --plan "$root/ordinary-run/evidence-plan.json" --for-gate
+)
+
+baseline
+unsafe_native
+compatibility
+rollback
 echo "Fixture exercise completed in $((SECONDS - started)) seconds"

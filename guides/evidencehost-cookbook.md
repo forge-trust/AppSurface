@@ -79,7 +79,7 @@ Use `--profile` on `explain` and `run` by itself as the selection input. Combini
 
 ### Schedule and manual workflow
 
-Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier must support contract 1.2 for named selection and 1.3 if any profile in the policy declares [scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects). Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
+Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier must support contract 1.2 for named selection and 1.3 if any profile in the policy declares [scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects). A [prebuilt test declaration](#protected-release-test-pilot) in any profile takes precedence and requires 1.4. Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
 
 ```yaml
 name: Full evidence
@@ -274,7 +274,7 @@ describes the trust assumptions. This requires reviewed build definitions and te
 Custom loaders and hostile code with access to the controller are outside that boundary.
 
 1. Upgrade all [contract readers](../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract)
-   together. Use the [project object](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#protected-prebuilt-tests)
+   together to support 1.4. Use the [project object](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#protected-prebuilt-tests)
    for the sole project of a single built-in test producer. Keep the effective filter, group and minimum.
    Use a single-target, framework-dependent SDK project with the stock VSTest runner and xUnit adapter.
    Keep the stock `bin` and `obj` layout and distinct project directories. Exclude custom probing paths,
