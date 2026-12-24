@@ -33,6 +33,9 @@ internal sealed class LinuxEmptyObservationControlServer
     private readonly ControlFailureRecorder _failureRecorder;
     private int _ioJoined;
     private int _localOwnersClosed;
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+    private string? _negativeReadyDescriptorSha256;
+#endif
     private readonly LinuxControlFailureLatch _failures = new();
 
     /// <summary>Gets first caught server-fault data; this establishes no protocol or native outcome.</summary>
@@ -105,6 +108,21 @@ internal sealed class LinuxEmptyObservationControlServer
                 || !_ledger.IsWorkloadAdmissionClosed || _ledger.ActiveWorkloads != 0) throw Rejected();
         owner.RequireControlIdentity(token);
     }
+
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+    /// <summary>Returns the original descriptor digest after the original READY write and server drain.</summary>
+    /// <remarks>The digest remains observation data only. It cannot replace the sealed-workspace comparison.</remarks>
+    internal string RequireNegativeReadyDescriptor(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
+        LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker, CancellationToken token)
+    {
+        RequireCustodyOwner(input, owner, accounts, workspace, worker, token);
+        var digest = Volatile.Read(ref _negativeReadyDescriptorSha256);
+        if (digest is null
+            || !string.Equals(digest, _workspace.DescriptorSha256, StringComparison.Ordinal)) throw Rejected();
+        owner.RequireControlIdentity(token);
+        return digest;
+    }
+#endif
 
     private void RequireOriginalOwners(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker)
@@ -300,6 +318,9 @@ internal sealed class LinuxEmptyObservationControlServer
         var isCleanupRequest = false;
         var stage = LinuxControlFailureStage.RequestLifetime;
         EvidenceControlOperation? operation = null;
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+        string? readyDescriptorSha256 = null;
+#endif
         try
         {
             using var io = CancellationTokenSource.CreateLinkedTokenSource(rootToken);
@@ -356,6 +377,9 @@ internal sealed class LinuxEmptyObservationControlServer
                         claim = _sequence.ClaimReady();
                         stage = LinuxControlFailureStage.ReadyData;
                         response = _worker.CreateReadyData(io.Token).ReadyBytes;
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+                        readyDescriptorSha256 = _workspace.DescriptorSha256 ?? throw Rejected();
+#endif
                         break;
                     case EvidenceStopControlRequest:
                         stage = LinuxControlFailureStage.CleanupBound;
@@ -402,7 +426,16 @@ internal sealed class LinuxEmptyObservationControlServer
                 if (claim is not null)
                 {
                     stage = LinuxControlFailureStage.ReplyCommit;
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+                    var committedReady = claim.Operation == EvidenceControlOperation.Ready;
+                    if (committedReady && readyDescriptorSha256 is null) throw Rejected();
+#endif
                     _sequence.CompleteWrite(claim, true);
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+                    if (committedReady
+                        && Interlocked.CompareExchange(ref _negativeReadyDescriptorSha256, readyDescriptorSha256, null) is not null)
+                        throw Rejected();
+#endif
                     committedExit = claim.Operation == EvidenceControlOperation.Exit;
                     claim = null;
                 }

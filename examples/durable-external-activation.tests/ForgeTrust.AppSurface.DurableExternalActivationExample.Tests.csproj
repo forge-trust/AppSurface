@@ -11,6 +11,10 @@
   <Import Project="$(RepositoryRoot)/Durable/packed-consumers/PostgreSqlFixtureSupport.props" />
 
   <ItemGroup>
+    <TestHostResource Include="postgres" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="../../Durable/configure-postgresql-roles.sql" Link="configure-postgresql-roles.sql" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

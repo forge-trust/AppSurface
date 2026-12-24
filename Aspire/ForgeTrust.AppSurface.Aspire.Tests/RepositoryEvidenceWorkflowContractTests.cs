@@ -856,6 +856,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
 
         var preflightPlan = FindStep(preflight["steps"].AsSequence(), "Collect and plan solution coverage");
         Assert.Equal("${{ github.event.pull_request.base.sha }}", preflightPlan["env"].AsMapping()["GITHUB_PULL_REQUEST_BASE_SHA"].AsScalar());
+        Assert.Equal("${{ github.event.before }}", preflightPlan["env"].AsMapping()["GITHUB_PUSH_BEFORE"].AsScalar());
         var preflightRun = preflightPlan["run"].AsScalar();
         Assert.Contains(" collect --repository ", preflightRun);
         Assert.Contains("source.baseCommit", preflightRun);
@@ -874,6 +875,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("native_coverage_inventory=$($inventory | ConvertTo-Json -Compress -Depth 8)", preflightRun);
         Assert.DoesNotContain("native_coverage_matrix=", preflightRun, StringComparison.Ordinal);
         Assert.Contains("$v3DiffBase = [string]$env:GITHUB_PULL_REQUEST_BASE_SHA", preflightRun);
+        Assert.Contains("$v3DiffBase = [string]$source.baseCommit", preflightRun);
+        Assert.Contains("$v3DiffBase -cne $env:GITHUB_PUSH_BEFORE", preflightRun);
+        Assert.Contains("$source.headCommit -cne $env:GITHUB_SHA", preflightRun);
         const string selectDiffBase = "$selectedDiffBase = if ($selection.useV3FanIn) { $v3DiffBase } elseif ($isPullRequest) { $source.baseCommit } else { '' }";
         Assert.Contains(selectDiffBase, preflightRun);
         Assert.True(preflightRun.IndexOf("$v3DiffBase -cnotmatch '^[0-9a-f]{40}$'", StringComparison.Ordinal)
@@ -1780,6 +1784,8 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         const string project = "ForgeTrust.AppSurface.Evidence.Observation.Qualification";
         const string nativeRoot = $"tools/{project}/native";
         var discovery = bind["run"].AsScalar();
+        Assert.Contains("checkpoint1-${C1_SELECTOR}-evidence", discovery);
+        Assert.Contains("checkpoint1-${C1_SELECTOR}-inputs", discovery);
         Assert.Contains($"Path('{nativeRoot}').resolve()", discovery);
         Assert.Contains("loader.discover(str(root), pattern='test_*.py')", discovery);
         Assert.Contains("suite.countTestCases() == 0", discovery);
@@ -1805,8 +1811,12 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("boolean", input["type"].AsScalar());
         Assert.Equal(EventHeadExpression, qualification["env"].AsMapping()["C1_SOURCE"].AsScalar());
         var workerJob = qualification["jobs"].AsMapping()["worker-selector"].AsMapping();
-        Assert.Equal("None", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
-        Assert.DoesNotContain(new YamlScalarNode("strategy"), workerJob.Children.Keys);
+        var strategy = workerJob["strategy"].AsMapping();
+        Assert.Equal("false", strategy["fail-fast"].AsScalar());
+        var matrix = strategy["matrix"].AsMapping();
+        Assert.Single(matrix.Children);
+        Assert.Equal(["None", "N05", "N06"], matrix["selector"].AsSequence().Select(node => node.AsScalar()));
+        Assert.Equal("${{ matrix.selector }}", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
         var workers = workerJob["steps"].AsSequence();
         var original = FindStep(workers, "Execute the fixed genuine Linux procedure with its original clocks");
         var pristine = FindStep(workers, "Retain current selector receipts and private diagnostics");
@@ -1826,7 +1836,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("steps.native.outputs.driver_returned == 'true'",
             FindStep(workers, "Validate bounded private artifacts")["if"].AsScalar());
         Assert.Contains("observation-coverage.py capture", replay["run"].AsScalar());
-        const string collectCoverage = "${{ success() && inputs.requires_solution_coverage }}";
+        Assert.Equal("issue779-checkpoint1-selector-${{ matrix.selector }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            pristine["with"].AsMapping()["name"].AsScalar());
+        const string collectCoverage = "${{ success() && inputs.requires_solution_coverage && matrix.selector == 'None' }}";
         Assert.Equal(collectCoverage, replay["if"].AsScalar());
         Assert.Equal(collectCoverage, upload["if"].AsScalar());
 
@@ -2018,14 +2030,15 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         var deploy = jobs["deploy-appsurface-docs"].AsMapping();
         Assert.Equal(["export-appsurface-docs", "build", "coverage-manifest-gate"],
             deploy["needs"].AsSequence().Select(node => node.AsScalar()));
-        Assert.Equal("${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}", deploy["if"].AsScalar());
+        Assert.Contains("!cancelled()", deploy["if"].AsScalar(), StringComparison.Ordinal);
+        Assert.Equal("${{ github.event_name == 'pull_request' }}", jobs["path-policy"].AsMapping()["if"].AsScalar());
+        Assert.Contains("path-policy", jobs["coverage-manifest-gate"].AsMapping()["needs"].AsSequence().Select(node => node.AsScalar()));
     }
 
     /// <summary>
-    /// The pnpm and Node.js setup steps are repeated across the repository's ordinary workflows. Pins the pnpm version to
-    /// <c>Web/package.json</c>'s <c>packageManager</c> and every Node.js major to one value, so a toolchain bump that misses
-    /// a copy fails here instead of running that workflow's web build on a different toolchain. The evidence-profile
-    /// study workflows take their versions as inputs on purpose and are excluded.
+    /// Checks each pnpm setup against the checkout it builds. Ordinary workflows use the current Web manifest.
+    /// The untimed replay must check out the recorded fixture and use the pnpm version from its receipt.
+    /// All fixed Node.js majors must agree. The paired study workflows take their versions as inputs.
     /// </summary>
     [Fact]
     public void WorkflowWebToolchainPinsMatchThePackageManagerDeclaration()
@@ -2036,7 +2049,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.StartsWith("pnpm@", packageManager, StringComparison.Ordinal);
         var pnpmVersion = packageManager["pnpm@".Length..];
         var pnpmPins = new List<string>();
+        var replayPnpmPins = new List<string>();
         var nodePins = new List<string>();
+        const string replayFile = "evidence-profile-replay.yml";
         foreach (var file in Directory.EnumerateFiles(TestPathUtils.PathUnder(repository, ".github", "workflows"), "*.yml")
             .Where(file => !Path.GetFileName(file).StartsWith("evidence-profile-study", StringComparison.Ordinal)))
         {
@@ -2052,7 +2067,13 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
                     var name = step.Children.TryGetValue(new YamlScalarNode("name"), out var named) ? named.AsScalar() : uses.AsScalar();
                     var location = $"{Path.GetFileName(file)} step '{name}'";
                     if (uses.AsScalar().StartsWith("pnpm/action-setup@", StringComparison.Ordinal))
-                        pnpmPins.Add(location + " pnpm " + with["version"].AsScalar());
+                    {
+                        var version = with["version"].AsScalar();
+                        if (Path.GetFileName(file) == replayFile)
+                            replayPnpmPins.Add(version);
+                        else
+                            pnpmPins.Add(location + " pnpm " + version);
+                    }
                     else if (uses.AsScalar().StartsWith("actions/setup-node@", StringComparison.Ordinal))
                         nodePins.Add(location + " node " + with["node-version"].AsScalar());
                 }
@@ -2061,6 +2082,14 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
 
         Assert.NotEmpty(pnpmPins);
         Assert.All(pnpmPins, pin => Assert.EndsWith(" pnpm " + pnpmVersion, pin, StringComparison.Ordinal));
+        using var receipt = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(
+            repository, ".github", "studies", "issue-780", "untimed-replay-parity.json")));
+        var replay = LoadWorkflow(repository, replayFile);
+        var replaySteps = replay["jobs"].AsMapping()["package-gate"].AsMapping()["steps"].AsSequence();
+        Assert.Equal("${{ env.FIXTURE_HEAD }}", FindStep(replaySteps, "Checkout code")["with"].AsMapping()["ref"].AsScalar());
+        Assert.Equal(receipt.RootElement.GetProperty("fixtureHead").GetString(), replay["env"].AsMapping()["FIXTURE_HEAD"].AsScalar());
+        var toolchain = receipt.RootElement.GetProperty("runnerFacts").GetProperty("replay").GetProperty("toolchain");
+        Assert.Equal(toolchain.GetProperty("pnpm").GetString(), Assert.Single(replayPnpmPins));
         Assert.NotEmpty(nodePins);
         Assert.Single(nodePins.Select(pin => pin[(pin.LastIndexOf(" node ", StringComparison.Ordinal) + 6)..]).Distinct(StringComparer.Ordinal));
     }

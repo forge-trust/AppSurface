@@ -10,73 +10,206 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class EvidenceContractSchemaCommandTests
 {
+    private static readonly string[] ContractVersions = ["1.2", "1.3", "1.4"];
+
     [Fact]
-    public void Version12SchemaMatchesTheCheckedInOverlayByteForByte()
+    public void DefaultAndExplicitVersionsMatchTheirCheckedInOverlaysByteForByte()
     {
         var repositoryRoot = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
         Assert.True(EvidenceContractSchemaGenerator.IsCurrent(repositoryRoot),
-            "Run schema-generate with ForgeTrust.AppSurface.Evidence.Validation to update the checked-in 1.2 schema.");
+            "Run schema-generate with ForgeTrust.AppSurface.Evidence.Validation to update the checked-in 1.2, 1.3, and 1.4 schemas.");
+        foreach (var version in ContractVersions)
+        {
+            Assert.True(EvidenceContractSchemaGenerator.IsCurrent(repositoryRoot, version),
+                $"Run schema-generate --contract-version {version} to update the checked-in {version} schema.");
+        }
+    }
+
+    [Theory]
+    [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
+    public async Task ExplicitSchemaVersionSelectionKeepsOutputsSeparateAndComposesOnlyThroughSelectedVersion(string version)
+    {
+        using var fixture = TestDirectory.Create();
+        var paths = CreateVersionedRepository(fixture.Path);
+
+        // Later overlays are deliberately invalid. An explicit selection must stop at its own overlay.
+        foreach (var later in ContractVersions.SkipWhile(candidate => candidate != version).Skip(1))
+        {
+            await File.WriteAllTextAsync(paths.Overlay(later), "[");
+        }
+
+        var originalOutputs = await SeedOutputsAsync(paths);
+        await AssertSchemaCommandFailureAsync(fixture.Path, "schema-verify",
+            $"The Evidence Contracts {version} schema has drifted. Run schema-generate --contract-version {version} to update it.", version);
+        Assert.Equal(0, await RunSchemaCommandAsync("schema-generate", fixture.Path, version));
+        Assert.Equal(0, await RunSchemaCommandAsync("schema-verify", fixture.Path, version));
+
+        var selectedSchema = paths.Schema(version);
+        using (var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(selectedSchema)))
+        {
+            var root = schema.RootElement;
+            Assert.True(root.GetProperty("version12").GetBoolean());
+            Assert.Equal(version is "1.3" or "1.4", root.TryGetProperty("version13", out _));
+            Assert.Equal(version is "1.4", root.TryGetProperty("version14", out _));
+        }
+
+        foreach (var candidate in ContractVersions.Where(candidate => candidate != version))
+        {
+            Assert.Equal(originalOutputs[candidate], await File.ReadAllBytesAsync(paths.Schema(candidate)));
+        }
+
+        var generated = await File.ReadAllBytesAsync(selectedSchema);
+        await File.WriteAllTextAsync(paths.Overlay(version), """[{"op":"remove","path":"/missing"}]""");
+        Assert.Equal(1, await RunSchemaCommandAsync("schema-generate", fixture.Path, version));
+        Assert.Equal(generated, await File.ReadAllBytesAsync(selectedSchema));
+    }
+
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("1.5")]
+    [InlineData("2.0")]
+    [InlineData("../1.3")]
+    public async Task SchemaCommandsRejectUnmaintainedVersions(string version)
+    {
+        using var fixture = TestDirectory.Create();
+        foreach (var command in new[] { "schema-generate", "schema-verify" })
+        {
+            using var console = new FakeInMemoryConsole();
+            Assert.Equal(2, await ValidatorProgram.RunAsync(
+                [command, "--repository", fixture.Path, "--contract-version", version], console: console));
+            Assert.Contains("--contract-version must be 1.2, 1.3 or 1.4.", console.ReadErrorString(), StringComparison.Ordinal);
+        }
+
+        var paths = new SchemaMaintenancePaths(fixture.Path);
+        Assert.All(ContractVersions, candidate => Assert.False(File.Exists(paths.Schema(candidate))));
     }
 
     [Fact]
     public async Task SchemaCommandsRegenerateDriftedOutputAndPreserveItWhenTheOverlayIsInvalid()
     {
         using var fixture = TestDirectory.Create();
-        var source = GetSchemaMaintenancePaths(PathUtils.FindRepositoryRoot(AppContext.BaseDirectory));
+        var source = new SchemaMaintenancePaths(PathUtils.FindRepositoryRoot(AppContext.BaseDirectory));
         var paths = CreateSchemaMaintenanceRepository(fixture.Path,
-            (await File.ReadAllTextAsync(source.BaseSchema)).ReplaceLineEndings("\r\n"),
-            (await File.ReadAllTextAsync(source.Overlay)).ReplaceLineEndings("\r\n"));
-        var expected = await File.ReadAllBytesAsync(source.GeneratedSchema);
-        const string drift = "The Evidence Contracts 1.2 schema has drifted. Run schema-generate to update it.";
+            (await File.ReadAllTextAsync(source.BaseSchema)).ReplaceLineEndings("\r\n"), "[]");
+        var expected = new Dictionary<string, byte[]>();
+        foreach (var version in ContractVersions)
+        {
+            var overlay = await File.ReadAllTextAsync(source.Overlay(version));
+            await File.WriteAllTextAsync(paths.Overlay(version), overlay.ReplaceLineEndings("\r\n"));
+            expected[version] = await File.ReadAllBytesAsync(source.Schema(version));
+            Assert.False(File.Exists(paths.Schema(version)));
+        }
 
-        Assert.False(File.Exists(paths.GeneratedSchema));
+        const string drift = "The Evidence Contracts 1.2, 1.3 or 1.4 schema has drifted. Run schema-generate to update all three.";
+
         await AssertSchemaCommandFailureAsync(fixture.Path, "schema-verify", drift);
-        await File.WriteAllTextAsync(paths.GeneratedSchema, "{}\n");
-
+        await SeedOutputsAsync(paths);
         await AssertSchemaCommandFailureAsync(fixture.Path, "schema-verify", drift);
         Assert.Equal(0, await RunAsync("schema-generate"));
-        var generated = await File.ReadAllBytesAsync(paths.GeneratedSchema);
-        Assert.DoesNotContain((byte)'\r', generated);
-        Assert.Equal(expected, generated);
+        await AssertOutputsAsync(paths, expected);
+        Assert.All(expected.Values, bytes => Assert.DoesNotContain((byte)'\r', bytes));
         Assert.Equal(0, await RunAsync("schema-verify"));
 
-        await File.WriteAllTextAsync(paths.Overlay, """[{"op":"remove","path":"/missing"}]""");
-        Assert.Equal(1, await RunAsync("schema-generate"));
-        Assert.Equal(expected, await File.ReadAllBytesAsync(paths.GeneratedSchema));
+        foreach (var version in ContractVersions)
+        {
+            await File.WriteAllTextAsync(paths.Schema(version), "{}\n");
+            await AssertSchemaCommandFailureAsync(fixture.Path, "schema-verify", drift);
+            Assert.Equal(0, await RunAsync("schema-generate"));
+            await AssertOutputsAsync(paths, expected);
+        }
+
+        await File.WriteAllTextAsync(paths.Overlay("1.2"), """[{"op":"remove","path":"/missing"}]""");
+        await AssertSchemaCommandFailureAsync(fixture.Path, "schema-generate",
+            "Evidence Contracts schema-generate failed. The 1.2 overlay operation 1: remove requires an existing target property.");
+        await AssertOutputsAsync(paths, expected);
 
         Task<int> RunAsync(string command) => ValidatorProgram.RunAsync([command, "--repository", fixture.Path]);
     }
 
     [Theory]
+    [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
+    public async Task InvalidRequiredOverlayDoesNotChangeAnyGeneratedSchema(string version)
+    {
+        using var fixture = TestDirectory.Create();
+        var paths = CreateVersionedRepository(fixture.Path);
+        await File.WriteAllTextAsync(paths.Overlay(version), """[{"op":"remove","path":"/missing"}]""");
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths,
+            $"The {version} overlay operation 1: remove requires an existing target property.");
+    }
+
+    [Fact]
+    public async Task DefaultSchemaCommandsComposeAllVersionsInOrder()
+    {
+        using var fixture = TestDirectory.Create();
+        var paths = CreateVersionedRepository(fixture.Path);
+
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-generate", "--repository", fixture.Path]));
+        using var schema12 = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.Schema("1.2")));
+        using var schema13 = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.Schema("1.3")));
+        using var schema14 = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.Schema("1.4")));
+        Assert.True(schema12.RootElement.GetProperty("version12").GetBoolean());
+        Assert.False(schema12.RootElement.TryGetProperty("version13", out _));
+        Assert.False(schema12.RootElement.TryGetProperty("version14", out _));
+        Assert.True(schema13.RootElement.GetProperty("version12").GetBoolean());
+        Assert.True(schema13.RootElement.GetProperty("version13").GetBoolean());
+        Assert.False(schema13.RootElement.TryGetProperty("version14", out _));
+        Assert.True(schema14.RootElement.GetProperty("version12").GetBoolean());
+        Assert.True(schema14.RootElement.GetProperty("version13").GetBoolean());
+        Assert.True(schema14.RootElement.GetProperty("version14").GetBoolean());
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-verify", "--repository", fixture.Path]));
+    }
+
+    [Theory]
     [InlineData("[", "The 1.2 overlay is not valid JSON.")]
     [InlineData("{}", "The 1.2 overlay must be a JSON array.")]
-    [InlineData("[null]", "Overlay operation 1: each operation must be a JSON object.")]
-    [InlineData("""[{"op":"replace","path":"overlay-content-probe","value":{}}]""", "Overlay operation 1: path must be an absolute JSON Pointer")]
-    [InlineData("""[{"op":"replace","path":"/","value":{}}]""", "Overlay operation 1: path must end with a nonempty property name.")]
-    [InlineData("""[{"op":"add","path":"/overlay-content-probe~","value":{}}]""", "Overlay operation 1: path contains an invalid JSON Pointer escape.")]
-    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"add","path":"/overlay-content-probe~2/child","value":{}}]""", "Overlay operation 2: path contains an invalid JSON Pointer escape.")]
-    [InlineData("""[{"op":"add","path":"/overlay-content-probe~2","value":{}}]""", "Overlay operation 1: path contains an invalid JSON Pointer escape.")]
-    [InlineData("""[{"op":"replace","path":"/missing/child","value":{}}]""", "Overlay operation 1: path references a missing parent property.")]
-    [InlineData("""[{"op":"remove","path":"/$defs/Plan/required/0"}]""", "Overlay operation 1: path must select an object property or append")]
-    [InlineData("""[{"op":"add","path":"/$defs/Plan/required/0","value":"RequestedProfileId"}]""", "Overlay operation 1: path must select an object property or append")]
-    [InlineData("""[{"path":"/$defs/Plan","value":{}}]""", "Overlay operation 1: op is required.")]
-    [InlineData("""[{"op":3,"path":"/$defs/Plan"}]""", "Overlay operation 1: op must be a string.")]
-    [InlineData("""[{"op":"overlay-content-probe","path":"/$defs/Plan"}]""", "Overlay operation 1: op must be add, replace, or remove.")]
-    [InlineData("""[{"op":"replace","path":"/$defs/Plan"}]""", "Overlay operation 1: value is required")]
-    [InlineData("""[{"op":"add","path":"/$defs/Plan","value":{}}]""", "Overlay operation 1: add cannot target an existing property.")]
-    [InlineData("""[{"op":"replace","path":"/overlay-content-probe","value":{}}]""", "Overlay operation 1: replace requires an existing target property.")]
-    [InlineData("""[{"op":"remove","path":"/$defs/Plan"},{"op":"remove","path":"/overlay-content-probe"}]""", "Overlay operation 2: remove requires an existing target property.")]
-    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"remove","path":"/$defs/Plan","\u0070ath":"/overlay-content-probe"}]""", "Overlay operation 2: operation contains duplicate JSON property names.")]
-    [InlineData("""[{"op":"add","path":"/example","value":{"overlay-content-probe":1,"overlay-content-probe":2}}]""", "Overlay operation 1: operation contains duplicate JSON property names.")]
-    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"add","path":"/overlay-content-probe\uD800","value":true}]""", "Overlay operation 2: operation contains invalid Unicode")]
-    [InlineData("""[{"op":"add","path":"/example","value":{"overlay-content-probe\uD800":true}}]""", "Overlay operation 1: operation contains invalid Unicode")]
-    [InlineData("""[{"op":"add","path":"/example","value":{"examples":["overlay-content-probe\uDC00"]}}]""", "Overlay operation 1: operation contains invalid Unicode")]
+    [InlineData("[null]", "The 1.2 overlay operation 1: each operation must be a JSON object.")]
+    [InlineData("""[{"op":"replace","path":"overlay-content-probe","value":{}}]""", "The 1.2 overlay operation 1: path must be an absolute JSON Pointer")]
+    [InlineData("""[{"op":"replace","path":"/","value":{}}]""", "The 1.2 overlay operation 1: path must end with a nonempty property name.")]
+    [InlineData("""[{"op":"add","path":"/overlay-content-probe~","value":{}}]""", "The 1.2 overlay operation 1: path contains an invalid JSON Pointer escape.")]
+    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"add","path":"/overlay-content-probe~2/child","value":{}}]""", "The 1.2 overlay operation 2: path contains an invalid JSON Pointer escape.")]
+    [InlineData("""[{"op":"add","path":"/overlay-content-probe~2","value":{}}]""", "The 1.2 overlay operation 1: path contains an invalid JSON Pointer escape.")]
+    [InlineData("""[{"op":"replace","path":"/missing/child","value":{}}]""", "The 1.2 overlay operation 1: path references a missing parent property.")]
+    [InlineData("""[{"op":"remove","path":"/$defs/Plan/required/0"}]""", "The 1.2 overlay operation 1: path must select an object property or append")]
+    [InlineData("""[{"op":"add","path":"/$defs/Plan/required/0","value":"RequestedProfileId"}]""", "The 1.2 overlay operation 1: path must select an object property or append")]
+    [InlineData("""[{"path":"/$defs/Plan","value":{}}]""", "The 1.2 overlay operation 1: op is required.")]
+    [InlineData("""[{"op":3,"path":"/$defs/Plan"}]""", "The 1.2 overlay operation 1: op must be a string.")]
+    [InlineData("""[{"op":"overlay-content-probe","path":"/$defs/Plan"}]""", "The 1.2 overlay operation 1: op must be add, replace, or remove.")]
+    [InlineData("""[{"op":"replace","path":"/$defs/Plan"}]""", "The 1.2 overlay operation 1: value is required")]
+    [InlineData("""[{"op":"add","path":"/$defs/Plan","value":{}}]""", "The 1.2 overlay operation 1: add cannot target an existing property.")]
+    [InlineData("""[{"op":"replace","path":"/overlay-content-probe","value":{}}]""", "The 1.2 overlay operation 1: replace requires an existing target property.")]
+    [InlineData("""[{"op":"remove","path":"/$defs/Plan"},{"op":"remove","path":"/overlay-content-probe"}]""", "The 1.2 overlay operation 2: remove requires an existing target property.")]
+    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"remove","path":"/$defs/Plan","\u0070ath":"/overlay-content-probe"}]""", "The 1.2 overlay operation 2: operation contains duplicate JSON property names.")]
+    [InlineData("""[{"op":"add","path":"/example","value":{"overlay-content-probe":1,"overlay-content-probe":2}}]""", "The 1.2 overlay operation 1: operation contains duplicate JSON property names.")]
+    [InlineData("""[{"op":"add","path":"/title","value":"title"},{"op":"add","path":"/overlay-content-probe\uD800","value":true}]""", "The 1.2 overlay operation 2: operation contains invalid Unicode")]
+    [InlineData("""[{"op":"add","path":"/example","value":{"overlay-content-probe\uD800":true}}]""", "The 1.2 overlay operation 1: operation contains invalid Unicode")]
+    [InlineData("""[{"op":"add","path":"/example","value":{"examples":["overlay-content-probe\uDC00"]}}]""", "The 1.2 overlay operation 1: operation contains invalid Unicode")]
     public async Task InvalidSchemaOverlaysReportTheReasonAndPreserveExistingOutput(string overlay, string expectedDiagnostic)
     {
         using var fixture = TestDirectory.Create();
         var paths = CreateSchemaMaintenanceRepository(fixture.Path,
             """{"$defs":{"Plan":{"required":["ContractVersion"]}}}""", overlay);
-        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths.GeneratedSchema, expectedDiagnostic);
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths, expectedDiagnostic);
+    }
+
+    [Theory]
+    [InlineData("1.3", "[", "is not valid JSON.")]
+    [InlineData("1.4", "[", "is not valid JSON.")]
+    [InlineData("1.3", "{}", "must be a JSON array.")]
+    [InlineData("1.4", "{}", "must be a JSON array.")]
+    [InlineData("1.3", "[null]", "operation 1: each operation must be a JSON object.")]
+    [InlineData("1.4", "[null]", "operation 1: each operation must be a JSON object.")]
+    [InlineData("1.3", """[{"op":"remove","path":"/missing"}]""", "operation 1: remove requires an existing target property.")]
+    [InlineData("1.4", """[{"op":"remove","path":"/missing"}]""", "operation 1: remove requires an existing target property.")]
+    public async Task InvalidLaterOverlaysIdentifyTheirVersionAndPreserveAllOutputs(string version, string overlay, string reason)
+    {
+        using var fixture = TestDirectory.Create();
+        var paths = CreateSchemaMaintenanceRepository(fixture.Path, "{}", "[]");
+        await File.WriteAllTextAsync(paths.Overlay(version), overlay);
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths, $"The {version} overlay {reason}");
     }
 
     [Theory]
@@ -90,18 +223,22 @@ public sealed class EvidenceContractSchemaCommandTests
     {
         using var fixture = TestDirectory.Create();
         var paths = CreateSchemaMaintenanceRepository(fixture.Path, baseSchema, overlay);
-        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths.GeneratedSchema, expectedDiagnostic);
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths, expectedDiagnostic);
     }
 
     [Theory]
-    [InlineData(SchemaInput.BaseSchema, false)]
-    [InlineData(SchemaInput.Overlay, false)]
-    [InlineData(SchemaInput.Overlay, true)]
-    public async Task SchemaCommandsIdentifyUnavailableInputs(SchemaInput inputRole, bool isDirectory)
+    [InlineData(null, false)]
+    [InlineData("1.2", false)]
+    [InlineData("1.2", true)]
+    [InlineData("1.3", false)]
+    [InlineData("1.3", true)]
+    [InlineData("1.4", false)]
+    [InlineData("1.4", true)]
+    public async Task SchemaCommandsIdentifyUnavailableInputs(string? overlayVersion, bool isDirectory)
     {
         using var fixture = TestDirectory.Create();
         var paths = CreateSchemaMaintenanceRepository(fixture.Path, "{}", "[]");
-        var input = inputRole == SchemaInput.Overlay ? paths.Overlay : paths.BaseSchema;
+        var input = overlayVersion is null ? paths.BaseSchema : paths.Overlay(overlayVersion);
         File.Delete(input);
         if (isDirectory)
         {
@@ -112,26 +249,32 @@ public sealed class EvidenceContractSchemaCommandTests
         var expectedDiagnostic = isDirectory
             ? $"Could not read schema input '{fileName}'."
             : $"Required schema input '{fileName}' was not found.";
-        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths.GeneratedSchema, expectedDiagnostic);
+        await AssertSchemaCommandsRejectInputAsync(fixture.Path, paths, expectedDiagnostic);
     }
 
-    [Fact]
-    public async Task SchemaCommandsReportDirectoryAtGeneratedSchemaPath()
+    [Theory]
+    [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
+    public async Task SchemaCommandsReportDirectoryAtGeneratedSchemaPath(string version)
     {
         using var fixture = TestDirectory.Create();
         var paths = CreateSchemaMaintenanceRepository(fixture.Path, "{}", "[]");
-        Directory.CreateDirectory(paths.GeneratedSchema);
-        var existingFile = TestPathUtils.PathUnder(paths.GeneratedSchema, "existing.txt");
+        Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-generate", "--repository", fixture.Path]));
+        var generatedSchema = paths.Schema(version);
+        File.Delete(generatedSchema);
+        Directory.CreateDirectory(generatedSchema);
+        var existingFile = TestPathUtils.PathUnder(generatedSchema, "existing.txt");
         await File.WriteAllTextAsync(existingFile, "keep existing contents");
-        var fileName = Path.GetFileName(paths.GeneratedSchema);
+        var fileName = Path.GetFileName(generatedSchema);
 
         await AssertSchemaCommandFailureAsync(fixture.Path, "schema-verify",
-            $"Evidence Contracts schema-verify failed. Could not read generated schema '{fileName}'.");
+            $"Evidence Contracts schema-verify failed. Could not read generated schema '{fileName}'.", version);
         await AssertSchemaCommandFailureAsync(fixture.Path, "schema-generate",
-            $"Evidence Contracts schema-generate failed. Could not write generated schema '{fileName}'.");
+            $"Evidence Contracts schema-generate failed. Could not write generated schema '{fileName}'.", version);
 
         Assert.Equal("keep existing contents", await File.ReadAllTextAsync(existingFile));
-        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(paths.GeneratedSchema)!, "*.tmp"));
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(generatedSchema)!, "*.tmp"));
     }
 
     [Fact]
@@ -148,7 +291,7 @@ public sealed class EvidenceContractSchemaCommandTests
             """);
 
         Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-generate", "--repository", fixture.Path]));
-        using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.GeneratedSchema));
+        using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.Schema("1.2")));
         var item = schema.RootElement.GetProperty("properties").GetProperty("item");
         Assert.Equal(JsonValueKind.Null, item.GetProperty("default").ValueKind);
         Assert.Equal(JsonValueKind.Null, item.GetProperty("const").ValueKind);
@@ -168,7 +311,7 @@ public sealed class EvidenceContractSchemaCommandTests
             """);
 
         Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-generate", "--repository", fixture.Path]));
-        using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.GeneratedSchema));
+        using var schema = JsonDocument.Parse(await File.ReadAllBytesAsync(paths.Schema("1.2")));
         Assert.True(schema.RootElement.GetProperty("~parent").GetProperty("a/b").GetProperty("~1").GetProperty("/").GetBoolean());
         Assert.Equal(0, await ValidatorProgram.RunAsync(["schema-verify", "--repository", fixture.Path]));
     }
@@ -190,7 +333,7 @@ public sealed class EvidenceContractSchemaCommandTests
             console: console));
         Assert.Contains(option, console.ReadErrorString(), StringComparison.Ordinal);
 
-        Assert.False(File.Exists(paths.GeneratedSchema));
+        Assert.All(ContractVersions, version => Assert.False(File.Exists(paths.Schema(version))));
         Assert.False(File.Exists(alternateOutput));
     }
 
@@ -204,22 +347,47 @@ public sealed class EvidenceContractSchemaCommandTests
         Assert.Equal("Invalid option: --repository must be a valid path.", console.ReadErrorString().Trim());
     }
 
-    private static async Task AssertSchemaCommandsRejectInputAsync(string repository, string generated, string expectedDiagnostic)
+    private static async Task AssertSchemaCommandsRejectInputAsync(
+        string repository,
+        SchemaMaintenancePaths paths,
+        string expectedDiagnostic)
     {
-        var existingOutput = Encoding.UTF8.GetBytes("existing schema bytes\n");
-        await File.WriteAllBytesAsync(generated, existingOutput);
-
+        var existing = await SeedOutputsAsync(paths);
         foreach (var operation in new[] { "schema-generate", "schema-verify" })
         {
             await AssertSchemaCommandFailureAsync(repository, operation, $"Evidence Contracts {operation} failed. {expectedDiagnostic}");
-            Assert.Equal(existingOutput, await File.ReadAllBytesAsync(generated));
+            await AssertOutputsAsync(paths, existing);
         }
     }
 
-    private static async Task AssertSchemaCommandFailureAsync(string repository, string command, string expectedDiagnostic)
+    private static async Task<Dictionary<string, byte[]>> SeedOutputsAsync(SchemaMaintenancePaths paths)
+    {
+        var outputs = new Dictionary<string, byte[]>();
+        foreach (var version in ContractVersions)
+        {
+            outputs[version] = Encoding.UTF8.GetBytes($"existing {version} schema bytes\n");
+            await File.WriteAllBytesAsync(paths.Schema(version), outputs[version]);
+        }
+
+        return outputs;
+    }
+
+    private static async Task AssertOutputsAsync(SchemaMaintenancePaths paths, IReadOnlyDictionary<string, byte[]> expected)
+    {
+        foreach (var version in ContractVersions)
+        {
+            Assert.Equal(expected[version], await File.ReadAllBytesAsync(paths.Schema(version)));
+        }
+    }
+
+    private static async Task AssertSchemaCommandFailureAsync(
+        string repository,
+        string command,
+        string expectedDiagnostic,
+        string? contractVersion = null)
     {
         using var console = new FakeInMemoryConsole();
-        var result = await ValidatorProgram.RunAsync([command, "--repository", repository], console: console);
+        var result = await RunSchemaCommandAsync(command, repository, contractVersion, console);
 
         Assert.Equal(1, result);
         Assert.Empty(console.ReadOutputString());
@@ -227,29 +395,57 @@ public sealed class EvidenceContractSchemaCommandTests
         Assert.DoesNotContain("content-probe", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
-    private static (string BaseSchema, string Overlay, string GeneratedSchema) CreateSchemaMaintenanceRepository(
-        string repositoryRoot, string baseSchema, string overlay)
+    private static Task<int> RunSchemaCommandAsync(
+        string command,
+        string repository,
+        string? contractVersion,
+        FakeInMemoryConsole? console = null)
     {
-        var paths = GetSchemaMaintenancePaths(repositoryRoot);
-        Directory.CreateDirectory(Path.GetDirectoryName(paths.BaseSchema)!);
-        Directory.CreateDirectory(Path.GetDirectoryName(paths.Overlay)!);
-        File.WriteAllText(paths.BaseSchema, baseSchema);
-        File.WriteAllText(paths.Overlay, overlay);
+        var arguments = new List<string> { command, "--repository", repository };
+        if (contractVersion is not null)
+        {
+            arguments.Add("--contract-version");
+            arguments.Add(contractVersion);
+        }
+
+        return ValidatorProgram.RunAsync(arguments.ToArray(), console: console);
+    }
+
+    private static SchemaMaintenancePaths CreateVersionedRepository(string repositoryRoot)
+    {
+        var paths = CreateSchemaMaintenanceRepository(repositoryRoot, """{"title":"base"}""", "[]");
+        foreach (var version in ContractVersions)
+        {
+            var marker = version.Replace(".", "", StringComparison.Ordinal);
+            File.WriteAllText(paths.Overlay(version), $$"""[{"op":"add","path":"/version{{marker}}","value":true}]""");
+        }
+
         return paths;
     }
 
-    private static (string BaseSchema, string Overlay, string GeneratedSchema) GetSchemaMaintenancePaths(string repositoryRoot)
+    private static SchemaMaintenancePaths CreateSchemaMaintenanceRepository(string repositoryRoot, string baseSchema, string overlay12)
     {
-        var contracts = TestPathUtils.PathUnder(repositoryRoot, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts");
-        return (
-            TestPathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.1.schema.json"),
-            TestPathUtils.PathUnder(contracts, "schema-generation", "evidence-contracts-1.2.overlay.json"),
-            TestPathUtils.PathUnder(contracts, "schemas", "evidence-contracts-1.2.schema.json"));
+        var paths = new SchemaMaintenancePaths(repositoryRoot);
+        Directory.CreateDirectory(Path.GetDirectoryName(paths.BaseSchema)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(paths.Overlay("1.2"))!);
+        File.WriteAllText(paths.BaseSchema, baseSchema);
+        foreach (var version in ContractVersions)
+        {
+            File.WriteAllText(paths.Overlay(version), version == "1.2" ? overlay12 : "[]");
+        }
+
+        return paths;
     }
 
-    public enum SchemaInput
+    /// <summary>Resolves independent fixture and checked-in paths using the public schema naming convention.</summary>
+    private sealed class SchemaMaintenancePaths(string repositoryRoot)
     {
-        BaseSchema,
-        Overlay,
+        private readonly string _contracts = TestPathUtils.PathUnder(repositoryRoot, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts");
+
+        internal string BaseSchema => Schema("1.1");
+        internal string Overlay(string version) =>
+            TestPathUtils.PathUnder(_contracts, "schema-generation", $"evidence-contracts-{version}.overlay.json");
+        internal string Schema(string version) =>
+            TestPathUtils.PathUnder(_contracts, "schemas", $"evidence-contracts-{version}.schema.json");
     }
 }

@@ -179,6 +179,20 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     }
 
     [Fact]
+    public void CandidateFeed_OnlyReusesTheCliBuildForItsBundledLibraries()
+    {
+        var request = new PackedCandidateFeed.Request(_root, TestDotnetHost.ResolveExisting(),
+            TestPathUtils.PathUnder(_root, "feed"), "1.0.0", new string('a', 40), PackedCandidateFeed.Mode.Reuse);
+        var packages = PackedCandidatePackages.RequiredArchives.Concat(PackedCandidatePackages.OptionalArchives).ToArray();
+
+        Assert.Equal(new[] { PackedCandidatePackages.ToolId, PackedCandidatePackages.ReadinessId, PackedCandidatePackages.AspireId },
+            packages.Where(package => !request.ReusesToolBuild(package)).Select(package => package.Id));
+        Assert.DoesNotContain(packages, (request with { ToolArchive = "cli.nupkg", NoRestore = true }).ReusesToolBuild);
+        Assert.DoesNotContain(packages, (request with { Selection = PackedCandidateFeed.Mode.ExtendNeutral }).ReusesToolBuild);
+        Assert.DoesNotContain(packages, (request with { Selection = PackedCandidateFeed.Mode.Neutral }).ReusesToolBuild);
+    }
+
+    [Fact]
     public async Task DirectCandidateFeedRequests_ApplyTheSameRulesAsTheCommandBeforeCreatingOutput()
     {
         var output = TestPathUtils.PathUnder(_root, "feed-output");

@@ -4,8 +4,8 @@
 EvidenceHost. It owns Linux process supervision, authenticated worker control, and final filesystem custody.
 It is not a separately supported or packable API and it does not load Coverage or Aspire.
 
-The checkpoint-one baseline runs the empty Observation worker for N01–N03. The protected worker accepts only the
-empty Observation plan and produces an informational receipt. The [worker acceptance matrix](#worker-acceptance-matrix)
+The Linux workflow runs the empty Observation worker for N01–N03 and checks occupied and symlinked
+artifact slots in N05 and N06. Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
 maps N01–N16 to the current regressions and outstanding checks. Consult the in-tree
 [native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
@@ -155,10 +155,11 @@ its causal ordering are documented with the [qualification workflow](https://git
 
 ## Build and portable checks
 
-The library and qualifier both import `ObservationQualification.props`. It accepts
-`EvidencePrivateQualification=None` for the protected N01–N03 workload. The Linux workflow performs an
-ordinary qualification run on every pull request. When Build selects solution coverage, the workflow also
-replays the same workload to measure the supervisor and worker. Both projects are excluded from package publication.
+The library and qualifier import [ObservationQualification.props](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/ObservationQualification.props).
+The default `EvidencePrivateQualification=None` builds the N01–N03 workload. The two private builds,
+`N05` and `N06`, each compile a single [slot fixture](LinuxRunWorkspace.SlotNegative.cs) into the supervisor.
+The worker always runs the usual [allocator](Worker/EvidenceLinuxArtifactRoot.cs). A request cannot select a fixture.
+Only the ordinary build supplies coverage replays when Build selects solution coverage. Neither project is packable.
 
 Portable Supervision tests exercise data parsing, exact receipt shapes, planner checks, lifecycle ordering and
 cleanup guards. They do not establish Linux peer authentication, process containment, root custody, or native
@@ -169,8 +170,8 @@ checkpoint acceptance.
 Use this matrix to identify the regression to run and the protected evidence to
 inspect for the empty Observation worker in [#779](https://github.com/forge-trust/AppSurface/issues/779).
 The [Linux qualification job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
-runs **N01–N03 only**. For a particular revision, check the [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
-from that run. **N04–N16 still require protected Linux qualification.**
+runs **N01–N03, N05 and N06** in three independent jobs. For a particular revision, check the [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
+from that run. **N04 and N07–N16 still require protected Linux qualification.**
 
 ### What the worker can claim
 
@@ -192,6 +193,21 @@ registered base-owned verifier and its envelope under the [EvidenceHost contract
 | N02 · Nonroot supervisor | [Reject an unprivileged entry](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceProcessEntryPointTests.cs) | The supervisor returns exit 1 and `ASEVD402` before protected I/O, with empty stdout and no request path in the diagnostic. |
 | N03 · Wrong initial broker | [Reject an unprivileged socket peer](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerNativeHandshakeTests.cs) | The worker rejects the peer before READY. The independently observed connection carries zero request and response bytes. Both process groups drain. |
 
+### Protected artifact allocation failures
+
+The root supervisor prepares one collision before starting the isolated worker.
+After the original server, worker and output streams join, it compares the retained
+filesystem objects with their original names and contents. The [receipt checks](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/README.md)
+require `CreateSlot` to fail with Linux `EEXIST` before activation. They bind that
+failure to the authenticated process, its sealed descriptor and the empty worker group.
+The supervisor rejects the run and leaves the accounts quarantined. The qualification
+job passes only when it verifies that rejection and finds no published claim.
+
+| Case | Regression to run | What to check in the protected run |
+| --- | --- | --- |
+| N05 · Occupied slot | [Reject an existing directory](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | Allocation fails without adopting the occupied slot or modifying its contents. |
+| N06 · Symlink at the slot | [Preserve the link and target](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker rejects the collision without following the link or writing through it. |
+
 ### Protected cases still outstanding
 
 Each regression below exercises part of the required behavior. Some use copied
@@ -202,8 +218,6 @@ supervisor observed on a particular run.
 | Case | Regression to run | What the protected procedure still needs to show |
 | --- | --- | --- |
 | N04 · Broker replacement | [Recheck buffered frames and each control write](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerHandshakeFramingTests.cs) | After READY, a different live broker receives no request bytes. The worker rejects it with `ASEVD402`. |
-| N05 · Occupied slot | [Reject an existing directory](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | Allocation fails without adopting the occupied slot or modifying its contents. |
-| N06 · Symlink at the slot | [Preserve the link and target](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker rejects the collision without following the link or writing through it. |
 | N07 · Parent substitution | [Replace the selected parent](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | A different directory at the same name cannot receive an allocation. Recheck both parent identities and contents after shutdown. |
 | N08 · Cancellation before allocation | [Cancel before the allocator runs](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The original cancellation stops work before slot creation. Verify the empty parent and account cleanup. |
 | N09 · Cancellation before activation | [Cancel after allocation](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs) | The worker joins the callback and closes the original handles. Verify the same empty slot before and after the join, with no published result. |

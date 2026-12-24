@@ -23,13 +23,42 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     private static readonly string OverlongProjectSlug = new('a', 129);
 
     [Fact]
+    public void SolutionCoverage_ReservesPostgresForContainerProjectsWithoutMakingDurableExclusive()
+    {
+        var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var exclusive = File.ReadLines(TestPathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath)).ToArray();
+        const string durable = "ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj";
+        Assert.DoesNotContain(durable, exclusive, StringComparer.OrdinalIgnoreCase);
+        // SdkHttp2Tests borrows the external activation fixture and also needs isolated transport timings.
+        Assert.Contains("ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests.csproj", exclusive, StringComparer.OrdinalIgnoreCase);
+
+        var consumers = RepositorySolution.ReadTestProjects(root)
+            .Select(path => (Name: Path.GetFileName(path), Xml: XDocument.Load(TestPathUtils.PathUnder(root, path))))
+            .Where(project => project.Xml.Descendants("PackageReference")
+                .Any(item => (string?)item.Attribute("Include") == "Testcontainers.PostgreSql"))
+            .ToArray();
+        Assert.Contains(consumers, project => project.Name == durable);
+        Assert.All(consumers, project =>
+        {
+            var hosts = project.Xml.Descendants("TestHostResource")
+                .Where(item => (string?)item.Attribute("Include") == "postgres")
+                .Select(item => (string?)item.Attribute("Host")).ToArray();
+            if (project.Name == "ForgeTrust.AppSurface.Cli.Tests.csproj")
+                Assert.Equal(["default", "evidence-reuse"], hosts.Order(StringComparer.Ordinal));
+            else
+                Assert.Null(Assert.Single(hosts));
+        });
+    }
+
+    [Fact]
     public async Task SingleHost_PrioritizesTheLongSuitesWithoutSkippingTheSolutionBuild()
     {
         using var fixture = new Fixture();
         string[] priority =
         [
-            "Aspire/ForgeTrust.AppSurface.Aspire.Tests.csproj",
             "Cli/ForgeTrust.AppSurface.Cli.Tests.csproj",
+            "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj",
+            "Aspire/ForgeTrust.AppSurface.Aspire.Tests.csproj",
             "Web/ForgeTrust.AppSurface.Docs.Tests.csproj"
         ];
         var solution = TestPathUtils.PathUnder(fixture.Root, "ForgeTrust.AppSurface.slnx");
@@ -50,6 +79,7 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
         Assert.DoesNotContain("--no-build", args);
         Assert.DoesNotContain("--exclude-test-project", args);
         Assert.Contains("--exclusive-test-project-file", args);
+        Assert.Equal("postgres=1", ValueAfter(args, "--resource-capacity"));
         Assert.Equal(priority, args.Select((arg, index) => (arg, index))
             .Where(pair => pair.arg == "--priority-test-project").Select(pair => args[pair.index + 1]));
     }

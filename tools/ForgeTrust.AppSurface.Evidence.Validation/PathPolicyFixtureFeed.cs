@@ -52,10 +52,15 @@ internal sealed class PathPolicyFixtureFeed
     }
 
     /// <summary>Returns the package IDs and projects packed for the Docs fixtures.</summary>
-    /// <param name="includeLikeC4">Include the optional module for snapshots containing its package consumer.</param>
+    /// <param name="snapshotRoot">Root of the source snapshot. Only include LikeC4 if its consumer is present.</param>
     /// <returns>Package IDs and repository-relative project paths in pack order.</returns>
-    internal static IEnumerable<(string Id, string ProjectPath)> GetDocsPackagesToPack(bool includeLikeC4) =>
-        (includeLikeC4 ? DocsProjects.Add(LikeC4Project) : DocsProjects).Select(project => (Path.GetFileNameWithoutExtension(project), project));
+    internal static IEnumerable<(string Id, string ProjectPath)> GetDocsPackagesToPack(string snapshotRoot)
+    {
+        // The workspace shares one feed across captures, including on snapshots predating LikeC4.
+        var projects = File.Exists(PathUtils.PathUnder(snapshotRoot, LikeC4Consumer.Split('/')))
+            ? DocsProjects.Add(LikeC4Project) : DocsProjects;
+        return projects.Select(project => (Path.GetFileNameWithoutExtension(project), project));
+    }
 
     /// <summary>Returns the fixture's package family, or null for ordinary project builds.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>
@@ -84,9 +89,7 @@ internal sealed class PathPolicyFixtureFeed
     {
         var root = Directory.CreateDirectory(PathUtils.PathUnder(scratch, nameof(PathPolicyFixturePackages.DocsCandidate))).FullName;
         var feed = Directory.CreateDirectory(PathUtils.PathUnder(root, "feed")).FullName;
-        // The workspace shares one feed across captures, including on snapshots predating LikeC4.
-        var includeLikeC4 = File.Exists(PathUtils.PathUnder(snapshotRoot, LikeC4Consumer.Split('/')));
-        foreach (var (id, relativeProject) in GetDocsPackagesToPack(includeLikeC4))
+        foreach (var (id, relativeProject) in GetDocsPackagesToPack(snapshotRoot))
         {
             var project = PathUtils.PathUnder(snapshotRoot, relativeProject.Split('/'));
             var start = PackedProofProcess.CreateStartInfo(dotnet,

@@ -42,8 +42,15 @@ internal sealed class RepositoryGitChanges
     /// <param name="ct">Cancels the index query.</param>
     internal static async Task VerifyIndexFlagsAsync(string root, CancellationToken ct)
     {
-        var indexEntries = ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z"));
-        if (indexEntries.Any(entry => entry.Length > 0 && (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')))
+        foreach (var entry in ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z")))
+            ValidateIndexEntry(entry);
+    }
+
+    private static void ValidateIndexEntry(string entry)
+    {
+        if (entry.Length < 3 || entry[1] != ' ') throw new FormatException("Malformed Git inventory record.");
+        // These flags can make diff/status omit tracked bytes that a local build still reads.
+        if (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')
             throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
     }
 
@@ -55,7 +62,7 @@ internal sealed class RepositoryGitChanges
     {
         ValidationInputs.Revision(baseRevision, "--base");
         var root = Path.GetFullPath(repository);
-        await VerifyIndexFlagsAsync(root, ct);
+        var untracked = await ReadLocalInventoryAsync(root, ct);
         var head = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
         // Source rechecks use a pinned comparison commit. An exact match has already been resolved
         // by the HEAD probe above. Always resolve symbolic revisions afresh so a moved ref is visible.
@@ -68,7 +75,6 @@ internal sealed class RepositoryGitChanges
         var unstaged = await ReadLocalDiffAsync(root, [], ct);
         paths.AddRange(staged.Paths);
         paths.AddRange(unstaged.Paths);
-        var untracked = await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z");
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
         var normalized = Canonicalize(paths);
 
@@ -82,6 +88,39 @@ internal sealed class RepositoryGitChanges
         Add(hash, EvidenceDigest.Sha256(untracked));
         await AppendLocalPathsAsync(hash, root, normalized, ct);
         return new(head, merge, normalized, Convert.ToHexStringLower(hash.GetHashAndReset())) { ComparisonCommit = baseSha };
+    }
+
+    /// <summary>Checks index visibility and lists untracked files in one Git invocation per source observation.</summary>
+    /// <param name="root">Absolute worktree root.</param>
+    /// <param name="ct">Cancels both the combined query and any fallback.</param>
+    /// <param name="combinedLimit">Maximum combined bytes. Tests can lower this to exercise the separate listings.</param>
+    /// <returns>The original NUL-delimited untracked names in Git order, without status tags.</returns>
+    /// <remarks>Never cache this result between observations. If tags and names together exceed the
+    /// output cap, discard the partial inventory and apply the original limit to each listing separately.</remarks>
+    internal static async Task<byte[]> ReadLocalInventoryAsync(string root, CancellationToken ct, int combinedLimit = MaximumOutputBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(combinedLimit);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(combinedLimit, MaximumOutputBytes);
+        var overflow = false;
+        var tagged = await RunGitAsync(root, ["ls-files", "-v", "--cached", "--others", "--exclude-standard", "-z"], ct,
+            async (stream, _, token) =>
+            {
+                // Drain to the deadline so errors or cancellation still fail the command before fallback.
+                var bytes = await ReadBoundedAsync(stream, combinedLimit, () => overflow = true, token);
+                return new GitOutput(bytes ?? []);
+            });
+        if (overflow)
+            tagged = await GitBytes(root, ct, "ls-files", "-v", "-z");
+
+        using var names = new MemoryStream();
+        foreach (var entry in ParseFields(tagged))
+        {
+            ValidateIndexEntry(entry);
+            if (entry[0] != '?') continue;
+            names.Write(StrictUtf8.GetBytes(entry[2..]));
+            names.WriteByte(0);
+        }
+        return overflow ? await GitBytes(root, ct, "ls-files", "--others", "--exclude-standard", "-z") : names.ToArray();
     }
 
     /// <summary>Resolves the requested comparison revision independently of its merge base with HEAD.</summary>

@@ -35,6 +35,10 @@ public sealed class EvidenceIdentityProcessCoverageTests
             Assert.Null(result.Identity);
             Assert.Equal(refusal, result.Reason);
         }
+        // A normal read combines paths and index metadata, then checks the inventory again after hashing.
+        // Only the overflow case splits the first read. Collisions stop before the second observation.
+        var expectedQueries = mode switch { "inventory-delete" => "3", "inventory-collision" => "1", _ => "2" };
+        Assert.Equal(expectedQueries, await File.ReadAllTextAsync(TestPathUtils.PathUnder(temporary.Path, GitInventoryQueryCountFile)));
         Assert.Equal(mode == "inventory-delete", !File.Exists(TestPathUtils.PathUnder(temporary.Path, "input.txt")));
         Assert.Equal(mode == "inventory-change", File.Exists(TestPathUtils.PathUnder(temporary.Path, "added.txt")));
         Assert.Equal("caller-owned sentinel", await File.ReadAllTextAsync(TestPathUtils.PathUnder(temporary.Path, "sentinel.txt")));

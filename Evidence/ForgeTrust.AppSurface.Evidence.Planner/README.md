@@ -26,6 +26,15 @@ var plan = planner.Resolve(policy, [new NormalizedDiffPath("src/Orders/SubmitOrd
 
 Each [plan](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#contract-shape) owns read-only snapshots of its policy, selected declaration, and normalized paths. Call the planner again to capture edits to those inputs after resolution.
 
+### Protected Release selection
+
+A policy containing a [prebuilt project](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract)
+uses version 1.4 for every selection. Resolve the policy as usual. A selected prebuilt project requires a further
+step before its plan is usable. The [protected workflow](../../guides/evidencehost-cookbook.md#protected-release-test-pilot)
+validates the preparation record and inventory. The internal `BindTestBuild` method includes both digests when
+recomputing `PlanDigest`. Replay resolves the policy again, applies that binding exactly once and compares the
+digest, including any changed paths and patch. Replay alone cannot establish which binaries were used.
+
 ### Named profile selection
 
 Use `EvidencePlanner.ResolveProfile(EvidencePolicy policy, string profileId)` when a trusted caller already knows which declared profile must run, such as a protected scheduled or manually dispatched workflow. The method validates the whole policy and selects the declaration whose ID exactly and case-sensitively matches `profileId`. It accepts the declared conservative profile when explicitly named. It does not evaluate path rules, apply conservative fallback, or combine profiles.
@@ -34,7 +43,7 @@ Use `EvidencePlanner.ResolveProfile(EvidencePolicy policy, string profileId)` wh
 var plan = planner.ResolveProfile(policy, "full-suite");
 ```
 
-The returned plan records `RequestedProfileId`, has no changed paths or matched rule IDs, and carries no patch digest. It uses contract 1.2 and binds the policy snapshot and selected declaration in `PlanDigest`. The selected declaration still controls producers, resources, obligations, and claim eligibility. A named ID does not establish source provenance or prove that the declaration is broad enough for a repository-wide gate. Named planning recognizes the built-in `coverage` kind case-insensitively when checking execution and retention settings in every profile and patch requirements in the selected profile. Every built-in coverage producer in every profile must declare `coverageGate` or `coverageScope` (`ASEVD164`), so a missing requirement is rejected before plan output or producer execution. A valid targeted scoped producer may remain in an unselected profile. Use path-based selection with its captured patch or select an overall-only profile when the selected coverage producer requires patch evidence. Custom producer kinds retain their declared custom behavior.
+The returned plan records `RequestedProfileId`, has no changed paths or matched rule IDs, and carries no patch digest. It uses contract 1.2 unless the policy declares [scoped project isolation](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation), which requires 1.3. A [prebuilt project](#protected-release-selection) takes precedence over both and requires 1.4. It binds the policy snapshot and selected declaration in `PlanDigest`. The selected declaration still controls producers, resources, obligations, and claim eligibility. A named ID does not establish source provenance or prove that the declaration is broad enough for a repository-wide gate. Named planning recognizes the built-in `coverage` kind case-insensitively when checking execution and retention settings in every profile and patch requirements in the selected profile. Every built-in coverage producer in every profile must declare `coverageGate` or `coverageScope` (`ASEVD164`), so a missing requirement is rejected before plan output or producer execution. A valid targeted scoped producer may remain in an unselected profile. Use path-based selection with its captured patch or select an overall-only profile when the selected coverage producer requires patch evidence. Custom producer kinds retain their declared custom behavior.
 
 Policy validation also checks that each programmatic profile uses a defined [profile scope](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#contract-shape), `Targeted` or `Release`. Undefined values fail with `ASEVD165` in both named and changed-path planning, matching the bounded typed JSON reader's accepted enum values.
 
@@ -115,7 +124,7 @@ The planner does not classify C# semantics or infer that a getter, constructor, 
 | `ASEVD111`, `ASEVD124` | A producer or resource requires an undeclared resource. | Declare every required resource in the same profile. |
 | `ASEVD128` | A hunked unified diff does not include Git file headers. | Supply a Git-formatted diff or explicit changed paths. |
 | `ASEVD129` | A coverage execution configuration is empty, longer than 32 characters, or contains unsupported characters. | Use letters, digits, `.`, `-`, or `_` in a simple configuration name. |
-| `ASEVD130` | Coverage execution parallelism is outside 1 through 32. | Choose a bounded project concurrency from 1 through 32. |
+| `ASEVD130` | Coverage execution parallelism is outside 1 through 32. | Set the scalar value or the structured `limit` to 1 through 32. |
 | `ASEVD131` | A coverage execution test-result format is unsupported. | Select `none` or `junit` in the [coverage declaration](../ForgeTrust.AppSurface.Evidence.Contracts/README.md). |
 | `ASEVD132` | A coverage producer has an unsupported `coverageArtifactRetention` value. | Use `managed` (the default) or `full`; this setting does not change coverage gate requirements. |
 | `ASEVD135` | A Git patch path header is empty or contains invalid quoting or Git path escapes. | Supply an unmodified Git unified patch with UTF-8 paths. |
@@ -132,7 +141,7 @@ The planner does not classify C# semantics or infer that a getter, constructor, 
 | `ASEVD144` | A `test` producer declares `coverageGate`, `coverageExecution` or a non-default `coverageArtifactRetention`. | Remove the coverage fields; a `test` producer makes no coverage claim. Use kind `coverage` for coverage evidence. |
 | `ASEVD145` | A `test` producer's `assertionIds` is not exactly `["appsurface/test/discovery-complete@1"]`. | Paste the array printed in the message. |
 | `ASEVD146` | A `test` producer does not declare exactly one required `test-receipt` slot with media type `application/json` and `relativeRoot` `test`. | Paste the `artifactSlots` value printed in the message. |
-| `ASEVD147` | The `test-receipt` slot's `maximumBytes` is below 4096 plus, per project, 512 plus six bytes per character of its path (the worst case of the receipt's JSON escaping). | Set `maximumBytes` to at least the minimum printed in the message. |
+| `ASEVD147` | The `test-receipt` slot's `maximumBytes` is below 4096 plus, per project, 512 plus six bytes per character of its path, 256 more for a group and 1,024 more for a [prebuilt project](#protected-release-selection). | Set `maximumBytes` to at least the minimum printed in the message. |
 | `ASEVD148` | A `test` producer's `timeoutSeconds` is below 30. | Use 30 or more so the producer keeps time to write its receipt. |
 | `ASEVD149` | A `test` producer id is not one safe path segment (`A-Z a-z 0-9 . _ -`, and not `.` or `..`). | Rename the producer; its id names the artifact directory. Other kinds keep the general identifier rule (`ASEVD121`). |
 | `ASEVD150` | A producer of a kind other than `coverage` declares a `coverageScope` block. | Remove the block or set `kind` to `coverage`. |
@@ -147,6 +156,7 @@ The planner does not classify C# semantics or infer that a getter, constructor, 
 | `ASEVD159` | The receipt slot's `maximumBytes` is below the minimum derived from the declaration. | Set `maximumBytes` to at least the minimum printed in the message. |
 | `ASEVD160` | A scoped producer is in a profile whose scope is not `Targeted`. | Move it to a `Targeted` profile; a release profile needs a repository-wide coverage producer. |
 | `ASEVD161` | Two source entries with different assemblies can match the same path. | Give each assembly patterns under its own directory. |
+| `ASEVD168` | A structured schedule is used outside scoped coverage, or its exclusive selection is empty, duplicated or outside the scope. | Copy unique paths exactly from `coverageScope.projects`, or use integer parallelism. |
 
 ### Test producer rules (preview)
 
@@ -157,6 +167,8 @@ Why these rules exist: a `test` producer claims only that the tests it selected 
 ### Scoped coverage diagnostics
 
 `ASEVD150` through `ASEVD161` guard the [scoped patch coverage declaration](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-patch-coverage-declaration). The planner reports the first failure in this order: `ASEVD150`, `ASEVD157`, then for a producer with a `coverageScope` block `ASEVD151` to `ASEVD156`, `ASEVD158`, `ASEVD159`, `ASEVD160` and `ASEVD161`. The general producer rules and the test producer rules run first.
+
+For [scoped project isolation](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation), the planner first rejects structured parallelism on producers without a scope or with a kind other than `coverage` (`ASEVD168`). It checks the limit (`ASEVD130`), then checks the exclusive subset immediately after validating the scope's projects (`ASEVD153`). Supply 1 to 32 exact repository-relative paths with matching case. The planner rejects basenames, aliases and duplicates ignoring case with `ASEVD168`, including in unselected profiles. The [CLI](../ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects) reports malformed JSON shapes, null items and the sibling form as `ASEVD205` before planning.
 
 Why these rules exist: a scoped claim answers only for its declared sources. `ASEVD152`, `ASEVD156` and `ASEVD157` keep it from standing in for a repository-wide coverage assertion, so an obligation that names a scoped producer for a repository-wide assertion is rejected by `ASEVD115`. `ASEVD158` and `ASEVD159` guarantee the receipt can always be written. `ASEVD161` keeps every in-scope path tied to exactly one assembly.
 
@@ -172,6 +184,6 @@ Set the nullable init-only `EvidenceProducerDeclaration.Inputs` to `new Evidence
 
 Patterns are repository-relative forward-slash paths: exact names, `*` within a segment, and `**` as a whole segment across zero or more segments. For example, `src/**/*.cs` includes C# files below `src`, and `src/**/Generated/**` can exclude generated trees. Includes must be nonempty; both lists must be non-null. Absolute/drive paths, backslashes, empty segments, `.`/`..`, control characters, embedded `**` and unsupported `?`, bracket or brace syntax fail planning with `ASEVD137`. Literal filename whitespace is preserved. No filesystem is consulted: a syntactically valid declaration may match no files, which preparation must reject later. Declare build inputs, configuration, tools and fixtures explicitly; matching source files alone does not establish a complete execution identity.
 
-For changed-path selection, any policy profile containing `Inputs`, an explicit artifact `MaximumFiles`, or `CooperativeChildLifetime=true` makes the resolved contract version `1.1`, even if that profile is unselected or execution will be fresh. Omission of all three preserves `1.0` bytes and digests. Named selections use `1.2` with the same reuse and slot rules. A policy in which any profile selects a [test group](../ForgeTrust.AppSurface.Evidence.Cli/README.md#selecting-a-test-group) also resolves to `1.2` for changed-path selection, selected profile or not, and that takes precedence over the `1.1` rule. `MaximumFiles` must be omitted or 1 through 128; invalid values report `ASEVD126`. Slot byte limits are aggregate across files, and the producer-wide limit remains 256 MiB. See [multi-file slot semantics](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#multi-file-slots-and-versioning).
+The [contract version rules](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#test-groups-in-contract-12) apply to the whole policy and the resolved profile. A [prebuilt project](#protected-release-selection) anywhere in the policy requires `1.4`. Without one, a structured scoped coverage schedule requires `1.3`, even if another profile is selected by name. Otherwise, named selection or a [test group](../ForgeTrust.AppSurface.Evidence.Cli/README.md#selecting-a-test-group) requires `1.2`. A changed-path plan without those features uses `1.1` for declared `Inputs`, explicit artifact `MaximumFiles` or `CooperativeChildLifetime=true`, and keeps its original `1.0` bytes and digests otherwise. `MaximumFiles` must be omitted or 1 through 128; invalid values report `ASEVD126`. Slot byte limits are aggregate across files, and the producer-wide limit remains 256 MiB. See [multi-file slot semantics](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#multi-file-slots-and-versioning).
 
 The 1.1 producer-reuse additions remain candidates pending the [released-reader and artifact feasibility proofs](../../docs/designs/issue-917-producer-reuse.md#contract-and-compatibility). The [named-profile package proof](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-named-profile-package-proof) checks the 1.2 read boundary with both earlier readers.

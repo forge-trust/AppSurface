@@ -1,0 +1,66 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using ForgeTrust.AppSurface.Testing;
+using Xunit;
+
+namespace Pilot.Tests;
+
+/// <summary>Exercises the managed and native controls through standard runtime probing.</summary>
+public sealed class Sample
+{
+    /// <summary>Runs the first selected case.</summary>
+    [Fact, Trait("TestGroup", "pilot")]
+    public void Pass_one() => Check("pass-one");
+
+    /// <summary>Runs the two selected data cases.</summary>
+    [Theory, Trait("TestGroup", "pilot")]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Pass_rows(int value) => Check($"row-{value}");
+
+    /// <summary>Runs the fourth selected case.</summary>
+    [Fact, Trait("TestGroup", "pilot")]
+    public void Hidden_marker_case() => Check("hidden");
+
+    /// <summary>Fails if the filter accidentally includes this case.</summary>
+    [Fact]
+    public void Broken_case()
+    {
+        Mark("broken");
+        Assert.Fail("Excluded case ran");
+    }
+
+    /// <summary>Remains excluded from the selected group.</summary>
+    [Fact(Skip = "fixture")]
+    public void Skipped_case() => Mark("skipped");
+
+    [DllImport("pilot_native", EntryPoint = "pilot_value")]
+    private static extern int NativeValue();
+
+    private static void Check(string marker)
+    {
+        Assert.Equal(17, global::Pilot.Control.Control.Value);
+        var managed = typeof(global::Pilot.Control.Control).Assembly.Location;
+        Assert.Equal(TestPathUtils.PathUnder(AppContext.BaseDirectory, "Pilot.Control.dll"), managed);
+        Assert.Equal("MANAGED_SHA256", Digest(managed));
+
+        Assert.Equal(42, NativeValue());
+        var native = TestPathUtils.PathUnder(AppContext.BaseDirectory, "libpilot_native.so");
+        var loaded = File.ReadLines("/proc/self/maps")
+            .Where(line => line.EndsWith("/libpilot_native.so", StringComparison.Ordinal))
+            .Select(line => line[line.IndexOf('/')..])
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(native, Assert.Single(loaded));
+        Assert.Equal("NATIVE_SHA256", Digest(native));
+        Mark(marker);
+    }
+
+    private static void Mark(string marker) => File.AppendAllText(
+        Environment.GetEnvironmentVariable("APPSURFACE_FIXTURE_MARKER_PATH") ?? "/tmp/appsurface-markers", marker + "\n");
+
+    private static string Digest(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+}

@@ -33,7 +33,7 @@ worker_live_stdout=$log/observer.stdout
 worker_live_stderr=$log/observer.stderr
 @WORKER_LIVE_OBSERVER_START@
 set +e; join_owned launch_pid; n01=$?; set -e
-if ((n01 != 0)); then
+if ((n01 != @SLOT_EXIT@)); then
  printf 'FIXTURE_N01_LAUNCH_JOIN_STATUS:%d\n' "$n01" >&2
  fail N01-launch-outcome
 fi

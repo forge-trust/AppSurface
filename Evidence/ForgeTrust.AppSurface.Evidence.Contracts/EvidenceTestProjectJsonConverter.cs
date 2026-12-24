@@ -9,9 +9,14 @@ namespace ForgeTrust.AppSurface.Evidence.Contracts;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Wire shape: <c>Path</c> (required string), <c>Filter</c> (optional: a string, or <c>{ "Group": "&lt;id&gt;" }</c>)
+/// Wire shape: <c>Path</c> (required string or a strict prebuilt object), <c>Filter</c> (optional: a string, or <c>{ "Group": "&lt;id&gt;" }</c>)
 /// and <c>MinimumTests</c> (optional integer). Property names are matched without regard to case and unknown
 /// properties of the project entry are ignored, as for every other Evidence contract.
+/// </para>
+/// <para>
+/// A prebuilt path contains exactly <c>Project</c>, <c>Build</c> and <c>Configuration</c>.
+/// The latter two must be <c>prebuilt</c> and <c>Release</c>. Prebuilt entries reject unknown and duplicate
+/// properties so older readers cannot silently run a different build.
 /// </para>
 /// <para>
 /// The <c>Filter</c> object is strict where the entry is not: it must hold exactly one property, <c>Group</c>,
@@ -48,13 +53,26 @@ internal sealed class EvidenceTestProjectJsonConverter : JsonConverter<EvidenceT
         string? filter = null;
         string? group = null;
         int? minimumTests = null;
+        var prebuilt = false;
+        var unknown = false;
+        var duplicate = false;
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
             var name = reader.GetString()!;
+            duplicate |= !names.Add(name);
             reader.Read();
             if (Is(name, PathName))
             {
-                path = reader.TokenType == JsonTokenType.String ? reader.GetString() : throw new JsonException();
+                if (reader.TokenType == JsonTokenType.StartObject)
+                {
+                    path = ReadPrebuiltPath(ref reader);
+                    prebuilt = true;
+                }
+                else
+                {
+                    path = reader.TokenType == JsonTokenType.String ? reader.GetString() : throw new JsonException();
+                }
             }
             else if (Is(name, FilterName))
             {
@@ -66,18 +84,41 @@ internal sealed class EvidenceTestProjectJsonConverter : JsonConverter<EvidenceT
             }
             else
             {
+                unknown = true;
                 reader.Skip();
             }
         }
 
-        return new EvidenceTestProject(path ?? throw new JsonException()) { Filter = filter, Group = group, MinimumTests = minimumTests };
+        if (prebuilt && (unknown || duplicate))
+        {
+            throw new JsonException();
+        }
+
+        return new EvidenceTestProject(path ?? throw new JsonException())
+        {
+            Filter = filter,
+            Group = group,
+            MinimumTests = minimumTests,
+            Prebuilt = prebuilt,
+        };
     }
 
     /// <inheritdoc />
     public override void Write(Utf8JsonWriter writer, EvidenceTestProject value, JsonSerializerOptions options)
     {
         writer.WriteStartObject();
-        writer.WriteString(Name(PathName), value.Path);
+        if (value.Prebuilt)
+        {
+            writer.WriteStartObject(Name(PathName));
+            writer.WriteString(Name("Project"), value.Path);
+            writer.WriteString(Name("Build"), "prebuilt");
+            writer.WriteString(Name("Configuration"), "Release");
+            writer.WriteEndObject();
+        }
+        else
+        {
+            writer.WriteString(Name(PathName), value.Path);
+        }
         if (value.Group is { } group)
         {
             writer.WriteStartObject(Name(FilterName));
@@ -103,6 +144,43 @@ internal sealed class EvidenceTestProjectJsonConverter : JsonConverter<EvidenceT
 
         // Applies the caller's naming policy, as the serializer would for an ordinary property.
         string Name(string name) => options.PropertyNamingPolicy?.ConvertName(name) ?? name;
+    }
+
+    private static string ReadPrebuiltPath(ref Utf8JsonReader reader)
+    {
+        string? project = null;
+        var build = false;
+        var configuration = false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            var name = reader.GetString()!;
+            if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+            {
+                throw new JsonException();
+            }
+
+            var value = reader.GetString();
+            if (Is(name, "Project") && project is null && value is not null)
+            {
+                project = value;
+            }
+            else if (Is(name, "Build") && !build && value == "prebuilt")
+            {
+                build = true;
+            }
+            else if (Is(name, "Configuration") && !configuration && value == "Release")
+            {
+                configuration = true;
+            }
+            else
+            {
+                throw new JsonException();
+            }
+        }
+
+        return reader.TokenType == JsonTokenType.EndObject && project is not null && build && configuration
+            ? project
+            : throw new JsonException();
     }
 
     private static (string? Filter, string? Group) ReadSelection(ref Utf8JsonReader reader)

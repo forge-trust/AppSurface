@@ -360,6 +360,11 @@ internal sealed class LinuxProcessIdentity : IDisposable
 
     /// <summary>Gets the originally selected PID; this value alone does not prove it remains live.</summary>
     internal uint Pid => _initial.Stat.Pid;
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+    /// <summary>Gets the retained original proc sample as detached observation data.</summary>
+    /// <remarks>This snapshot is usable only after the original owner and joined-worker guards.</remarks>
+    internal LinuxProcessSample SampledFacts => _initial;
+#endif
     /// <summary>Gets the independently selected complete UID tuple value.</summary>
     internal uint Uid { get; }
     /// <summary>Gets the independently selected complete GID tuple value.</summary>

@@ -38,18 +38,27 @@ internal static class PathPolicyStagedPrograms
             ? Path.GetFileName(path) : null);
     }
 
-    /// <summary>Preserves the Config domain fixture's separate assembly and exposes its public types to the consumer.</summary>
-    /// <remarks>Use the owner's Release references and SDK global usings. The consumer cannot see domain internals.</remarks>
-    internal static async Task<CSharpCompilation> BindConfigAsync(string root, string directory, LoadedProjectContext owner,
+    /// <summary>Prepares the owner compilation before adding a staged program's source files.</summary>
+    /// <remarks>
+    /// The headless proof and Config domain use the owner's Release references and SDK global usings
+    /// without its source files. The Config consumer can access only the domain assembly's public types.
+    /// Other fixtures share their owner's compilation.
+    /// </remarks>
+    internal static async Task<CSharpCompilation> PrepareFixtureCompilationAsync(string root, string directory, LoadedProjectContext owner,
         PathPolicyModelBuilder models, CancellationToken cancellationToken)
     {
         var entry = RelativePath(root, directory);
-        if (entry is not (ConfigConsumer or Domain))
+        if (entry is not (ConfigConsumer or Domain or Headless))
             return owner.Compilation;
 
-        var domain = owner.Compilation.RemoveAllSyntaxTrees().WithAssemblyName(DomainAssembly)
+        var isolated = owner.Compilation.RemoveAllSyntaxTrees()
             .AddSyntaxTrees(owner.Compilation.SyntaxTrees.Where(tree =>
                 tree.FilePath.EndsWith(".GlobalUsings.g.cs", StringComparison.OrdinalIgnoreCase)));
+        // The dogfood adapter's top-level statements would conflict with the headless Program.
+        if (entry == Headless)
+            return isolated;
+
+        var domain = isolated.WithAssemblyName(DomainAssembly);
         if (entry == Domain)
             return domain;
         var file = PathUtils.PathUnder(root, DomainSource.Split('/'));
@@ -138,9 +147,8 @@ internal static class PathPolicyStagedPrograms
             ConfigConsumer + "/WorkerStageProof.cs",
             DomainSource);
 
-        // The headless executable calls the copyable API example. Both need the Coverage facade
-        // and must be included in the same staged compilation despite their different directories.
-        Add(["Coverage", "ForgeTrust.AppSurface.Coverage", "ForgeTrust.AppSurface.Coverage.csproj"],
+        // InstalledPackageProof stages these two sources together outside the repository.
+        Add(["tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "ForgeTrust.AppSurface.Coverage.Dogfood.csproj"],
             CoverageExample,
             Headless + "/Program.cs");
 

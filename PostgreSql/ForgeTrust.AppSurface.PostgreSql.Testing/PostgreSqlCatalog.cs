@@ -7,9 +7,10 @@ namespace ForgeTrust.AppSurface.PostgreSql.Testing;
 /// <summary>Runs fixture database catalog operations under the shared PostgreSQL advisory locks.</summary>
 internal static class PostgreSqlCatalog
 {
-    /// <summary>Session advisory lock shared by fixture catalog mutations and their test observers.</summary>
+    /// <summary>Default session advisory lock for database creation and deletion across cooperating hosts.</summary>
     internal const long DatabaseCatalogLockKey = 5_300_219_492_281_001;
-    private const long ClusterInitializationLockKey = 5_300_219_492_281_002;
+    /// <summary>Reserved for cluster-wide readers and writers, independent of the database catalog key.</summary>
+    internal const long ClusterInitializationLockKey = 5_300_219_492_281_002;
     private const int CommandTimeoutSeconds = 300;
     internal static readonly TimeSpan Timeout = TimeSpan.FromMinutes(5);
 
@@ -39,26 +40,33 @@ internal static class PostgreSqlCatalog
         var builder = ParseConnectionString(connectionString);
         if (string.IsNullOrWhiteSpace(builder.Host))
         {
-            throw new ArgumentException("PostgreSQL database leases require an explicit host.", nameof(connectionString));
+            throw new ArgumentException("PostgreSQL fixtures require an explicit host.", nameof(connectionString));
         }
 
         if (builder.Host.Contains(',') || builder.LoadBalanceHosts)
         {
             throw new ArgumentException(
-                "PostgreSQL database leases require a single-host connection without host load balancing.",
+                "PostgreSQL fixtures require a single-host connection without host load balancing.",
                 nameof(connectionString));
         }
     }
 
-    internal static async Task WithClusterInitializationLockAsync(string connectionString, Func<CancellationToken, Task> action)
+    /// <summary>Use a dedicated session so closing it releases either mode of the cluster lock, even on failure.</summary>
+    internal static async Task WithClusterLockAsync(string connectionString, Func<CancellationToken, Task> action,
+        bool shared, CancellationToken cancellationToken)
     {
-        using var deadline = new CancellationTokenSource(Timeout);
+        ValidateSingleServer(connectionString);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(Timeout);
         await using var admin = new NpgsqlConnection(Target(connectionString, "postgres", disablePooling: true));
         await admin.OpenAsync(deadline.Token);
-        await AcquireAsync(admin, ClusterInitializationLockKey, deadline.Token);
-        await action(deadline.Token);
-        // Disposing this dedicated non-pooled session releases the cluster initialization lock.
+        await AcquireAsync(admin, ClusterInitializationLockKey, deadline.Token, shared);
+        await action(shared ? cancellationToken : deadline.Token);
     }
+
+    /// <summary>Choose a fixed DDL keyword from the server build. Unknown targets retain the file-copy strategy.</summary>
+    internal static string CloneStrategyFor(string serverVersion) =>
+        serverVersion.Contains("-linux-", StringComparison.Ordinal) ? "WAL_LOG" : "FILE_COPY";
 
     internal static async Task<DatabaseCatalogIdentity> ReadDatabaseIdentityAsync(
         NpgsqlConnection connection,
@@ -108,15 +116,17 @@ internal static class PostgreSqlCatalog
         return builder.QuoteIdentifier(identifier);
     }
 
+    /// <summary>Keep acquisition, DDL and release on one physical session and the same project key.</summary>
     internal static async Task WithDatabaseCatalogLockAsync(
         NpgsqlConnection admin,
         Func<Task> action,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long databaseCatalogLockKey = DatabaseCatalogLockKey)
     {
         var operationCompleted = false;
         try
         {
-            await AcquireAsync(admin, DatabaseCatalogLockKey, cancellationToken);
+            await AcquireAsync(admin, databaseCatalogLockKey, cancellationToken);
             await action();
             operationCompleted = true;
         }
@@ -127,10 +137,11 @@ internal static class PostgreSqlCatalog
                 using var deadline = new CancellationTokenSource(Timeout);
                 try
                 {
-                    await using var release = new NpgsqlCommand($"SELECT pg_catalog.pg_advisory_unlock({DatabaseCatalogLockKey});", admin)
+                    await using var release = new NpgsqlCommand("SELECT pg_catalog.pg_advisory_unlock(@key);", admin)
                     {
                         CommandTimeout = CommandTimeoutSeconds,
                     };
+                    release.Parameters.AddWithValue("key", databaseCatalogLockKey);
                     var unlocked = await release.ExecuteScalarAsync(deadline.Token) is true;
                     if (!unlocked && operationCompleted)
                     {
@@ -151,12 +162,14 @@ internal static class PostgreSqlCatalog
         }
     }
 
-    private static async Task AcquireAsync(NpgsqlConnection admin, long key, CancellationToken cancellationToken)
+    private static async Task AcquireAsync(NpgsqlConnection admin, long key, CancellationToken cancellationToken, bool shared = false)
     {
-        await using var acquire = new NpgsqlCommand($"SELECT pg_catalog.pg_advisory_lock({key});", admin)
+        var sql = shared ? "SELECT pg_catalog.pg_advisory_lock_shared(@key);" : "SELECT pg_catalog.pg_advisory_lock(@key);";
+        await using var acquire = new NpgsqlCommand(sql, admin)
         {
             CommandTimeout = CommandTimeoutSeconds,
         };
+        acquire.Parameters.AddWithValue("key", key);
         await acquire.ExecuteNonQueryAsync(cancellationToken);
     }
 

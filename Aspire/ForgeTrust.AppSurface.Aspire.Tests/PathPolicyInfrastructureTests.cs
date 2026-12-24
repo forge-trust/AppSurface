@@ -165,7 +165,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             CSharpCommandLineParser.Default.Parse([], _root, sdkDirectory: null));
         var models = new PathPolicyModelBuilder(_root, TestPathUtils.PathUnder(_root, "scratch"));
 
-        var bound = await PathPolicyStagedPrograms.BindConfigAsync(_root, directory, owner, models, CancellationToken.None);
+        var bound = await PathPolicyStagedPrograms.PrepareFixtureCompilationAsync(_root, directory, owner, models, CancellationToken.None);
 
         Assert.Same(compilation, bound);
         var error = Assert.Throws<InvalidOperationException>(() =>

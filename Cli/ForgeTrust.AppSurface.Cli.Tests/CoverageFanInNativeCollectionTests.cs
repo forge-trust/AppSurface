@@ -14,7 +14,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-state")]
-public sealed class CoverageFanInNativeCollectionTests
+public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollectionTests.NativeInputs source)
+    : IClassFixture<CoverageFanInNativeCollectionTests.NativeInputs>
 {
     [Theory]
     [InlineData("none")]
@@ -439,14 +440,14 @@ public sealed class CoverageFanInNativeCollectionTests
     [Fact]
     public async Task SolutionCollectionSuppliesASelectedCaptureThroughIndependentVerification()
     {
-        using var fixture = await Fixture.Create();
+        using var fixture = await source.CreateAsync();
         var policy = fixture.Policy with
         {
             Supplements = [fixture.Policy.Supplements[0] with
             { Filter = "solution", TestProjects = [Fixture.Projects[1]] }]
         };
         // Use the adapter layout: capture/ must not overlap the selected timings directory.
-        var output = TestPathUtils.PathUnder(Path.GetDirectoryName(fixture.Repository)!, "adapter");
+        var output = TestPathUtils.PathUnder(fixture.Temp.Path, "adapter");
         var native = TestPathUtils.PathUnder(output, "capture");
         var (inputs, timings) = NativeCoverageCaptureInputs.FromSolutionCollection(Path.GetDirectoryName(fixture.Timings)!,
             Fixture.Projects, [Fixture.Projects[1]], "Release", checked((int)new CoverageOperationLimits().JsonBytes), output);
@@ -484,7 +485,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [InlineData(true)]
     public async Task IndexedOriginalsRetainBytesAndImportAcceptVerifyWithExplicitOrFallbackInventory(bool fallback)
     {
-        using var fixture = await Fixture.Create(fallback);
+        using var fixture = await source.CreateAsync(fallback);
         await fixture.CapturePrimary();
         var inputs = NativeCoverageCaptureInputs.FromCollection(Path.GetDirectoryName(fixture.Timings)!,
             Fixture.Projects, checked((int)new CoverageOperationLimits().JsonBytes));
@@ -540,7 +541,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [InlineData(true)]
     public async Task IndexedPayloadOverflowIsRejectedBeforeCaptureOrCollectionStarts(bool collect)
     {
-        using var fixture = await Fixture.Create();
+        using var fixture = await source.CreateAsync();
         var projectCount = CoverageFanInPublication.MaximumPayloadFiles - 4 - 2 + 1;
         var projects = Enumerable.Range(0, projectCount)
             .Select(index => $"checks/limit-{index:D4}.csproj").ToArray();
@@ -587,7 +588,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [Fact]
     public async Task Async_profile_retains_compiler_symbols_in_both_captures_and_rejects_tampered_transport()
     {
-        using var fixture = await Fixture.Create();
+        using var fixture = await source.CreateAsync();
         var symbols = fixture.PrepareCompilerSymbols();
         await fixture.CapturePrimary(symbols);
         AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.NativeRequest() with { CompilerSymbolAssemblies = symbols }));
@@ -613,7 +614,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [Fact]
     public async Task TwoPartialOriginalsCannotInventFullBranchCoverage()
     {
-        using var fixture = await Fixture.Create();
+        using var fixture = await source.CreateAsync();
         foreach (var path in fixture.RawPaths.Values)
             File.WriteAllText(path, Fixture.Report.Replace("branches-covered=\"2\"", "branches-covered=\"1\"", StringComparison.Ordinal)
                 .Replace("100% (2/2)", "50% (1/2)", StringComparison.Ordinal));
@@ -639,7 +640,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [InlineData("conflicting-single")]
     public async Task CaptureRejectsIncompleteOrAmbiguousOriginalInventoryBeforePublication(string fault)
     {
-        using var fixture = await Fixture.Create();
+        using var fixture = await source.CreateAsync();
         var request = fixture.NativeRequest();
         var paths = fixture.RawPaths.ToDictionary(item => item.Key, item => item.Value, StringComparer.Ordinal);
         switch (fault)
@@ -697,8 +698,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [InlineData("legacy-single")]
     public async Task ImportRejectsSemanticTamperingEvenWithRefreshedPayloadHashes(string fault)
     {
-        using var fixture = await Fixture.Create();
-        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.NativeRequest()));
+        using var fixture = await source.CreateImportAsync();
         var transported = fixture.Transport();
         Mutate(transported, fault);
         RefreshHashes(transported);
@@ -716,8 +716,7 @@ public sealed class CoverageFanInNativeCollectionTests
     [InlineData("duplicate-project")]
     public async Task InvalidImportedReplacementPreservesThePriorOwnedGeneration(string fault)
     {
-        using var fixture = await Fixture.Create();
-        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.NativeRequest()));
+        using var fixture = await source.CreateImportAsync();
         var transported = fixture.Transport();
         AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.Import(transported)));
         var before = Snapshot(fixture.Receiving);
@@ -795,8 +794,58 @@ public sealed class CoverageFanInNativeCollectionTests
     private static void AssertSuccess(CoverageFanInResult result) =>
         Assert.True(result.Outcome == CoverageOperationOutcome.Succeeded, JsonSerializer.Serialize(result));
 
-    private sealed class Fixture : CoverageFanInFixture
+    /// <summary>Owns the read-only two-commit checkout and the original native payload for import fault cases.</summary>
+    /// <remarks>Only import tests need a prior capture. Each gets its own transport, receiving directory
+    /// and artifact store. Tests that exercise capture itself always create new producer files and run IDs.</remarks>
+    public sealed class NativeInputs : CoverageFanInTestRepository
     {
+        private readonly Lazy<Task<Fixture>> _captured;
+
+        /// <summary>Defers Git and capture work until a case actually needs it.</summary>
+        public NativeInputs() : base(
+            [(Fixture.Projects[0], "<Project Sdk=\"Microsoft.NET.Sdk\"/>"),
+             (Fixture.Projects[1], "<Project Sdk=\"Microsoft.NET.Sdk\"/>"),
+             ("src/Decision.cs", "class Decision { int Run() => 1; }\n")],
+            ("src/Decision.cs", "class Decision { int Run() => 2; }\n"))
+        {
+            _captured = new(CaptureAsync);
+        }
+
+        /// <summary>Creates private producer inputs against the same unmodified source history.</summary>
+        /// <param name="fallback">Omit the supplement inventory to exercise the primary inventory fallback.</param>
+        internal Task<Fixture> CreateAsync(bool fallback = false) => Fixture.CreateProducerAsync(this, fallback);
+
+        private async Task<Fixture> CaptureAsync() =>
+            await CoverageFanInFixture.PrepareAsync(await CreateAsync(), async producer =>
+            {
+                AssertSuccess(await CoverageFanIn.CaptureAsync(producer.NativeRequest()));
+                producer.ReleaseArtifactHome();
+            });
+
+        /// <summary>Uses the exact captured policy and source while isolating all imported generations.</summary>
+        internal async Task<Fixture> CreateImportAsync() => Fixture.CreateImporter(await _captured.Value);
+
+        /// <inheritdoc />
+        public override void Dispose()
+        {
+            try
+            {
+                if (_captured.IsValueCreated && _captured.Value.IsCompletedSuccessfully) _captured.Value.Result.Dispose();
+            }
+            finally { base.Dispose(); }
+        }
+    }
+
+    /// <summary>Owns the mutable directories of a single producer or importer.</summary>
+    internal sealed class Fixture : CoverageFanInFixture
+    {
+        private readonly string? _original;
+
+        private Fixture(string repository, string? original = null) : base(repository)
+        {
+            _original = original;
+        }
+
         internal static readonly string[] Projects = ["checks/A.csproj", "checks/B.csproj"];
         internal static readonly string[] PayloadNames =
             ["collector-0000.cobertura.xml", "collector-0001.cobertura.xml", "collector-inventory.json", "coverage.cobertura.xml", "manifest.json", "timings.json"];
@@ -818,26 +867,27 @@ public sealed class CoverageFanInNativeCollectionTests
         internal Dictionary<string, string> RawPaths { get; } = new(StringComparer.Ordinal);
         internal static string Collector(int index) => "collector-" + index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) + ".cobertura.xml";
 
-        internal static Task<Fixture> Create(bool fallback = false) =>
-            PrepareAsync(new Fixture(), fixture => fixture.InitializeAsync(fallback));
-
-        private async Task InitializeAsync(bool fallback)
+        /// <summary>Shares the source identity but never the capture request or producer output.</summary>
+        internal static async Task<Fixture> CreateProducerAsync(NativeInputs inputs, bool fallback)
         {
-            foreach (var project in Projects)
-                Temp.WriteFile(TestPathUtils.RelativePath("repo", project), "<Project Sdk=\"Microsoft.NET.Sdk\"/>");
-            Temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 1; }\n");
-            await GitAsync("init");
-            await GitAsync("add", ".");
-            await CommitAsync("base");
-            var baseline = await GitAsync("rev-parse", "HEAD");
-            Temp.WriteFile("repo/src/Decision.cs", "class Decision { int Run() => 2; }\n");
-            await GitAsync("add", ".");
-            await CommitAsync("current");
-            var identity = await CoverageFanInFixtureSource.ReadAsync(Repository);
-            Policy = new(identity,
-                new("local", "native-collection-tests", Guid.NewGuid().ToString("N"), 1), Projects,
-                [new("native", CurrentPlatform, "FullyQualifiedName~Consumer.", fallback ? null : Projects)],
-                new(CoverageGateMode.AggregateAndPatch, DiffBase: baseline));
+            var identity = await inputs.IdentityAsync();
+            return await PrepareAsync(new Fixture(inputs.Repository), row =>
+            {
+                row.Policy = new(identity,
+                    new("local", "native-collection-tests", Guid.NewGuid().ToString("N"), 1), Projects,
+                    [new("native", CurrentPlatform, "FullyQualifiedName~Consumer.", fallback ? null : Projects)],
+                    new(CoverageGateMode.AggregateAndPatch, DiffBase: inputs.BaseCommit));
+                row.WriteInputs();
+                return Task.CompletedTask;
+            });
+        }
+
+        /// <summary>Imports private copies of a healthy bundle without rebuilding the producer.</summary>
+        internal static Fixture CreateImporter(Fixture producer) =>
+            new(producer.Repository, producer.Native) { Policy = producer.Policy };
+
+        private void WriteInputs()
+        {
             for (var index = 0; index < Projects.Length; index++)
                 RawPaths.Add(Projects[index], Temp.WriteFile(TestPathUtils.RelativePath("producer", $"raw-{index}.xml"), Report));
             Temp.WriteFile("producer/timings.json", JsonSerializer.Serialize(new
@@ -885,9 +935,9 @@ public sealed class CoverageFanInNativeCollectionTests
         internal string Transport()
         {
             var path = Temp.CreateDirectory("transport-" + Guid.NewGuid().ToString("N"));
-            foreach (var item in Directory.EnumerateFiles(Native).Where(item =>
+            foreach (var item in Directory.EnumerateFiles(_original ?? Native).Where(item =>
                 !Path.GetFileName(item).StartsWith('.') && Path.GetFileName(item) != "generation.json"))
-                File.Copy(item, Path.Join(path, Path.GetFileName(item)));
+                File.Copy(item, TestPathUtils.PathUnder(path, Path.GetFileName(item)));
             return path;
         }
     }

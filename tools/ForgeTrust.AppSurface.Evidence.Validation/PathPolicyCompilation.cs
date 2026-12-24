@@ -617,7 +617,7 @@ internal static partial class PathPolicyCompilation
 
             var fixtureTrees = await workspace.Models.ParseSyntaxTreesAsync(string.Empty, fixturePaths,
                 loaded.Arguments, cancellationToken).ConfigureAwait(false);
-            var symbols = await PathPolicyStagedPrograms.BindConfigAsync(snapshotRoot, directory, loaded, workspace.Models, cancellationToken);
+            var symbols = await PathPolicyStagedPrograms.PrepareFixtureCompilationAsync(snapshotRoot, directory, loaded, workspace.Models, cancellationToken);
             var fixtureCompilation = symbols.AddSyntaxTrees(fixtureTrees);
             if (fixtureTrees.Any(tree => tree.GetRoot(cancellationToken).ChildNodes().OfType<GlobalStatementSyntax>().Any()))
                 fixtureCompilation = fixtureCompilation.WithOptions(fixtureCompilation.Options.WithOutputKind(OutputKind.ConsoleApplication));

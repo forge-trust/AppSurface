@@ -1,0 +1,8 @@
+namespace Pilot.Control;
+
+/// <summary>Provides a separately built managed dependency for the pilot.</summary>
+public static class Control
+{
+    /// <summary>Returns the managed control value.</summary>
+    public static int Value => 17;
+}

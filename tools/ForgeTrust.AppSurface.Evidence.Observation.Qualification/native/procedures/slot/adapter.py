@@ -1,4 +1,4 @@
-"""Fixed current N01–N03 baseline adapter; C# remains the runtime owner."""
+"""Run the fixed baseline or a private slot collision under the same C# owner."""
 
 from pathlib import Path
 import hashlib

@@ -10,6 +10,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <TestHostResource Include="postgres" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="coverlet.collector" PrivateAssets="all" />
     <PackageReference Include="GitHubActionsTestLogger" PrivateAssets="all" />
     <PackageReference Include="JunitXml.TestLogger" PrivateAssets="all" />

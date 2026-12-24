@@ -631,6 +631,13 @@ internal sealed record CoverageRunRequest(
     /// <summary>Gets the optional file of exclusive solution test project basenames.</summary>
     internal string? ExclusiveTestProjectFilePath { get; init; }
 
+    /// <summary>Gets the repository root used only for automatic scoped coverage isolation.</summary>
+    /// <remarks>
+    /// Scoped callers provide absolute project paths. Classify their directory segments relative to this root
+    /// even when invoked from an integration test directory. Null preserves ordinary coverage-run discovery.
+    /// </remarks>
+    internal string? ScopedRepositoryRoot { get; init; }
+
     /// <summary>Disables incremental build reuse for the explicit fan-in project inventory.</summary>
     internal bool RequireRebuild { get; init; }
 
@@ -2093,7 +2100,9 @@ internal sealed partial class CoverageRunWorkflow
             return false;
         }
 
-        var normalized = Normalize(relativePath);
+        var normalized = request.ScopedRepositoryRoot is { } root
+            ? "/" + Normalize(Path.GetRelativePath(root, fullPath))
+            : Normalize(relativePath);
         return normalized.EndsWith(".IntegrationTests.csproj", StringComparison.Ordinal)
             || normalized.Contains("/IntegrationTests/", StringComparison.Ordinal)
             || projectContents.Contains("Microsoft.Playwright", StringComparison.OrdinalIgnoreCase)
@@ -4947,13 +4956,32 @@ internal interface ICoverageRunReportGenerator
     /// <summary>
     /// Merges coverage with a supervisor-owned process lease and progress observer.
     /// </summary>
-    Task<CoverageRunMergeResult> MergeSupervisedAsync(
+    /// <remarks>
+    /// The default adapter runs in process and releases the unused reservation even on cancellation.
+    /// Generators that start a child must override this method and pass the lease to the process runner.
+    /// </remarks>
+    /// <param name="coverageFiles">Cobertura reports to merge.</param>
+    /// <param name="outputDirectory">Destination for the merged outputs.</param>
+    /// <param name="lease">Process reservation owned by this merge until completion.</param>
+    /// <param name="outputObserver">Reports child output bytes for process-backed implementations.</param>
+    /// <param name="cancellationToken">Cancels the merge.</param>
+    /// <returns>The result from the merge implementation.</returns>
+    async Task<CoverageRunMergeResult> MergeSupervisedAsync(
         IReadOnlyList<string> coverageFiles,
         string outputDirectory,
         CoverageRunProcessLease lease,
         Action<int> outputObserver,
         CancellationToken cancellationToken)
-        => MergeAsync(coverageFiles, outputDirectory, cancellationToken);
+    {
+        try
+        {
+            return await MergeAsync(coverageFiles, outputDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lease.Complete();
+        }
+    }
 }
 
 /// <summary>

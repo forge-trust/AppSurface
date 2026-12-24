@@ -6,6 +6,9 @@ using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 /// <summary>Handles explicitly configured SDK and Git impersonation by renamed test apphosts.</summary>
 internal static class ProbeImpersonation
 {
+    private const int GitOutputLimit = 16 * 1024 * 1024;
+    private const int ExcessiveSdkOutput = 4 * 1024 * 1024 + 128 * 1024;
+
     /// <summary>Runs the SDK probe when the apphost name and environment select it.</summary>
     /// <returns>The exit code, or <see langword="null" /> when dispatch should continue.</returns>
     internal static async Task<int?> TryRunSdkAsync()
@@ -55,10 +58,7 @@ internal static class ProbeImpersonation
         if (mode is "excessive-stdout" or "excessive-stderr")
         {
             var writer = mode == "excessive-stdout" ? Console.Out : Console.Error;
-            var block = new string('x', 64 * 1024);
-            for (var index = 0; index < 66; index++)
-                await writer.WriteAsync(block);
-            return 0;
+            return await WriteProbeOutputAsync(writer, ExcessiveSdkOutput);
         }
         if (mode == "blank") return 0;
         if (mode == "long")
@@ -131,10 +131,7 @@ internal static class ProbeImpersonation
             return 0;
         }
         if (mode is "stdout-limit" or "stdout-boundary")
-        {
-            await Console.Out.WriteAsync(new string('x', 16 * 1024 * 1024 + (mode == "stdout-limit" ? 2 : 1)));
-            return 0;
-        }
+            return await WriteProbeOutputAsync(Console.Out, GitOutputLimit + (mode == "stdout-limit" ? 2 : 1));
         await Console.Error.WriteAsync("private-git-probe-error-marker");
         return 17;
     }
@@ -159,7 +156,19 @@ internal static class ProbeImpersonation
         }
     }
 
+    /// <summary>Writes an exact number of ASCII characters without allocating the entire oversized response.</summary>
+    private static async Task<int> WriteProbeOutputAsync(TextWriter writer, int count)
+    {
+        var block = new string('x', 64 * 1024);
+        for (var remaining = count; remaining > 0; remaining -= block.Length)
+            await writer.WriteAsync(block.AsMemory(0, Math.Min(remaining, block.Length)));
+        return 0;
+    }
+
     /// <summary>Handles Git inventory and common-directory queries when selected.</summary>
+    /// <remarks>Fixture files are untracked. A tagged listing prefixes each name with "? " and a
+    /// stage-only listing has no records. The deletion case forces the bounded split-query fallback
+    /// so the file still disappears after discovery and before the reader opens it.</remarks>
     private static async Task<int?> TryRunGitInventoryAsync(string[] args, string gitProbeRoot, string? mode)
     {
         if (mode == "inventory-collision") Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -181,20 +190,25 @@ internal static class ProbeImpersonation
                 await Console.Out.WriteLineAsync(TestPathUtils.PathUnder(gitProbeRoot, common));
                 return 0;
             }
-            if (args.Contains("--stage", StringComparer.Ordinal))
+            var listingCounter = TestPathUtils.PathUnder(gitProbeRoot, GitInventoryQueryCountFile);
+            var listings = File.Exists(listingCounter) ? int.Parse(await File.ReadAllTextAsync(listingCounter), System.Globalization.CultureInfo.InvariantCulture) : 0;
+            await File.WriteAllTextAsync(listingCounter, (listings + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            var staged = args.Contains("--stage", StringComparer.Ordinal);
+            if (staged && !args.Contains("--others", StringComparer.Ordinal))
             {
                 if (mode == "inventory-delete") File.Delete(TestPathUtils.PathUnder(gitProbeRoot, "input.txt"));
                 return 0;
             }
-            var listingCounter = TestPathUtils.PathUnder(gitProbeRoot, "git-probe-listing-count");
-            var listings = File.Exists(listingCounter) ? int.Parse(await File.ReadAllTextAsync(listingCounter), System.Globalization.CultureInfo.InvariantCulture) : 0;
-            await File.WriteAllTextAsync(listingCounter, (listings + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (staged && mode == "inventory-delete")
+                return await WriteProbeOutputAsync(Console.Out, GitOutputLimit + 1);
             var files = JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, GitInventoryFile)))!;
             if (mode == "inventory-change" && listings > 0)
             {
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(gitProbeRoot, "added.txt"), "added after input hashing");
                 files = [.. files, "added.txt"];
             }
+            if (args.Contains("-t", StringComparer.Ordinal))
+                files = files.Select(file => "? " + file).ToArray();
             await Console.Out.WriteAsync(string.Join('\0', files) + "\0");
             return 0;
         }

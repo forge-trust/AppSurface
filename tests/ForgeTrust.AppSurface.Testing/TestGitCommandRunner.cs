@@ -11,6 +11,27 @@ namespace ForgeTrust.AppSurface.Testing;
 /// </remarks>
 public static class TestGitCommandRunner
 {
+    /// <summary>Copies a small, initialized test repository into a new private directory without starting Git.</summary>
+    /// <param name="source">Immutable fixture with a self-contained <c>.git</c> directory and no links or build outputs.</param>
+    /// <param name="destination">Unused directory path in the case's temporary tree. The caller owns cleanup.</param>
+    /// <remarks>Use for local mutations of a common baseline. Files, objects and the index are copied by value.
+    /// Use a real Git clone for tests of remotes, checkout filters, submodules or linked worktrees.</remarks>
+    /// <exception cref="InvalidOperationException">The source has no local Git directory or the destination exists.</exception>
+    public static void CopyFixtureRepository(string source, string destination)
+    {
+        if (!Directory.Exists(TestPathUtils.PathUnder(source, ".git")) || Path.Exists(destination))
+            throw new InvalidOperationException("A fixture copy requires a self-contained Git repository and a fresh destination.");
+
+        // Snapshot the small inventory before creating the destination. Include empty Git directories.
+        var directories = Directory.GetDirectories(source, "*", SearchOption.AllDirectories);
+        var files = Directory.GetFiles(source, "*", SearchOption.AllDirectories);
+        Directory.CreateDirectory(destination);
+        foreach (var directory in directories)
+            Directory.CreateDirectory(TestPathUtils.PathUnder(destination, Path.GetRelativePath(source, directory)));
+        foreach (var file in files)
+            File.Copy(file, TestPathUtils.PathUnder(destination, Path.GetRelativePath(source, file)));
+    }
+
     /// <summary>Runs Git and captures its exit code and unmodified standard output and error.</summary>
     /// <param name="workingDirectory">The fixture repository directory used as the process working directory.</param>
     /// <param name="arguments">Git arguments passed as separate process arguments.</param>

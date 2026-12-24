@@ -46,11 +46,15 @@ check the [release notes](./releases/README.md) and the [pre-1.0 upgrade policy]
   Render one PNG for your site or a different card for each route when you export.
 - [Run background work with PostgreSQL](./start-here/durable-worker.md). Generate a worker, submit its first
   job, and inspect the saved result.
+- [Isolate PostgreSQL integration tests](./PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/README.md).
+  Prepare a schema once and run each test against its own disposable database.
 - [Publish docs from a repository](./Web/ForgeTrust.AppSurface.Docs/use-appsurface-docs.md). Serve Markdown
   guides alongside API reference generated from source.
 - [Choose CI checks based on what changed](./start-here/evidencehost.md). EvidenceHost can explain which
   checks a change needs before you run them. AppSurface uses the
   [same policy locally and in CI](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
+  If CI already builds a protected test project, the [Linux ARM64 pilot](./guides/evidencehost-cookbook.md#protected-release-test-pilot)
+  shows how to bind fresh discovery and execution to one Release build.
 
 The [examples directory](./examples/README.md) also has a [console command](./examples/console-app/README.md),
 an [Aspire AppHost](./examples/aspire-apphost/README.md), and a

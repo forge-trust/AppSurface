@@ -143,11 +143,11 @@ public sealed class CoverageResourceCommandFixture : IAsyncLifetime
                 <TestHosts>database;browser</TestHosts>
               </PropertyGroup>
               <ItemGroup>
-                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.5.1" />
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
                 <PackageReference Include="xunit" Version="2.9.3" />
                 <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
                 <PackageReference Include="coverlet.collector" Version="10.0.1" />
-                <PackageReference Include="JunitXml.TestLogger" Version="8.0.0" />
+                <PackageReference Include="JunitXml.TestLogger" Version="8.1.0" />
                 <ProjectReference Include="../subject/Subject.csproj" />
                 <Reference Include="ForgeTrust.AppSurface.Testing" HintPath="{{System.Security.SecurityElement.Escape(typeof(TestPathUtils).Assembly.Location)}}" />
                 <TestHostResource Include="storage" Host="database" />
