@@ -19,7 +19,8 @@ var execution = new AppSurfaceKeycloakSupervisedOptions
 {
     LeaseRoot = PathUnder(root, "leases"),
     RunRoot = PathUnder(root, "runs"),
-    LocalSeedTimeout = TimeSpan.FromSeconds(input.Scenario == "timeout" ? 5 : 60)
+    // CompleteAsync starts at launch. Allow startup and the full 25-second observer wait before the SQL fault.
+    LocalSeedTimeout = TimeSpan.FromSeconds(input.Scenario == "timeout" ? 40 : 60)
 };
 if (input.RecoverOwner is { } owner)
 {
@@ -96,9 +97,17 @@ run.WithPostgres(new()
 if (input.Scenario == "reject") builder.AddContainer("unrelated", "postgres", "16.16");
 
 void Record(string name, string value) => File.WriteAllText(PathUnder(input.Case, name), value);
-Record("owner", run.OwnerId);
+Record("owner.pending", run.OwnerId);
+File.Move(PathUnder(input.Case, "owner.pending"), PathUnder(input.Case, "owner"));
 #if INSTRUMENTED
-run.BeforeCleanObservation = async ct =>
+// Intent is observed before Docker create, including attempts whose containers are removed during stop.
+var intents = new List<string>();
+run.LifecycleObservation = (phase, _) =>
+{
+    if (phase is "migration-intent" or "real-web-intent") intents.Add(phase);
+    return Task.CompletedTask;
+};
+if (input.Scenario == "observed") run.BeforeCleanObservation = async ct =>
 {
     var docker = new SupervisedDocker(execution.DockerEndpoint);
     var ids = await docker.RunAsync(ct, "ps", "-aq", "--no-trunc", "--filter", "label=appsurface.run=" + run.OwnerId);
@@ -122,6 +131,9 @@ while (!completion.IsCompleted && run.DiagnosticCode == "Pending")
     await Task.WhenAny(completion, Task.Delay(50));
 if (run.DiagnosticCode == "Ready") Record("phase-ready", run.OwnerId);
 var result = await completion;
+#if INSTRUMENTED
+Record("launch-intents.json", JsonSerializer.Serialize(new { run.OwnerId, Intents = intents }));
+#endif
 Record("result.json", JsonSerializer.Serialize(result));
 return result.ExitCode;
 

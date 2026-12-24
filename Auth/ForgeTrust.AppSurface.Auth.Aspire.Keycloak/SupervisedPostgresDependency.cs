@@ -22,6 +22,7 @@ internal sealed class SupervisedPostgresDependency
     private readonly AppSurfaceKeycloakPostgresVolume _dataVolume;
     private readonly string _binding;
     private SupervisedVolume? _existing;
+    private SupervisedVolume? _prepared;
     private readonly string _name;
     private readonly string _bootstrap;
     private readonly string _reader;
@@ -115,6 +116,7 @@ internal sealed class SupervisedPostgresDependency
         if (current?.PostgresBinding != _binding || _existing is not null && current != _existing
             || (await docker.AttachmentsAsync(_dataVolume.Name, ct)).Length != 0)
             throw new InvalidOperationException();
+        _prepared = current;
         return current;
     }
 
@@ -169,25 +171,29 @@ internal sealed class SupervisedPostgresDependency
         await WaitForPostmasterAsync(docker, token);
     }
 
-    /// <summary>Requires one exact data-volume attachment and checks its Docker health under the startup token.</summary>
+    /// <summary>After the expected server attaches, require the exact prepared volume before releasing migration.</summary>
+    /// <remarks>Docker can recreate a missing named volume when it attaches the server. Health alone cannot prove identity.</remarks>
     internal async Task WaitForPostmasterAsync(SupervisedDocker docker, CancellationToken token)
     {
-        _id = (await docker.AttachmentsAsync(_dataVolume.Name, token)).Single();
-        while (await StatusAsync(docker, token) == "starting") await Task.Delay(200, token);
+        var prepared = _prepared ?? throw new InvalidOperationException();
+        var id = (await docker.AttachmentsAsync(_dataVolume.Name, token)).Single();
+        while (await StatusAsync(docker, id, token) == "starting") await Task.Delay(200, token);
+        if (await docker.VolumeAsync(_dataVolume.Name, token) != prepared) throw new InvalidOperationException();
+        _id = id;
     }
 
     /// <summary>Fails closed when the original server ceases accepting connections or changes identity.</summary>
     internal async Task RequireHealthyAsync(SupervisedDocker docker, CancellationToken ct)
     {
-        if (await StatusAsync(docker, ct) != "healthy") throw new InvalidOperationException();
+        if (_id is null || await StatusAsync(docker, _id, ct) != "healthy") throw new InvalidOperationException();
     }
 
-    private async Task<string> StatusAsync(SupervisedDocker docker, CancellationToken ct)
+    private async Task<string> StatusAsync(SupervisedDocker docker, string expectedId, CancellationToken ct)
     {
         var status = await docker.RunAsync(ct, "inspect", "--format",
-            "{{.Id}} {{.Name}} {{.State.Running}} {{len .HostConfig.PortBindings}} {{.State.Health.Status}}", _id ?? throw new InvalidOperationException());
+            "{{.Id}} {{.Name}} {{.State.Running}} {{len .HostConfig.PortBindings}} {{.State.Health.Status}}", expectedId);
         var fields = status.Split(' ');
-        if (fields is not [var id, var name, "true", "0", "starting" or "healthy"] || id != _id || name != "/" + _name)
+        if (fields is not [var id, var name, "true", "0", "starting" or "healthy"] || id != expectedId || name != "/" + _name)
             throw new InvalidOperationException();
         return fields[4];
     }

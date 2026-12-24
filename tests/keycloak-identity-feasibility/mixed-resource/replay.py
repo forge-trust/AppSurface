@@ -60,6 +60,14 @@ def wait_for(child, path, seconds=180):
         time.sleep(.1)
 
 
+def read_owner(child, case):
+    path = case / 'owner'
+    wait_for(child, path)
+    owner = path.read_bytes()
+    require(re.fullmatch(rb'[0-9a-f]{32}', owner), 'invalid owner')
+    return owner.decode('ascii')
+
+
 def checkpoint(child, state, name, owner):
     path = state / name
     wait_for(child, path)
@@ -77,6 +85,15 @@ def release(state, name, unchanged):
 def require_absent(owner, role):
     name = f'appsurface-owned-{owner}-{role}'
     require(not docker('ps', '-aq', '--filter', f'name=^/{name}$'), f'unexpected {role} launch')
+
+
+def verify_launch_intents(case, owner):
+    # The successful observed case proves the same recorder sees web intent when web is allowed.
+    evidence = json.loads((case / 'launch-intents.json').read_text())
+    expected = ['migration-intent']
+    if case.name == 'observed':
+        expected.append('real-web-intent')
+    require(evidence == {'OwnerId': owner, 'Intents': expected}, 'unexpected launch intent or missing witness')
 
 
 class Proof:
@@ -103,7 +120,7 @@ class Proof:
         env = dict(os.environ, DOTNET_ENVIRONMENT='Testing', DOCKER_HOST=ENDPOINT,
                    ASPIRE_ALLOW_UNSECURED_TRANSPORT='true')
         with (case / 'host.log').open('wb') as log:
-            host = INSTRUMENTED if name in ('observed', 'uncertain') else HOST
+            host = INSTRUMENTED if name in CONTROLS or name in ('observed', 'uncertain') else HOST
             child = subprocess.Popen(['dotnet', host], cwd=case, env=env, stdin=subprocess.PIPE,
                                      stdout=log, stderr=subprocess.STDOUT)
         child.stdin.write(json.dumps(data).encode())
@@ -111,7 +128,8 @@ class Proof:
         return child, case
 
     def finish(self, child, case, code):
-        status = child.wait(timeout=45)
+        # The timeout control can still owe the entire migration deadline plus the shared stop budget.
+        status = child.wait(timeout=75 if case.name == 'timeout' else 45)
         output = (case / 'host.log').read_text()
         self.check_private(output)
         result = json.loads((case / 'result.json').read_text())
@@ -269,9 +287,7 @@ class Proof:
     def exercise(self, name, engine=None):
         child, case = self.launch(name)
         try:
-            wait_for(child, case / 'owner')
-            owner = (case / 'owner').read_text()
-            require(re.fullmatch('[0-9a-f]{32}', owner), 'invalid owner')
+            owner = read_owner(child, case)
             run = self.root / 'runs' / owner
             state = run / 'state'
             checkpoint(child, state, 'migration-entered', owner)
@@ -299,7 +315,9 @@ class Proof:
                 release(state, 'seed-read.release', name != 'seed-drift')
             if name in CONTROLS:
                 code, phase = CONTROLS[name]
-                self.finish(child, case, code)
+                result = self.finish(child, case, code)
+                require(result['OwnerId'] == owner, 'unexpected result owner')
+                verify_launch_intents(case, owner)
                 require(f'First failure phase: {phase}.' in (case / 'host.log').read_text(), 'wrong failure phase')
                 require(not (case / 'phase-ready').exists(), 'web crossed failed gate')
                 if name == 'seed-failure':
@@ -326,6 +344,8 @@ class Proof:
                 self.browser(case, run, subject, engine)
             child.terminate()
             self.finish(child, case, 'ASKEYC034' if name == 'uncertain' else 'Completed')
+            if name == 'observed':
+                verify_launch_intents(case, owner)
             if name == 'uncertain':
                 self.recover(owner, run)
         finally:

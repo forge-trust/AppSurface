@@ -250,6 +250,10 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
     [InlineData("postgres-attached")]
     [InlineData("postgres-changed")]
     [InlineData("postgres-socket")]
+    [InlineData("postgres-intent")]
+    [InlineData("postgres-intent-extra")]
+    [InlineData("postgres-intent-unrelated")]
+    [InlineData("postgres-intent-absent")]
     [InlineData("changed-root")]
     [InlineData("foreign-attachment")]
     [InlineData("observer-nonzero")]
@@ -297,10 +301,19 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 mountpoint, new KeycloakVolumeIncarnation(1, 2, 3, 4, 5));
             const string data = "school-portal-data";
             var binding = $"v1:{volume}:{data}:school_portal:{owner}";
+            var socket = SupervisedPostgresDependency.SocketVolume(owner);
+            var consumerId = new string('c', 64);
+            var consumerName = $"appsurface-owned-{owner}-migration";
+            var mountName = variant == "postgres-intent-unrelated" ? "other-socket" : socket;
+            var consumer = new SupervisedKeycloakOwnership.OwnedContainer("migration", consumerName,
+                variant == "postgres-intent-absent" ? consumerId : null, options.RuntimeImage, imageId,
+                new string('d', 64), false, false, [new(mountName, "/var/run/postgresql", false, true)], []);
+            var hasConsumer = variant.StartsWith("postgres-intent", StringComparison.Ordinal);
             if (variant.StartsWith("postgres-", StringComparison.Ordinal))
                 record = record with
                 {
                     Schema = 5,
+                    Containers = hasConsumer ? [consumer] : [],
                     Postgres = new(data, "local", "local", "created", "/fixture/pg") { PostgresBinding = binding }
                 };
             var recordBytes = JsonSerializer.SerializeToUtf8Bytes(record);
@@ -321,6 +334,10 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
             var inspectVolumeCount = 0;
             string ListContainers(string filter)
             {
+                if (filter == $"name=^/{consumerName}$")
+                    return variant == "postgres-intent-absent" ? "" : consumerId;
+                if (hasConsumer && filter == "volume=" + socket)
+                    return variant == "postgres-intent-extra" ? consumerId + "\n" + new string('b', 64) : consumerId;
                 if (filter.StartsWith("name=", StringComparison.Ordinal))
                     return observedName is null ? string.Empty : containerId;
                 if (filter == "volume=" + volume)
@@ -330,15 +347,16 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                     return new string('b', 64);
                 return variant == "foreign-attachment" ? new string('b', 64) : string.Empty;
             }
-            string Inspect()
+            string Inspect(bool isConsumer)
             {
+                var shared = "container:" + consumer.AnchorId;
                 var state = new Dictionary<string, object?>
                 {
                     ["Running"] = false,
                     ["Paused"] = false,
                     ["Restarting"] = false,
                     ["Pid"] = 0,
-                    ["Status"] = observedStatus
+                    ["Status"] = isConsumer ? "created" : observedStatus
                 };
                 if (variant != "helper-final-exit-missing")
                     state["ExitCode"] = variant == "helper-final-exit-nonzero" ? 17 : 0;
@@ -347,24 +365,27 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 {
                     new
                     {
-                        Id = containerId,
-                        Name = "/" + observedName,
+                        Id = isConsumer ? consumerId : containerId,
+                        Name = "/" + (isConsumer ? consumerName : observedName),
                         Image = imageId,
                         Config = new
                         {
                             Image = options.RuntimeImage,
-                            User = "0:0",
+                            User = isConsumer ? new SupervisedKeycloakContainerProfile(consumer).User : "0:0",
                             Labels = new Dictionary<string, string> { ["appsurface.run"] = owner }
                         },
                         HostConfig = new
                         {
-                            PidMode = "private", NetworkMode = "none", Init = true,
+                            PidMode = isConsumer ? shared : "private", NetworkMode = isConsumer ? shared : "none", Init = !isConsumer,
                             RestartPolicy = new { Name = "no" }, Privileged = false, ReadonlyRootfs = true,
                             CapAdd = Array.Empty<string>(), CapDrop = new[] { "ALL" }, SecurityOpt = new[] { "no-new-privileges" },
                             PidsLimit = 256, Memory = 512L * 1024 * 1024, Devices = Array.Empty<string>(), PortBindings = (object?)null
                         },
                         State = state,
-                        Mounts = new[]
+                        Mounts = isConsumer ? new object[]
+                        {
+                            new { Type = "volume", Name = mountName, Destination = "/var/run/postgresql", RW = false }
+                        } : new object[]
                         {
                             new { Type = "bind", Source = TestPathUtils.PathUnder(runPath, "worker"), Destination = "/proof/code", RW = false },
                             new { Type = "bind", Source = mountpoint, Destination = "/volume", RW = false }
@@ -394,7 +415,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                         Assert.Equal(KeycloakWorkerProtocol.VolumeIncarnation, args[^1]);
                         return Task.FromResult(containerId);
                     case "ps": return Task.FromResult(ListContainers(args[^1]));
-                    case "inspect": return Task.FromResult(Inspect());
+                    case "inspect": return Task.FromResult(Inspect(args[^1] == consumerId));
                     case "start": return Task.FromResult(containerId);
                     case "wait":
                         observedStatus = variant == "helper-final-created" ? "created" : "exited";
@@ -418,6 +439,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                             BirthNanoseconds = 5
                         }));
                     case "rm":
+                        Assert.Equal(containerId, args[^1]);
                         Assert.Equal("exited", observedStatus);
                         observedName = null;
                         if (variant == "observer-remove-unacknowledged")
@@ -450,13 +472,14 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 Assert.Equal(new AppSurfaceKeycloakSupervisedRecoveryResult("RecoveryOnlyCompleted", false, true), result);
                 recovered = true;
             }
-            if (variant is "verified" or "verified-with-invalid-startup-settings" or "postgres-verified") await Recover();
+            var shouldRecover = variant is "verified" or "verified-with-invalid-startup-settings" or "postgres-verified" or "postgres-intent";
+            if (shouldRecover) await Recover();
             else if (variant == "cancelled-before-clear") await Assert.ThrowsAnyAsync<OperationCanceledException>(Recover);
             else await AssertRecoveryRejectedAsync(Recover, variant switch
             {
                 "changed-root" => "VolumeChanged",
                 "postgres-attached" or "postgres-changed" => "PostgresVolumeChangedOrAttached",
-                "postgres-socket" => "PostgresSocketAttached",
+                "postgres-socket" or "postgres-intent-extra" or "postgres-intent-unrelated" or "postgres-intent-absent" => "PostgresSocketAttached",
                 "marker-changed-before-clear" => "MarkerChanged",
                 "observer-remove-unacknowledged" => "InventoryUnavailable",
                 "observer-malformed-metadata" or "observer-missing-birth-nanoseconds" or "observer-duplicate-inode" => "MalformedMetadata",
@@ -464,7 +487,7 @@ public sealed class AppSurfaceKeycloakSupervisedRecoveryTests
                 _ => "StoppedInventoryUnverified"
             });
 
-            Assert.Equal(variant is "verified" or "verified-with-invalid-startup-settings" or "postgres-verified", recovered);
+            Assert.Equal(shouldRecover, recovered);
             Assert.Single(actions, verb => verb == "create");
             Assert.Single(actions, verb => verb == "start");
             if (variant is "helper-final-created" or "helper-final-exit-missing" or "helper-final-exit-nonzero")

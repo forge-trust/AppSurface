@@ -139,7 +139,7 @@ Select a separate supervised profile **before** composing the existing resource 
 
 ### Ordering and private connections
 
-The supervisor waits for the [realm worker](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#realm-ready-worker-package-payload) to exit zero. It then requires both Aspire running state and healthy final postmaster within 45 seconds. Migration, identity seed and subject mapping each have the configured `LocalSeedTimeout` and must exit zero in that order before web. Health is checked before every launch and during monitoring. Startup failure or cancellation prevents dependent launches. Loss after readiness fails the run.
+The supervisor waits for the [realm worker](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#realm-ready-worker-package-payload) to exit zero. It then requires both Aspire running state and healthy final postmaster within 45 seconds. Once the expected server is attached and healthy, the supervisor checks the prepared volume identity again. A missing or replaced volume blocks migration, even if Docker created a healthy new database under the same name. Migration, identity seed and subject mapping each have the configured `LocalSeedTimeout` and must exit zero in that order before web. Health is checked before every launch and during monitoring. Startup failure or cancellation prevents dependent launches. Loss after readiness fails the run.
 
 | Consumer | Access |
 | --- | --- |
@@ -317,7 +317,7 @@ digest. Isolated stock runs stay on schema 3. [PostgreSQL composition](#compose-
 records schema 5 at the end of staging and keeps any branded launch evidence. Readers that do not recognize a
 schema must refuse to clear it. DCP stops PostgreSQL inside the same 30-second deadline. Cleanup and guarded
 recovery require the original labelled volume identity, no remaining database attachments and no foreign socket
-consumers. The supervisor never removes the database or socket volume and never kills an attached server.
+consumers. If the host stopped between container creation and recording its ID, recovery accepts the ID resolved by exact name only after verifying the owner, execution profile, socket mount and stopped state. The supervisor never removes the database or socket volume and never kills an attached server.
 Each run can leave a named socket volume (`mixed-socket-<OwnerId>`). The owner can retire that exact temporary
 volume only after verifying a clean stop, its original identity and zero attachments. Preserve it on uncertainty.
 If DCP is still attached after host loss, investigate the owning session before attempting recovery. Use the

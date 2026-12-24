@@ -415,12 +415,10 @@ public sealed class AppSurfaceKeycloakSupervisedRun
         SupervisedKeycloakOwnership ownership, SupervisedVolumeLease lease, SupervisedKeycloakStopDeadline deadline)
     {
         var stop = deadline.Token;
-        await ownership.VerifyStoppedAsync(stop);
-        await ownership.VerifyPostgresDetachedAsync(stop);
+        await ownership.VerifyStoppedAndDetachedAsync(stop);
         if (InjectUnverifiedStop) throw new IOException();
         if (BeforeCleanObservation is not null) await BeforeCleanObservation(stop);
-        await ownership.VerifyStoppedAsync(stop);
-        await ownership.VerifyPostgresDetachedAsync(stop);
+        await ownership.VerifyStoppedAndDetachedAsync(stop);
         await ownership.RemoveStoppedAsync(stop);
         deadline.ThrowIfExpired();
         if (_stager.HasVerifiedRunDirectoryForCleanup())

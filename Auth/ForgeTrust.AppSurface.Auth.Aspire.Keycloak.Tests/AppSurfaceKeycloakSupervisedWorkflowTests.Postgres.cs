@@ -148,6 +148,7 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
     [InlineData("changed-graph", "ASKEYC028", false)]
     [InlineData("removed-role", "ASKEYC028", false)]
     [InlineData("changed-volume", "ASKEYC034", true)]
+    [InlineData("replaced-before-migration", "ASKEYC034", false)]
     [InlineData("foreign-socket", "ASKEYC034", true)]
     [InlineData("worker-failed", "ASKEYC031", false)]
     [InlineData("seed-failed", "ASKEYC031", false)]
@@ -190,8 +191,12 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
             }
             if (args is ["volume", "ls", ..] && binding is not null) return VolumeName + "\n" + data;
             if (args is ["volume", "inspect", data])
+            {
+                var replaced = mode == "changed-volume" && fixture.AnchorStopped.IsCompleted
+                    || mode == "replaced-before-migration" && fixture.AnchorId is not null;
                 return SyntheticDockerVolumeInspection.Serialize(data, "/docker/pg",
-                    mode == "changed-volume" && fixture.AnchorStopped.IsCompleted ? "later" : "created", binding);
+                    replaced ? "later" : "created", binding);
+            }
             if (args[0] == "ps" && args[^1].StartsWith("volume=mixed-socket-", StringComparison.Ordinal))
                 return mode == "foreign-socket" ? pgId : "";
             if (args[0] == "ps" && args[^1] == "volume=" + data)
@@ -274,6 +279,13 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
             Assert.False(Directory.Exists(run.RunDirectory));
         }
         if (mode == "lost-during-monitoring") Assert.Contains("First failure phase: Monitoring.", diagnostics.ToString());
+        if (mode == "replaced-before-migration")
+        {
+            Assert.Contains("worker-completed", phases);
+            Assert.DoesNotContain("postgres-ready", phases);
+            Assert.DoesNotContain("seed-workload-intent", phases);
+            Assert.Contains("First failure phase: DatabaseReadiness.", diagnostics.ToString());
+        }
         Assert.Equal(code == "ASKEYC034", result.ActiveRetained);
         Assert.Equal(webExpected, phases.Contains("web-workload-intent"));
         if (webExpected)

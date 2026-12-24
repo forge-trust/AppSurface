@@ -310,30 +310,57 @@ public sealed class SupervisedPostgresDependencyTests
     [InlineData("changed-id")]
     [InlineData("changed-name")]
     [InlineData("published-port")]
+    [InlineData("replaced-volume")]
+    [InlineData("missing-volume")]
+    [InlineData("lost-binding")]
     [InlineData("healthy")]
     public async Task OnlyTheExpectedRunningServerCanReleaseTheGate(string state)
     {
         using var root = new TempDirectory();
-        var postgres = CreateDependency(root.Path).Database;
+        const string data = "portal-data";
+        const string creator = "9876543210abcdef9876543210abcdef";
+        var postgres = CreateDependency(root.Path, AppSurfaceKeycloakPostgresVolume.Reuse(data, creator)).Database;
         var attached = false;
         var status = "starting";
-        var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) => Task.FromResult(args[0] switch
+        var binding = $"v1:{Volume}:{data}:school_portal:{creator}";
+        var healthObserved = false;
+        var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) => Task.FromResult(args switch
         {
-            "ps" => attached ? Id : "",
-            "volume" => "",
-            "image" => JsonSerializer.Serialize(new[] { new { Id } }),
-            "inspect" => status,
+            ["ps", ..] => attached ? Id : "",
+            ["volume", "ls", ..] => healthObserved && state == "missing-volume" ? "" : data,
+            ["volume", "inspect", data] => SyntheticDockerVolumeInspection.Serialize(data, "/fixture/pg",
+                healthObserved && state == "replaced-volume" ? "later" : "created",
+                healthObserved && state == "lost-binding" ? null : binding),
+            ["image", ..] => JsonSerializer.Serialize(new[] { new { Id } }),
+            ["inspect", ..] => ObserveHealth(),
             _ => throw new InvalidOperationException()
         }));
+        string ObserveHealth()
+        {
+            Assert.True(attached);
+            healthObserved = true;
+            return status;
+        }
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var ct = deadline.Token;
         await Assert.ThrowsAsync<InvalidOperationException>(() => postgres.RequireHealthyAsync(docker, ct));
-        await postgres.PreflightAsync(docker, ct);
-        postgres.ValidateLaunch();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => postgres.WaitForPostmasterAsync(docker, ct));
         attached = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() => postgres.PreflightAsync(docker, ct));
+        attached = false;
+        await postgres.PreflightAsync(docker, ct);
+        postgres.ValidateLaunch();
+        await postgres.PrepareVolumeAsync(docker, [], ct);
+        attached = true;
         var healthy = $"{Id} /mixed-pg-{Owner} true 0 healthy";
         status = healthy;
+        if (state is "replaced-volume" or "missing-volume" or "lost-binding")
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => postgres.WaitForPostmasterAsync(docker, ct));
+            Assert.True(healthObserved);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => postgres.RequireHealthyAsync(docker, ct));
+            return;
+        }
         await postgres.WaitForPostmasterAsync(docker, ct);
         status = state switch
         {

@@ -69,9 +69,10 @@ static class FixtureDatabase
         }
         if (step == "timeout")
         {
-            await ExecuteAsync(connection, transaction, "SET LOCAL statement_timeout = '16s'", cancellationToken);
+            // Keep every SQL limit beyond the supervisor's 40-second deadline, even on an immediate release.
+            await ExecuteAsync(connection, transaction, "SET LOCAL statement_timeout = '55s'", cancellationToken);
             await File.WriteAllTextAsync(TestPathUtils.PathUnder("/proof", "state", "sql-wait"), "connected", cancellationToken);
-            await ExecuteAsync(connection, transaction, "SELECT pg_sleep(15)", cancellationToken, timeoutSeconds: 15);
+            await ExecuteAsync(connection, transaction, "SELECT pg_sleep(50)", cancellationToken, timeoutSeconds: 55);
             throw new TimeoutException();
         }
 
