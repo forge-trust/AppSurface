@@ -2033,7 +2033,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Equal(["export-appsurface-docs", "build", "coverage-manifest-gate"],
             deploy["needs"].AsSequence().Select(node => node.AsScalar()));
         Assert.Contains("!cancelled()", deploy["if"].AsScalar(), StringComparison.Ordinal);
-        Assert.Equal("${{ github.event_name == 'pull_request' }}", jobs["path-policy"].AsMapping()["if"].AsScalar());
+        Assert.Equal("${{ always() && github.event_name == 'pull_request' }}", jobs["path-policy"].AsMapping()["if"].AsScalar());
         Assert.Contains("path-policy", jobs["coverage-manifest-gate"].AsMapping()["needs"].AsSequence().Select(node => node.AsScalar()));
     }
 
