@@ -17,7 +17,7 @@ A maintainer should be able to change one runtime dependency after preparation a
 
 ## Problem and baseline
 
-On Linux ARM64 the issue reports 7m 31s for the candidate solution, 4m 19s for the protected build, 4m 23s for Preview 15’s producer and 7s for an independent execution of 64 tests. That last measurement excludes discovery and verification. [Release is now the default](../../releases/unreleased.entries/2026-11-28-locked-evidence-test-restore.md). The [producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/TestEvidenceProducer.cs#L279) still restores and builds every project. Measure today’s cost before claiming a saving.
+On Linux ARM64 the issue reports 7m 31s for the candidate solution, 4m 19s for the protected build, 4m 23s for Preview 15’s producer and 7s for an independent execution of 64 tests. That last measurement excludes discovery and verification. [Release is now the default](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#build-configuration-and-locked-restore). The [producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/TestEvidenceProducer.cs#L279) still restores and builds every project. Measure today’s cost before claiming a saving.
 
 ## Proposed contract
 
@@ -162,7 +162,7 @@ Target `docs/designs/issue-958-prebuilt-release-tests.md` at `1621897d`, with th
 
 1. [INFORMATIONAL] (confidence: 10/10) [TestEvidenceProducer.cs:280](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/TestEvidenceProducer.cs#L280) — The current Release default still incurs a second build. The calls are `var restore = await _source.RestoreAsync(project, cancellationToken).ConfigureAwait(false);` and at line 287 `var build = await _source.BuildAsync(project, cancellationToken).ConfigureAwait(false);`. The [command registry](../../Cli/ForgeTrust.AppSurface.Cli/EvidenceCommands.cs#L107) has no preparation command or build-binding options. The new commands below are proposals.
 
-**Dispositions** — 1 accepted under D2, D4, D6 and D7. Skip those calls only for validated prebuilt input. Keep the existing ordinary branch. No pending scope changes. [Test groups](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/EvidencePlanner.cs#L150) and [locked Release restore](../../releases/unreleased.entries/2026-11-28-locked-evidence-test-restore.md) already landed on main. [Test follow-ups](../../TODOS.md#evidence-test-producer-follow-ups-929) do not block this work. No requested acceptance case is deferred.
+**Dispositions** — 1 accepted under D2, D4, D6 and D7. Skip those calls only for validated prebuilt input. Keep the existing ordinary branch. No pending scope changes. [Test groups](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/EvidencePlanner.cs#L150) and [locked Release restore](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#build-configuration-and-locked-restore) already landed on main. [Test follow-ups](../../TODOS.md#evidence-test-producer-follow-ups-929) do not block this work. No requested acceptance case is deferred.
 
 | Premise | Claim | File and line | Verdict |
 | --- | --- | --- | --- |
