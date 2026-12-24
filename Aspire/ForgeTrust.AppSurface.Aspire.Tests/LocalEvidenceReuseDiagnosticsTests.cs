@@ -84,7 +84,7 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
             var sourceVerificationCalls = 0;
             var reuse = new LocalEvidenceReuse(controlDirectory, TestPathUtils.PathUnder(controlDirectory, "latest.zip"));
             var settlement = new RepositoryCommandSettlement();
-            var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
+            var result = await reuse.LookupAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
                 forceFresh: false, VerifySourceAsync, CancellationToken.None);
 
             Task VerifySourceAsync(CancellationToken _)
@@ -99,7 +99,7 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
             Assert.True(result.Inputs.PackageProjects.IsRequired);
             Assert.False(result.Inputs.PackageProjects.IsCaptured);
             Assert.Equal(0, sourceVerificationCalls);
-            Assert.False(File.Exists(receiptPath));
+            Assert.Equal("{}", await File.ReadAllTextAsync(receiptPath));
 
             var output = await CaptureConsoleAsync(() =>
             {

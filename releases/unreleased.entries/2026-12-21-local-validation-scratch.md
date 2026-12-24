@@ -1,3 +1,3 @@
 <!-- appsurface:unreleased-entry section="included" -->
 
-- **Local validation checks disk space before starting a fresh run.** The [repository validator](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#retained-workspaces-and-disk-pressure) defers new work when a checkout retains at least 2.5 GiB of scratch or the volume has less than 6 GiB free. Run `task evidence:plan` to inspect retained workspaces. Interrupted runs keep their evidence for recovery, and a matching verified pass can still be reused.
+- **Local validation runs up to four fresh checks concurrently across worktrees.** The [validator queue](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#machine-wide-local-validation) starts later runs in ticket order as capacity and disk space allow. Planning and verified reuse remain available. Use `task evidence:plan` to inspect retained scratch and follow the reported recovery steps after a crash.

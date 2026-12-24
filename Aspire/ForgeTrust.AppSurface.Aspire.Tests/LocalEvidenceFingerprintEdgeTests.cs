@@ -383,7 +383,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     }
 
     [Fact]
-    public async Task BeginAsync_DeclinesReuseWhenReportedNuGetConfigChangesDuringArchiveHashing()
+    public async Task LookupAsync_DeclinesReuseWhenReportedNuGetConfigChangesDuringArchiveHashing()
     {
         if (!SupportsUnixInputInspection)
             return;
@@ -409,13 +409,13 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         reuse.RecordSuccess(before.Digest, await ValidationProof.HashAsync(archive, CancellationToken.None));
 
         var settlement = new RepositoryCommandSettlement();
-        var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token), forceFresh: false,
+        var result = await reuse.LookupAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token), forceFresh: false,
             _ => Task.CompletedTask, CancellationToken.None);
 
         Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
         Assert.NotNull(result.Inputs.Digest);
         Assert.NotEqual(before.Digest, result.Inputs.Digest);
-        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.json")));
 
         File.Delete(config);
         var unavailable = await CaptureAsync(repository, dotnet);
@@ -423,6 +423,9 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.NuGetConfigurationUnavailable, unavailable.Reason);
     }
 
+    // Value: protects=Git-confirmed ignored build directories remain available for disk admission when SDK capture fails;
+    // fails_when=an unavailable SDK discards the completed Git inventory; why_new=the SDK failure cases only check reuse status;
+    // seam=none; no_claim=the fake SDK does not verify native SDK behavior.
     [Theory]
     [InlineData("malformed")]
     [InlineData("failed")]
@@ -432,6 +435,9 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             return;
 
         using var repository = await RepositoryFixture.CreateAsync();
+        await repository.IgnoreDirectoryAsync("src/bin");
+        var build = Directory.CreateDirectory(TestPathUtils.PathUnder(repository.Root, "src", "bin")).FullName;
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(build, "app.dll"), "build");
         var script = response == "failed"
             ? "printf '%s\\n' 'not an SDK report'\nexit 23"
             : "printf '%s\\n' 'not an SDK report'";
@@ -441,13 +447,15 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
 
         Assert.Null(snapshot.Digest);
         Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.SdkUnavailable, snapshot.Reason);
+        Assert.NotNull(snapshot.IgnoredBuildDirectories);
+        Assert.Contains("src/bin", snapshot.IgnoredBuildDirectories);
     }
 
     [Theory]
     [InlineData("Microsoft.NETCore.App 10.0.13", "Microsoft.NETCore.App 10.0.16")]
     [InlineData("Commit: 4099f83977", "Commit: 52d87c9049")]
     [InlineData("Manifest Version: 10.0.1/10.0.400", "Manifest Version: 10.0.2/10.0.400")]
-    public Task BeginAsync_DeclinesMatchingReceiptWhenToolchainInputsChangeDuringRecheck(string previous, string replacement) =>
+    public Task LookupAsync_DeclinesMatchingReceiptWhenToolchainInputsChangeDuringRecheck(string previous, string replacement) =>
         AssertReceiptDeclinedOnRecheckAsync(report => report.Replace(previous, replacement, StringComparison.Ordinal),
             LocalEvidenceReuse.Decision.InputsChanged);
 
@@ -457,12 +465,12 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
     [InlineData(RecheckCoreRuntimeRow, RecheckCoreRuntimeRow + "\n\n Microsoft.AspNetCore.App unavailable")]
     [InlineData(RecheckCoreRuntimeRow, RecheckCoreRuntimeRow +
         "\n\n.NET runtimes installed:\n Microsoft.AspNetCore.App 10.0.16 [{frameworks}]")]
-    public Task BeginAsync_DeclinesMatchingReceiptWhenToolchainReportBecomesUnusableDuringRecheck(string previous, string replacement) =>
+    public Task LookupAsync_DeclinesMatchingReceiptWhenToolchainReportBecomesUnusableDuringRecheck(string previous, string replacement) =>
         AssertReceiptDeclinedOnRecheckAsync(report => report.Replace(previous, replacement, StringComparison.Ordinal),
             LocalEvidenceReuse.Decision.SdkUnavailable);
 
     [Fact]
-    public Task BeginAsync_DeclinesMatchingReceiptWhenProbeReturnsMatchingReportButFailsDuringRecheck() =>
+    public Task LookupAsync_DeclinesMatchingReceiptWhenProbeReturnsMatchingReportButFailsDuringRecheck() =>
         AssertReceiptDeclinedOnRecheckAsync(report => report, LocalEvidenceReuse.Decision.SdkUnavailable, recheckExitCode: 9);
 
     private static async Task AssertReceiptDeclinedOnRecheckAsync(
@@ -524,13 +532,13 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             changeReport(baseline).Replace("{frameworks}", frameworks, StringComparison.Ordinal));
 
         var settlement = new RepositoryCommandSettlement();
-        var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token), forceFresh: false,
+        var result = await reuse.LookupAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token), forceFresh: false,
             _ => throw new Xunit.Sdk.XunitException("A changed toolchain must prevent source admission."),
             CancellationToken.None);
 
         Assert.Equal(expectedDecision, result.Decision);
         Assert.True(File.Exists(TestPathUtils.PathUnder(git, "sdk-probe-rechecked")));
-        Assert.False(File.Exists(TestPathUtils.PathUnder(control.FullName, "latest-pass.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(control.FullName, "latest-pass.json")));
     }
 
     private static bool SupportsUnixInputInspection =>

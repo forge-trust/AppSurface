@@ -396,12 +396,245 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = new LocalEvidenceWorkflow();
         var collision = TestPathUtils.PathUnder(_root, "existing");
         Directory.CreateDirectory(collision);
+        LocalEvidenceWorkflow.RequireFreshOutputPath(TestPathUtils.PathUnder(_root, "fresh-output"));
+        Assert.Throws<ValidationUsageException>(() => LocalEvidenceWorkflow.RequireFreshOutputPath(collision));
         var collisionOptions = Options(fixture);
         collisionOptions = collisionOptions with { Output = collision };
         await Assert.ThrowsAsync<ValidationUsageException>(() => workflow.RunAsync(collisionOptions, CancellationToken.None));
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => workflow.RunAsync(Options(fixture), cancelled.Token));
+    }
+
+    [Fact]
+    public void LocalAdmissionGuardsRejectDriftAndKeepUnavailableFingerprintsOptional()
+    {
+        static LocalEvidenceInputFingerprint.Snapshot Snapshot(string? digest,
+            LocalEvidenceInputFingerprint.UnavailableReason reason = LocalEvidenceInputFingerprint.UnavailableReason.None) =>
+            new(digest, PackageProjectSnapshot.NotSelected, reason);
+
+        LocalEvidenceWorkflow.RequireComparisonAvailable(Snapshot(null, LocalEvidenceInputFingerprint.UnavailableReason.SdkUnavailable));
+        Assert.Contains("comparison changed", Assert.Throws<InvalidOperationException>(() =>
+            LocalEvidenceWorkflow.RequireComparisonAvailable(Snapshot(null,
+                LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged))).Message, StringComparison.Ordinal);
+
+        Assert.Equal("stable", LocalEvidenceWorkflow.RequireInputsUnchanged(Snapshot("stable"), Snapshot("stable")));
+        Assert.Null(LocalEvidenceWorkflow.RequireInputsUnchanged(Snapshot(null), Snapshot(null)));
+        Assert.Null(LocalEvidenceWorkflow.RequireInputsUnchanged(Snapshot(null), Snapshot("available-after-admission")));
+        Assert.Null(LocalEvidenceWorkflow.RequireInputsUnchanged(Snapshot("available-before-admission"), Snapshot(null)));
+        Assert.Contains("inputs changed", Assert.Throws<InvalidOperationException>(() =>
+            LocalEvidenceWorkflow.RequireInputsUnchanged(Snapshot("sdk-or-execution-identity-a"),
+                Snapshot("sdk-or-execution-identity-b"))).Message, StringComparison.Ordinal);
+        Assert.Contains("inputs changed", Assert.Throws<InvalidOperationException>(() =>
+            LocalEvidenceWorkflow.RequireInputsUnchanged(Snapshot("same"), Snapshot(null,
+                LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged))).Message, StringComparison.Ordinal);
+
+        LocalEvidenceWorkflow.RequireSameDotnetHost("host-a", "host-a");
+        Assert.Contains(".NET host changed", Assert.Throws<InvalidOperationException>(() =>
+            LocalEvidenceWorkflow.RequireSameDotnetHost("host-a", "host-b")).Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void RepositoryPreHostCheckCoversOptionalOutputClaimAndScratchParent(bool claimOutput, bool provideScratchParent)
+    {
+        var output = TestPathUtils.PathUnder(_root, "pre-host", claimOutput.ToString(), provideScratchParent.ToString(), "output");
+        if (!claimOutput) Directory.CreateDirectory(output);
+        var scratchParent = provideScratchParent ? TestPathUtils.PathUnder(_root, "pre-host-scratch") : null;
+        if (scratchParent is not null) Directory.CreateDirectory(scratchParent);
+        var checkedPaths = new List<string>();
+        using var managedRun = new LocalEvidenceOutput.ManagedRun(null)
+        {
+            ReadAvailableBytes = path =>
+            {
+                checkedPaths.Add(path);
+                return long.MaxValue;
+            },
+        };
+        if (claimOutput) managedRun.ClaimOutput(output);
+
+        RepositoryEvidenceWorkflow.VerifyBeforeHostExecution(managedRun, output, scratchParent);
+
+        Assert.Equal([Path.GetFullPath(output), Path.GetFullPath(scratchParent ?? Path.GetTempPath())], checkedPaths);
+    }
+
+    [Fact]
+    public void RepositoryPreHostSpaceFailureRetainsCandidate()
+    {
+        var output = TestPathUtils.PathUnder(_root, "pre-host-space-failure");
+        Directory.CreateDirectory(output);
+        using var managedRun = new LocalEvidenceOutput.ManagedRun(null) { ReadAvailableBytes = _ => 0 };
+
+        Assert.Throws<IOException>(() => RepositoryEvidenceWorkflow.VerifyBeforeHostExecution(managedRun, output, null));
+
+        Assert.True(managedRun.RetainCandidate);
+    }
+
+    [Fact]
+    public async Task UnavailableFingerprintAtAdmissionStillRunsTheSelectedProducer()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
+        var producerRuns = 0;
+        var workflow = new LocalEvidenceWorkflow(
+            workflow: async (runOptions, token, _) =>
+            {
+                producerRuns++;
+                return await BuildCompleteProofAsync(runOptions, token);
+            },
+            probeCommand: (request, _) =>
+            {
+                Assert.Equal(["--info"], request.Arguments);
+                return Task.FromResult(new EvidenceCommandResult(1, string.Empty, "SDK identity unavailable", 1));
+            });
+        var options = Options(fixture, scope: "coverage") with { Dotnet = DotnetHost.Resolve(null) };
+
+        Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
+
+        Assert.Equal(1, producerRuns);
+        Assert.Equal(EvidenceClaimKind.TargetedComplete, ReadManifest(LastOutput).ClaimKind);
+    }
+
+    [Fact]
+    public async Task InvalidPolicyBeforeAdmissionPreservesPriorDiagnostics()
+    {
+        var fixture = await CreateFixtureAsync();
+        var options = ManagedOptions(fixture);
+        var results = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
+        Directory.CreateDirectory(results);
+        var failure = TestPathUtils.PathUnder(results, "latest-failure.zip");
+        await File.WriteAllTextAsync(failure, "prior diagnostics");
+        await File.WriteAllTextAsync(options.Policy!, "{");
+
+        await Assert.ThrowsAsync<JsonException>(() => new LocalEvidenceWorkflow().RunAsync(options, default));
+
+        Assert.Equal("prior diagnostics", await File.ReadAllTextAsync(failure));
+        Assert.False(Directory.Exists(options.ProducerGateName));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SettlementFailure_WithVerifiedProofDoesNotAnnounceSuccess(bool managed)
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
+        var options = managed ? ManagedOptions(fixture, scope: "coverage") : Options(fixture, scope: "coverage");
+        var snapshot = TestPathUtils.PathUnder(options.ProducerGateName, "queue.json");
+        var workflow = fixture.CreateWorkflow(async (run, token, _) =>
+        {
+            var proof = await BuildCompleteProofAsync(run, token);
+            await File.WriteAllTextAsync(snapshot, "{", token);
+            return proof;
+        });
+
+        var announced = false;
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            CaptureConsoleOutputAsync(() => workflow.RunAsync(options, default), line =>
+                announced |= line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true));
+
+        Assert.Contains("validation queue", error.Message, StringComparison.Ordinal);
+        Assert.False(announced);
+        Assert.Equal("{", await File.ReadAllTextAsync(snapshot));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task PolicyDriftDuringFingerprintCaptureStopsProducerAfterAdmission(int changeOnProbe)
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
+        var policy = TestPathUtils.PathUnder(fixture.Root, ".github", "evidence.policy.json");
+        var probes = 0;
+        var producerRuns = 0;
+        var workflow = new LocalEvidenceWorkflow(
+            workflow: async (runOptions, token, _) =>
+            {
+                producerRuns++;
+                return await BuildCompleteProofAsync(runOptions, token);
+            },
+            probeCommand: async (request, token) =>
+            {
+                Assert.Equal(["--info"], request.Arguments);
+                if (++probes == changeOnProbe)
+                {
+                    await File.AppendAllTextAsync(policy, "\n", token);
+                }
+                return new EvidenceCommandResult(1, string.Empty, "SDK identity unavailable", 1);
+            });
+        var options = Options(fixture, scope: "coverage") with { Dotnet = DotnetHost.Resolve(null) };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
+
+        Assert.Contains("source or policy changed", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(0, producerRuns);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(LastOutput, "proof", "evidence-manifest.json")));
+    }
+
+    [Theory]
+    [InlineData("sdk")]
+    [InlineData("nuget-configuration")]
+    public async Task SdkOrExecutionIdentityDriftAfterAdmissionStopsProducer(string changedIdentity)
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
+        var alternateConfig = TestPathUtils.PathUnder(fixture.Root, ".git", "alternate-nuget.config");
+        await File.WriteAllTextAsync(alternateConfig, "<configuration><packageSources /></configuration>");
+        var host = DotnetHost.Resolve(null);
+        var runner = new EvidenceCommandRunner();
+        var sdkReads = 0;
+        var configReads = 0;
+        var producerRuns = 0;
+        async Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token)
+        {
+            if (request.Arguments.SequenceEqual(["--info"]))
+            {
+                sdkReads++;
+                var result = await runner.RunAsync(request, token);
+                return changedIdentity == "sdk" && sdkReads == 2 ? ChangeReportedHostVersion(result) : result;
+            }
+            if (request.Arguments.SequenceEqual(["nuget", "config", "paths"]))
+            {
+                configReads++;
+                var path = changedIdentity == "nuget-configuration" && configReads == 2
+                    ? alternateConfig
+                    : fixture.NuGetConfigPath;
+                return new EvidenceCommandResult(0, path + "\n", string.Empty, 1);
+            }
+            throw new Xunit.Sdk.XunitException("Unexpected local evidence identity probe.");
+        }
+        var workflow = new LocalEvidenceWorkflow(
+            workflow: async (runOptions, token, _) =>
+            {
+                producerRuns++;
+                return await BuildCompleteProofAsync(runOptions, token);
+            },
+            probeCommand: ProbeAsync);
+        var options = Options(fixture, scope: "coverage") with { Dotnet = host };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
+
+        Assert.Contains("inputs changed", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(0, producerRuns);
+        Assert.Equal(2, sdkReads);
+        Assert.Equal(2, configReads);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(LastOutput, "proof", "evidence-manifest.json")));
+    }
+
+    private static EvidenceCommandResult ChangeReportedHostVersion(EvidenceCommandResult result)
+    {
+        var lines = result.StandardOutput.Split('\n');
+        var hostHeading = Array.FindIndex(lines, line => line.Trim() == "Host:");
+        var versionLine = hostHeading < 0 ? -1
+            : Array.FindIndex(lines, hostHeading + 1, line => line.TrimStart().StartsWith("Version:", StringComparison.Ordinal));
+        if (versionLine < 0)
+            throw new Xunit.Sdk.XunitException("The SDK report did not contain a host version to vary.");
+
+        var label = lines[versionLine].IndexOf("Version:", StringComparison.Ordinal);
+        lines[versionLine] = lines[versionLine][..label] + "Version: 999.0.0";
+        return result with { StandardOutput = string.Join('\n', lines) };
     }
 
     public void Dispose() => NativeEvidenceTestDirectory.Delete(_root);
@@ -517,11 +750,13 @@ public sealed class LocalEvidenceWorkflowTests(
             return await ValidationProof.HashAsync(stream, token);
         });
         var settlement = new RepositoryCommandSettlement();
-        var decision = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
+        var decision = await reuse.LookupAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
             forceFresh: false, _ => Task.CompletedTask, CancellationToken.None);
 
         Assert.Equal(LocalEvidenceReuse.Decision.ProofUnusable, decision.Decision);
         Assert.Equal(1, replacements);
+        Assert.True(File.Exists(receipt));
+        reuse.CommitFresh(CancellationToken.None);
         Assert.False(File.Exists(receipt));
         Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.revoked")));
 
@@ -589,7 +824,8 @@ public sealed class LocalEvidenceWorkflowTests(
         await AssertFreshRunAsync(workflow, options, "the retained proof or its receipt is unusable.");
 
         Assert.Equal(2, producerRuns);
-        Assert.Equal("3", (await File.ReadAllTextAsync(counter)).Trim());
+        // Two reuse probes, the fresh admission recheck and the final proof verification.
+        Assert.Equal("4", (await File.ReadAllTextAsync(counter)).Trim());
         var retained = Path.GetDirectoryName(archive)!;
         var archivedPlanJson = ReadArchive(retained, "latest.zip", "plan/evidence-plan.json");
         var archivedManifestJson = ReadArchive(retained, "latest.zip", "proof/evidence-manifest.json");
@@ -1935,57 +2171,128 @@ public sealed class LocalEvidenceWorkflowTests(
     }
 
     [Fact]
-    public async Task MachineGate_BlocksFreshProducersAcrossCheckoutsButAllowsPlansAndReuse()
+    public async Task ProducerQueue_AllowsManagedAndExplicitProducersToOverlapWithSeparateCaches()
     {
         var first = await CreateFixtureAsync();
         var second = await CreateFixtureAsync();
+        var third = await CreateFixtureAsync();
         await ChangeAsync(first, "src/change.cs", "class First { }");
         await ChangeAsync(second, "src/change.cs", "class Second { }");
-        var options = ManagedOptions(second, scope: "coverage");
-        var other = second.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(other, options);
+        await ChangeAsync(third, "src/change.cs", "class Third { }");
+        var requests = new[]
+        {
+            ManagedOptions(first, scope: "coverage"),
+            ManagedOptions(second, scope: "coverage"),
+            Options(third, scope: "coverage"),
+        };
+        var entered = Enumerable.Range(0, requests.Length)
+            .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var caches = new string?[requests.Length];
+        var fixtures = new[] { first, second, third };
+        var runs = fixtures.Select((fixture, index) => fixture.CreateWorkflow(async (run, token, execution) =>
+        {
+            caches[index] = execution.ManagedRun.PackageRestoreCache;
+            Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "run.pending-cleanup")));
+            await execution.VerifySourceAsync(token);
+            entered[index].TrySetResult();
+            await release.Task.WaitAsync(token);
+            return await BuildCompleteProofAsync(run, token);
+        }).RunAsync(requests[index], deadline.Token)).ToArray();
+        try
+        {
+            var allEntered = Task.WhenAll(entered.Select(signal => signal.Task));
+            var firstFinished = Task.WhenAny(runs);
+            if (await Task.WhenAny(allEntered, firstFinished).WaitAsync(deadline.Token) == firstFinished)
+            {
+                await await firstFinished;
+                throw new Xunit.Sdk.XunitException("A producer completed before all producers entered.");
+            }
+            await allEntered;
+            Assert.Equal(TestPathUtils.PathUnder(first.Root, "TestResults", "repository-evidence", "local", ".scratch", "package-restore"), caches[0]);
+            Assert.Equal(TestPathUtils.PathUnder(second.Root, "TestResults", "repository-evidence", "local", ".scratch", "package-restore"), caches[1]);
+            Assert.NotEqual(caches[0], caches[1]);
+            Assert.Null(caches[2]);
+        }
+        finally
+        {
+            release.TrySetResult();
+            var results = await Task.WhenAll(runs).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.All(results, result => Assert.Equal(0, result));
+        }
+    }
 
-        var control = TestPathUtils.PathUnder(second.Root, ".git", "appsurface-local-evidence");
-        var results = TestPathUtils.PathUnder(second.Root, "TestResults", "repository-evidence", "local");
+    [Fact]
+    public async Task ProducerQueue_WaitingCancellationPreservesProofAndAllowsPlansAndReuse()
+    {
+        var fixture = await CreateFixtureAsync();
+        var empty = await CreateFixtureAsync();
+        var bypass = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/change.cs", "class Change { }");
+        await ChangeAsync(bypass, "src/change.cs", "class Bypass { }");
+        var options = ManagedOptions(fixture, scope: "coverage");
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
+        var bypassOptions = ManagedOptions(bypass, scope: "coverage");
+        var bypassWorkflow = bypass.CreateWorkflow(BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+        await VerifyInitialReuseAsync(bypassWorkflow, bypassOptions);
+
+        var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
+        var results = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var archive = TestPathUtils.PathUnder(results, "latest.zip");
         var receipt = TestPathUtils.PathUnder(control, "latest-pass.json");
         var failure = TestPathUtils.PathUnder(results, "latest-failure.zip");
         var cache = TestPathUtils.PathUnder(results, ".scratch", "package-restore");
+        var marker = TestPathUtils.PathUnder(control, "run.pending-cleanup");
+        var revoked = TestPathUtils.PathUnder(control, "latest-pass.revoked");
         Directory.CreateDirectory(cache);
         var package = TestPathUtils.PathUnder(cache, "isolated.nupkg");
         await File.WriteAllTextAsync(package, "warm restore");
         await File.WriteAllTextAsync(failure, "prior diagnostics");
         var proofBytes = await File.ReadAllBytesAsync(archive);
         var receiptBytes = await File.ReadAllBytesAsync(receipt);
-
-        var active = first.CreateWorkflow(async (run, token, execution) =>
+        var failureBytes = await File.ReadAllBytesAsync(failure);
+        var packageBytes = await File.ReadAllBytesAsync(package);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var slots = await FillProducerSlotsAsync(options.ProducerGateName, deadline.Token);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = CaptureConsoleOutputAsync(
+            () => workflow.RunAsync(options with { Fresh = true }, cancellation.Token),
+            line => SignalWait(line, waiting));
+        try
         {
-            Assert.NotEqual(cache, execution.ManagedRun.PackageRestoreCache);
-            var busy = await Assert.ThrowsAsync<IOException>(() =>
-                other.RunAsync(options with { Fresh = true }, token));
-            Assert.Contains("running on this machine", busy.Message, StringComparison.Ordinal);
-            var unpacked = Options(second, scope: "coverage") with { ProducerGateName = options.ProducerGateName };
-            await Assert.ThrowsAsync<IOException>(() => other.RunAsync(unpacked, token));
-            Assert.False(Directory.Exists(TestPathUtils.PathUnder(unpacked.Output!, "proof")));
-            Assert.Equal(0, await other.RunAsync(options with { PlanOnly = true }, token));
-            await AssertReusedRunAsync(other, options);
-            return await BuildCompleteProofAsync(run, token);
-        });
-        var owner = ManagedOptions(first, scope: "coverage") with { ProducerGateName = options.ProducerGateName };
-        Assert.Equal(0, await active.RunAsync(owner, CancellationToken.None));
+            await WaitForQueueAsync(waiting.Task, pending, deadline.Token);
+            Assert.False(File.Exists(marker));
+            await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(options, deadline.Token));
+            Assert.Equal(0, await bypassWorkflow.RunAsync(bypassOptions with { PlanOnly = true }, deadline.Token));
+            var reused = await CaptureConsoleOutputAsync(() => bypassWorkflow.RunAsync(bypassOptions, deadline.Token));
+            AssertSuccessfulRunOutput(reused, "Local evidence gate reused the verified pass");
+            Assert.Equal(0, await empty.CreateWorkflow(BuildCompleteFreshProofAsync)
+                .RunAsync(ManagedOptions(empty), deadline.Token));
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try { await ObserveCancelledRunAsync(pending, cancellation.Token); }
+            finally { foreach (var slot in slots) slot.Dispose(); }
+        }
         Assert.Equal(proofBytes, await File.ReadAllBytesAsync(archive));
         Assert.Equal(receiptBytes, await File.ReadAllBytesAsync(receipt));
-        Assert.Equal("prior diagnostics", await File.ReadAllTextAsync(failure));
-        Assert.Equal("warm restore", await File.ReadAllTextAsync(package));
-        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "run.pending-cleanup")));
-        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.revoked")));
-        await AssertFreshRunAsync(other, options with { Fresh = true });
+        Assert.Equal(failureBytes, await File.ReadAllBytesAsync(failure));
+        Assert.Equal(packageBytes, await File.ReadAllBytesAsync(package));
+        Assert.False(File.Exists(marker));
+        Assert.False(File.Exists(revoked));
+        await AssertFreshRunAsync(workflow, options with { Fresh = true });
     }
 
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task MachineGate_ReleasesAfterCancelledOrFailedExecution(bool managed)
+    public async Task ProducerQueue_ReleasesAfterCancelledOrFailedExecution(bool managed)
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/change.cs", "class Change { }");
@@ -1993,34 +2300,151 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = fixture.CreateWorkflow(async (_, _, _) =>
         {
             await Task.Yield();
-            Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(options.ProducerGateName));
             if (managed) throw new OperationCanceledException();
             throw new InvalidOperationException("startup failed");
         });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         if (managed)
-            await Assert.ThrowsAsync<OperationCanceledException>(() => workflow.RunAsync(options, CancellationToken.None));
+            await Assert.ThrowsAsync<OperationCanceledException>(() => workflow.RunAsync(options, deadline.Token));
         else
-            await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
-        using var retry = LocalEvidenceProducerGate.Acquire(options.ProducerGateName);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, deadline.Token));
+        var slots = await FillProducerSlotsAsync(options.ProducerGateName, deadline.Token);
+        foreach (var slot in slots) slot.Dispose();
     }
 
     [Fact]
-    public void MachineGate_UsesOneNameAndFailsClosedOnInvalidNames()
+    public void ProducerQueue_UsesStablePlatformDirectoryAndPrivateTestPaths()
     {
         var request = new LocalEvidenceRequest(false);
-        var prefix = OperatingSystem.IsWindows() ? @"Global\" : OperatingSystem.IsMacOS() ? "/private/tmp/" : "/tmp/";
-        Assert.StartsWith(prefix, request.ProducerGateName, StringComparison.Ordinal);
+        var parent = OperatingSystem.IsWindows() ? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            : OperatingSystem.IsMacOS() ? "/Users/Shared" : "/var/tmp";
+        Assert.Equal(TestPathUtils.PathUnder(parent, "ForgeTrust.AppSurface.LocalEvidence"), request.ProducerGateName);
         Assert.Equal(request.ProducerGateName, new LocalEvidenceRequest(false) { Output = _root }.ProducerGateName);
-        var failure = Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(""));
-        Assert.IsType<ArgumentException>(failure.InnerException);
-        if (OperatingSystem.IsWindows()) return;
-        var file = TestPathUtils.PathUnder(_root, "gate-file");
-        File.WriteAllText(file, "keep");
-        Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(file));
-        Assert.Equal("keep", File.ReadAllText(file));
-        var link = TestPathUtils.PathUnder(_root, "gate-link");
-        Directory.CreateSymbolicLink(link, _root);
-        Assert.Throws<IOException>(() => LocalEvidenceProducerGate.Acquire(link));
+        var privateRequest = ManagedOptions(new Fixture(_root, "", "", repositoryTemplate.ProbeSdkAsync));
+        Assert.Equal(TestPathUtils.PathUnder(_root, "producer-queue"), privateRequest.ProducerGateName);
+        Assert.NotEqual(request.ProducerGateName, privateRequest.ProducerGateName);
+    }
+
+    private const string ComparisonRef = "refs/heads/evidence-base";
+
+    private static async Task PrepareMovingComparisonAsync(Fixture fixture)
+    {
+        // Updating the comparison later leaves HEAD, the merge base and every source byte unchanged.
+        await GitAsync(fixture.Root, "commit", "--allow-empty", "-qm", "new comparison tip");
+        await GitAsync(fixture.Root, "branch", "later-comparison");
+        await GitAsync(fixture.Root, "checkout", "--detach", "--quiet", fixture.Head);
+        await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
+    }
+
+    [Fact]
+    public async Task ProducerQueue_FetchDuringProductionPreservesPinnedProofWithoutReusingItForTheNewTip()
+    {
+        var fixture = await CreateFixtureAsync();
+        await PrepareMovingComparisonAsync(fixture);
+        await ChangeAsync(fixture, "src/change.cs", "class Change { }");
+        var options = ManagedOptions(fixture, scope: "coverage") with { Base = ComparisonRef };
+        var workflow = fixture.CreateWorkflow(async (run, token, execution) =>
+        {
+            await GitAsync(fixture.Root, "update-ref", ComparisonRef, "refs/heads/later-comparison");
+            await execution.VerifySourceAsync(token);
+            return await BuildCompleteProofAsync(run, token);
+        });
+
+        await AssertFreshRunAsync(workflow, options);
+        var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
+        var proof = ReadArchive(retained, "latest.zip", "proof/evidence-manifest.json");
+        Assert.NotNull(proof);
+        Assert.Equal(EvidenceClaimKind.TargetedComplete,
+            EvidenceCanonicalJson.Deserialize<EvidenceManifest>(System.Text.Encoding.UTF8.GetBytes(proof)).ClaimKind);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json")));
+        await VerifyInitialReuseAsync(fixture.CreateWorkflow(BuildCompleteFreshProofAsync), options);
+    }
+
+    [Theory]
+    [InlineData("source")]
+    [InlineData("marker")]
+    [InlineData("base")]
+    [InlineData("explicit-plan")]
+    public async Task ProducerQueue_RefusesDriftOrForeignMarkerBeforeLaunching(string change)
+    {
+        var fixture = await CreateFixtureAsync();
+        var foreignMarker = change == "marker";
+        if (change == "base")
+            await PrepareMovingComparisonAsync(fixture);
+        await ChangeAsync(fixture, "src/change.cs", "class Change { }");
+        var options = ManagedOptions(fixture, scope: "coverage");
+        if (change == "base") options = options with { Base = ComparisonRef };
+        var initial = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(initial, options);
+        if (change == "explicit-plan") options = Options(fixture, scope: "coverage");
+        var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
+        var marker = TestPathUtils.PathUnder(control, "run.pending-cleanup");
+        var receipt = TestPathUtils.PathUnder(control, "latest-pass.json");
+        var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
+        var receiptBytes = await File.ReadAllBytesAsync(receipt);
+        var archiveBytes = await File.ReadAllBytesAsync(archive);
+        var launched = false;
+        var workflow = fixture.CreateWorkflow((_, _, _) =>
+        {
+            launched = true;
+            throw new Xunit.Sdk.XunitException("Changed inputs or a foreign marker must prevent producer launch.");
+        });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var slots = await FillProducerSlotsAsync(options.ProducerGateName, deadline.Token);
+        var releasedFirst = false;
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = CaptureConsoleOutputAsync(
+            () => workflow.RunAsync(options with { Fresh = true }, deadline.Token),
+            line => SignalWait(line, waiting));
+        try
+        {
+            await WaitForQueueAsync(waiting.Task, pending, deadline.Token);
+            Assert.False(File.Exists(marker));
+            if (foreignMarker)
+                await File.WriteAllTextAsync(marker, "foreign marker", deadline.Token);
+            else if (options.Output is { } output)
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(output, "plan", "evidence-plan.json"), "caller edit", deadline.Token);
+            else if (change == "base")
+                await GitAsync(fixture.Root, "update-ref", ComparisonRef, "refs/heads/later-comparison");
+            else
+                await ChangeAsync(fixture, "src/change.cs", "class Change { int Updated; }");
+
+            slots[0].Dispose();
+            releasedFirst = true;
+            var failure = await Record.ExceptionAsync(async () => { await pending.WaitAsync(deadline.Token); });
+            Assert.True(failure is IOException or InvalidOperationException, failure?.ToString() ?? "The run unexpectedly succeeded.");
+            Assert.False(launched);
+            if (options.Output is { } explicitOutput)
+            {
+                Assert.Equal("caller edit", await File.ReadAllTextAsync(
+                    TestPathUtils.PathUnder(explicitOutput, "plan", "evidence-plan.json"), deadline.Token));
+                Assert.False(Directory.Exists(TestPathUtils.PathUnder(explicitOutput, "proof")));
+            }
+            if (foreignMarker)
+                Assert.Equal("foreign marker", await File.ReadAllTextAsync(marker, deadline.Token));
+            else
+            {
+                Assert.Contains("changed", failure!.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.False(File.Exists(marker));
+            }
+            Assert.Equal(receiptBytes, await File.ReadAllBytesAsync(receipt, deadline.Token));
+            Assert.Equal(archiveBytes, await File.ReadAllBytesAsync(archive, deadline.Token));
+        }
+        finally
+        {
+            deadline.Cancel();
+            try
+            {
+                if (!pending.IsCompleted)
+                    await ObserveCancelledRunAsync(pending, deadline.Token);
+            }
+            finally
+            {
+                // A reservation is disposed only once.
+                if (!releasedFirst) slots[0].Dispose();
+                foreach (var slot in slots.Skip(1)) slot.Dispose();
+            }
+        }
     }
 
     [Fact]
@@ -2034,24 +2458,65 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
         {
             started.TrySetResult();
-            await release.Task.WaitAsync(TimeSpan.FromSeconds(20), token);
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(60), token);
             return await BuildCompleteProofAsync(runOptions, token);
         });
 
-        var active = workflow.RunAsync(options, CancellationToken.None);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var active = workflow.RunAsync(options, deadline.Token);
         try
         {
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(20));
-            await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(options, CancellationToken.None));
+            await started.Task.WaitAsync(deadline.Token);
+            await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(options, deadline.Token));
             var explicitPlan = Options(fixture, planOnly: true);
-            await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(explicitPlan, CancellationToken.None));
+            await Assert.ThrowsAsync<IOException>(() => workflow.RunAsync(explicitPlan, deadline.Token));
             Assert.False(Directory.Exists(explicitPlan.Output!));
         }
         finally
         {
             release.TrySetResult();
-            Assert.Equal(0, await active);
+            Assert.Equal(0, await active.WaitAsync(TimeSpan.FromSeconds(30)));
         }
+    }
+
+    /// <summary>Occupies every slot in this test's private queue until the caller disposes the reservations.</summary>
+    private async Task<List<LocalEvidenceProducerGate.Reservation>> FillProducerSlotsAsync(string name, CancellationToken token)
+    {
+        var slots = new List<LocalEvidenceProducerGate.Reservation>();
+        try
+        {
+            for (var i = 0; i < LocalEvidenceProducerGate.Capacity; i++)
+                slots.Add(await LocalEvidenceProducerGate.AcquireAsync(name, [_root], token, _ => long.MaxValue, report: _ => { }));
+            return slots;
+        }
+        catch
+        {
+            foreach (var slot in slots) slot.Dispose();
+            throw;
+        }
+    }
+
+    private static void SignalWait(string? line, TaskCompletionSource waiting)
+    {
+        if (line?.StartsWith("Waiting for local validation ticket ", StringComparison.Ordinal) == true)
+            waiting.TrySetResult();
+    }
+
+    private static async Task WaitForQueueAsync(Task waiting, Task pending, CancellationToken token)
+    {
+        if (await Task.WhenAny(waiting, pending).WaitAsync(token) == pending)
+        {
+            await pending;
+            throw new Xunit.Sdk.XunitException("The workflow completed before reporting a queue wait.");
+        }
+
+        await waiting;
+    }
+
+    private static async Task ObserveCancelledRunAsync(Task pending, CancellationToken token)
+    {
+        try { await pending.WaitAsync(TimeSpan.FromSeconds(30)); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private async Task VerifyInitialReuseAsync(LocalEvidenceWorkflow workflow, LocalEvidenceRequest options)
@@ -2210,10 +2675,9 @@ public sealed class LocalEvidenceWorkflowTests(
     private LocalEvidenceRequest ManagedOptions(Fixture fixture, bool planOnly = false, string scope = "all") =>
         new(planOnly)
         {
-            // A test process can itself be running under a live local validator.
-            ProducerGateName = OperatingSystem.IsWindows()
-                ? LocalEvidenceProducerGate.MachineName + "." + Guid.NewGuid().ToString("N")
-                : TestPathUtils.PathUnder(_root, "gate-" + Guid.NewGuid().ToString("N")),
+            // Each test owns a private queue on every platform, including Windows.
+            ProducerGateName = TestPathUtils.PathUnder(_root, "producer-queue"),
+            ReadAvailableBytes = _ => long.MaxValue,
             Repository = fixture.Root,
             Base = fixture.Head,
             Policy = TestPathUtils.PathUnder(fixture.Root, ".github", "evidence.policy.json"),

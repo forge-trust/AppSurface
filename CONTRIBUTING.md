@@ -180,11 +180,12 @@ to reproduce a Config, Keycloak or Durable transport check independently.
 
 The validator keeps the latest compact proof and latest failure diagnostics in `TestResults/repository-evidence/local/` for each worktree. Use its default for final validation. It reuses the verified pass when the current inputs and retained archive both match. Run `task evidence -- --fresh true` to execute the selected checks again with compact retention, or give `--output` a fresh path to keep the unpacked outputs of a new run. If cleanup is unconfirmed, execution pauses in that worktree and `local-plan` remains available after the prior validator releases its lock. See the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development) for recovery, retained files and package-cache behavior.
 
-Only one checkout at a time can run fresh local evidence producers on the same machine. If another
-checkout is busy, wait for it to finish and retry `task evidence`. You can still use `task evidence:plan`
-or reuse a matching verified pass in a different checkout. The
-[machine-wide guard](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#machine-wide-local-validation)
-also covers `--fresh true` and `--output`.
+Up to **four fresh validations** can run at once in separate worktrees when disk space permits.
+Run `task evidence` once. The fifth caller waits in ticket order and starts automatically.
+A second writer in the same checkout still gets a busy error. Planning and verified reuse in other
+worktrees remain available. Use Ctrl+C to cancel your wait. See the
+[local validation queue](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#machine-wide-local-validation)
+for disk waits, the `--fresh true` and `--output` rules, and recovery after an interrupted producer.
 
 Managed validation lists retained scratch before each run. If fresh producers are deferred, follow
 [retained workspaces and disk pressure](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#retained-workspaces-and-disk-pressure)

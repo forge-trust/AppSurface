@@ -36,6 +36,9 @@ internal sealed record LocalEvidenceRequest(bool PlanOnly)
     /// <summary>Gets the machine producer lock name. Only in-process test fixtures supply a private name.</summary>
     internal string ProducerGateName { get; init; } = LocalEvidenceProducerGate.MachineName;
 
+    /// <summary>Gets an optional free-space reader for local admission and host checks in tests.</summary>
+    internal Func<string, long>? ReadAvailableBytes { get; init; }
+
     /// <summary>Rejects invalid option values before the worktree is inspected.</summary>
     /// <remarks>Every supplied value is checked because planning and an empty inventory never reach the code that uses some of them.</remarks>
     /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
@@ -98,22 +101,27 @@ internal sealed class LocalEvidenceWorkflow
             throw new ArgumentException("Local evidence requires an absolute worktree Git directory.");
         return await LocalEvidenceOutput.RunAsync(repository, operation, gitDirectory,
             (scratch, managedRun) => RunManagedOrFreshAsync(request, repository, scratch, managedRun, cancellationToken),
-            explicitOutput, cancellationToken);
+            explicitOutput, cancellationToken, request.ReadAvailableBytes);
     }
 
     private async Task<LocalEvidenceOutput.RunOutcome> RunManagedOrFreshAsync(LocalEvidenceRequest request, string repository,
         string output, LocalEvidenceOutput.ManagedRun managedRun, CancellationToken cancellationToken)
     {
+        if (!request.PlanOnly) managedRun.BeginPreparation();
         var policy = ValidationInputs.OptionalPath(request.Policy, "--policy")
             ?? PathUtils.PathUnder(repository, ".github", "evidence.policy.json");
-        if (Path.Exists(output)) throw new ValidationUsageException("--output must be fresh; the path already exists.");
+        RequireFreshOutputPath(output);
         var git = new RepositoryGitChanges();
         var changes = await git.CollectLocalAsync(repository, request.Base, cancellationToken);
         var policySnapshot = ValidationProof.ReadBoundedFile(policy, EvidenceCanonicalJson.MaximumInputBytes, cancellationToken);
         var policyDigest = EvidenceDigest.Sha256(policySnapshot.Span);
-        Directory.CreateDirectory(output);
         if (request.Output is not null)
+        {
+            managedRun.ClaimOutput(output);
             ValidationConsole.Out.WriteLine("Local evidence output: " + output);
+            managedRun.OutputClaim!.VerifyIdentity();
+        }
+        else Directory.CreateDirectory(output);
         var paths = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ChangedPathsFileName);
         var pathsBytes = EvidenceCanonicalJson.Serialize(changes.Paths);
         await File.WriteAllBytesAsync(paths, pathsBytes, cancellationToken);
@@ -148,37 +156,47 @@ internal sealed class LocalEvidenceWorkflow
             FullCoverage = request.FullCoverage,
         }, cancellationToken);
         var planPath = PathUtils.PathUnder(planDirectory, RepositoryEvidenceOutputLayout.PlanFileName);
-        var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(planPath, cancellationToken));
+        var planBytes = await File.ReadAllBytesAsync(planPath, cancellationToken);
+        var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(planBytes);
+        managedRun.OutputClaim?.CapturePlan();
         if (request.PlanOnly)
             return LocalEvidenceOutput.RunOutcome.Planned(plan, replayInputs);
 
-        // Pin the resolved base, not a moving branch name, when checking for edits during collection.
+        // Follow the requested ref through admission so a queued run cannot launch against a stale tip.
+        var comparison = request.Base;
         var verifySource = managedRun.Settlement.TrackSourceCheck(
-            token => RequireUnchangedAsync(git, repository, changes, policy, policyDigest, token));
+            token => RequireUnchangedAsync(git, repository, comparison, changes, policy, policyDigest, token));
         var execution = new RepositoryEvidenceWorkflow.LocalExecutionContext(verifySource, managedRun);
         await execution.VerifySourceAsync(cancellationToken);
         var dotnet = plan.Profile.Producers.Count > 0 ? DotnetHost.Resolve(request.Dotnet) : null;
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, request.Base, changes.ComparisonCommit,
             plan.PlanDigest, policyDigest, request.Scope, dotnet, plan.Profile.Producers.Any(producer => producer.Id == "package-checks"));
-        string? initialInputDigest = null;
-        var packageProjects = PackageProjectSnapshot.NotSelected;
+        LocalEvidenceInputFingerprint.Snapshot initialInputs;
         if (managedRun.Reuse is { } reuse)
         {
-            var result = await reuse.BeginAsync(CaptureInputsAsync, request.Fresh, execution.VerifySourceAsync,
-                cancellationToken, AdmitProducers);
+            var result = await reuse.LookupAsync(CaptureInputsAsync, request.Fresh, execution.VerifySourceAsync, cancellationToken);
             if (result.Decision == LocalEvidenceReuse.Decision.Reused)
                 return LocalEvidenceOutput.RunOutcome.Reused;
 
             RepositoryEvidenceOutputMessages.AnnounceReuseMiss(result.Decision, result.Inputs);
-            initialInputDigest = result.Inputs.Digest;
-            packageProjects = result.Inputs.PackageProjects;
+            initialInputs = result.Inputs;
         }
         else
         {
-            AdmitProducers();
-            if (inputs.IncludesPackageChecks)
-                packageProjects = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(repository, cancellationToken);
+            initialInputs = await CaptureInputsAsync(cancellationToken);
         }
+
+        var initialInputDigest = await VerifyAdmissionAsync(request, output, execution, inputs, initialInputs, cancellationToken);
+        var packageProjects = initialInputs.PackageProjects;
+        RequirePlannedFile(paths, pathsBytes, cancellationToken);
+        RequirePlannedFile(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SourceStateFileName), sourceStateBytes, cancellationToken);
+        RequirePlannedFile(resolvedPolicy, policyBytes, cancellationToken);
+        RepositoryEvidenceOutputLayout.RequirePlainPath(planDirectory);
+        RequirePlannedFile(planPath, planBytes, cancellationToken);
+        managedRun.BeginProduction(cancellationToken);
+        // A fetch in another worktree cannot change the admitted patch. Keep checking the source
+        // against that commit, while the reuse fingerprint still resolves the original request.
+        comparison = changes.ComparisonCommit;
 
         var proof = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName);
         var run = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, resolvedPolicy, paths)
@@ -200,24 +218,8 @@ internal sealed class LocalEvidenceWorkflow
             }
             if (RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile))
             {
-                var version = "0.0.0-local." + Guid.NewGuid().ToString("N");
-                var feed = PathUtils.PathUnder(output, "feed");
-                var package = PathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli." + version + ".nupkg");
-                var pack = new EvidenceCommandRequest(dotnet,
-                    ["pack", PathUtils.PathUnder(repository, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
-                    "--configuration", "Release", "--output", feed, "/p:RestoreLockedMode=true", "/p:PackageVersion=" + version,
-                    "/p:RepositoryCommit=" + changes.HeadCommit, "/p:SourceRevisionId=" + changes.HeadCommit],
-                    repository, TimeSpan.FromMinutes(10))
-                {
-                    MaximumOutputBytes = 4 * 1024 * 1024,
-                    Environment = new RepositoryCheckSettings(repository, dotnet, output).CommandEnvironment,
-                };
-                managedRun.Journal?.Record("packing", cleanupUnconfirmed: true);
-                var result = await managedRun.Settlement.Track(_command)(pack, cancellationToken);
-                managedRun.Journal?.Record("packed", managedRun.CleanupUnconfirmed);
-                await File.WriteAllTextAsync(PathUtils.PathUnder(output, "package-build.log"), result.StandardOutput + "\n" + result.StandardError, cancellationToken);
-                ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
-                await execution.VerifySourceAsync(cancellationToken);
+                var settings = new RepositoryCheckSettings(repository, dotnet, output);
+                var (package, version) = await PackCandidateAsync(settings, changes.HeadCommit, execution, cancellationToken);
                 run = run with
                 {
                     Package = package,
@@ -231,13 +233,6 @@ internal sealed class LocalEvidenceWorkflow
         var reusableInputDigest = await RepositoryEvidenceWorkflow.FinalizeLocalManifestAsync(plan, manifest, proof, execution,
             cancellationToken, verifyInputsAsync: initialInputDigest is not null || packageProjects.IsRequired ? VerifyFinalInputsAsync : null);
         return LocalEvidenceOutput.RunOutcome.Executed(plan, replayInputs, manifest, reusableInputDigest);
-
-        void AdmitProducers()
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (dotnet is not null)
-                managedRun.AdmitProducers(request.ProducerGateName, RepositoryEvidenceWorkflow.RequiresPackage(plan.Profile));
-        }
 
         Task<LocalEvidenceInputFingerprint.Snapshot> CaptureInputsAsync(CancellationToken token) =>
             LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token, _probeCommand);
@@ -263,12 +258,124 @@ internal sealed class LocalEvidenceWorkflow
         }
     }
 
-    private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, RepositoryChangeSet original,
+    // Producer-free plans still verify the output and source, but never enter the queue.
+    private async Task<string?> VerifyAdmissionAsync(LocalEvidenceRequest request, string output,
+        RepositoryEvidenceWorkflow.LocalExecutionContext execution, LocalEvidenceInputFingerprint.Inputs inputs,
+        LocalEvidenceInputFingerprint.Snapshot initial, CancellationToken token)
+    {
+        RequireComparisonAvailable(initial);
+        var managedRun = execution.ManagedRun;
+        if (inputs.Dotnet is null)
+        {
+            managedRun.OutputClaim?.VerifyPlan();
+            await execution.VerifySourceAsync(token);
+            return initial.Digest;
+        }
+
+        long Estimate(LocalEvidenceInputFingerprint.Snapshot snapshot) =>
+            LocalEvidenceDiskBudget.Estimate(inputs.Repository, snapshot.IgnoredBuildDirectories, managedRun.PackageRestoreCache, token);
+
+        // The worktree lock remains held while the marker is suspended for the command-free wait.
+        var reservation = await managedRun.AdmitProducersAsync(request.ProducerGateName,
+            [inputs.Repository, output, Path.GetTempPath()], token, reservedBytes: Estimate(initial));
+        managedRun.RecheckRetained();
+        managedRun.OutputClaim?.VerifyPlan();
+        await execution.VerifySourceAsync(token);
+        var current = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, managedRun.Settlement, token, _probeCommand);
+        var digest = RequireInputsUnchanged(initial, current);
+        if (initial.PackageProjects.IsCaptured)
+            initial.PackageProjects.Verify(current.PackageProjects);
+        RequireSameDotnetHost(inputs.Dotnet, DotnetHost.Resolve(request.Dotnet));
+        LocalEvidenceDiskBudget.RequireCovered(reservation.ReservedBytes, Estimate(current));
+
+        // The optional SDK probes can outlast a fetch or edit, even when they yield no digest.
+        await execution.VerifySourceAsync(token);
+        managedRun.OutputClaim?.VerifyPlan();
+        return digest;
+    }
+
+    private async Task<(string Package, string Version)> PackCandidateAsync(RepositoryCheckSettings settings,
+        string headCommit, RepositoryEvidenceWorkflow.LocalExecutionContext execution, CancellationToken cancellationToken)
+    {
+        var repository = settings.RepositoryRoot;
+        var output = settings.OutputDirectory;
+        var version = "0.0.0-local." + Guid.NewGuid().ToString("N");
+        var feed = PathUtils.PathUnder(output, "feed");
+        var package = PathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Cli." + version + ".nupkg");
+        var pack = new EvidenceCommandRequest(settings.DotnetPath,
+            ["pack", PathUtils.PathUnder(repository, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"),
+            "--configuration", "Release", "--output", feed, "/p:RestoreLockedMode=true", "/p:PackageVersion=" + version,
+            "/p:RepositoryCommit=" + headCommit, "/p:SourceRevisionId=" + headCommit],
+            repository, TimeSpan.FromMinutes(10))
+        {
+            MaximumOutputBytes = 4 * 1024 * 1024,
+            Environment = settings.CommandEnvironment,
+        };
+        execution.ManagedRun.RecordPhase("packing", commandPending: true);
+        var result = await execution.ManagedRun.Settlement.Track(_command)(pack, cancellationToken);
+        execution.ManagedRun.RecordPhase("packed");
+        await File.WriteAllTextAsync(PathUtils.PathUnder(output, "package-build.log"), result.StandardOutput + "\n" + result.StandardError, cancellationToken);
+        ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
+        await execution.VerifySourceAsync(cancellationToken);
+        return (package, version);
+    }
+
+    /// <summary>Rejects an output directory that already exists before any local evidence files are written.</summary>
+    /// <param name="output">The resolved output directory.</param>
+    /// <exception cref="ValidationUsageException">The output path already exists.</exception>
+    internal static void RequireFreshOutputPath(string output)
+    {
+        if (Path.Exists(output))
+            throw new ValidationUsageException("--output must be fresh; the path already exists.");
+    }
+
+    /// <summary>Rejects a comparison revision that moved after local changes were planned.</summary>
+    /// <param name="inputs">The initial reusable-input snapshot.</param>
+    /// <exception cref="InvalidOperationException">The comparison changed during planning.</exception>
+    internal static void RequireComparisonAvailable(LocalEvidenceInputFingerprint.Snapshot inputs)
+    {
+        if (inputs.Reason == LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged)
+            throw new InvalidOperationException("The requested comparison changed during evidence planning. Rerun from the current source state.");
+    }
+
+    /// <summary>Rejects changed comparable inputs while producer admission is in progress.</summary>
+    /// <param name="initial">The snapshot captured before admission.</param>
+    /// <param name="current">The snapshot captured after admission.</param>
+    /// <returns>The agreed digest for subsequent verification, or null if either optional capture was unavailable.</returns>
+    /// <exception cref="InvalidOperationException">The comparison changed or both comparable fingerprints differ.</exception>
+    internal static string? RequireInputsUnchanged(LocalEvidenceInputFingerprint.Snapshot initial,
+        LocalEvidenceInputFingerprint.Snapshot current)
+    {
+        if (current.Reason == LocalEvidenceInputFingerprint.UnavailableReason.ComparisonChanged
+            || initial.Digest is not null && current.Digest is not null && initial.Digest != current.Digest)
+            throw new InvalidOperationException("Local execution inputs changed while waiting for validation. Rerun from the current input state.");
+        return initial.Digest == current.Digest ? current.Digest : null;
+    }
+
+    /// <summary>Rejects a different .NET host selected after producer admission.</summary>
+    /// <param name="initial">The host selected before admission.</param>
+    /// <param name="current">The host resolved after admission.</param>
+    /// <exception cref="InvalidOperationException">The selected .NET host changed.</exception>
+    internal static void RequireSameDotnetHost(string? initial, string? current)
+    {
+        if (initial != current)
+            throw new InvalidOperationException("The selected .NET host changed while waiting for validation. Rerun from the current input state.");
+    }
+
+    private static void RequirePlannedFile(string path, byte[] expected, CancellationToken cancellationToken)
+    {
+        RepositoryEvidenceOutputLayout.RequirePlainPath(path);
+        var current = ValidationProof.ReadBoundedFile(path, Math.Max(1, expected.Length), cancellationToken);
+        ValidationProof.Require(current.Span.SequenceEqual(expected), "local evidence plan changed; rerun from the current source state");
+    }
+
+    private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, string requestedBase, RepositoryChangeSet original,
         string policy, string policyDigest, CancellationToken cancellationToken)
     {
-        var current = await git.CollectLocalAsync(repository, original.BaseCommit, cancellationToken);
-        ValidationProof.Require(current.SourceDigest == original.SourceDigest
+        var current = await git.CollectLocalAsync(repository, requestedBase, cancellationToken);
+        ValidationProof.Require(current.ComparisonCommit == original.ComparisonCommit && current.BaseCommit == original.BaseCommit
+            && current.SourceDigest == original.SourceDigest
             && await ValidationProof.HashAsync(policy, cancellationToken) == policyDigest,
-            "local source or policy changed during evidence; rerun from the new source state");
+            "local source or policy changed during evidence, or the requested comparison moved; rerun from the new source state");
     }
 }

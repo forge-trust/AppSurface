@@ -30,13 +30,18 @@ internal static class Program
             }
         }
 
-        if (callbackFailed)
-        {
-            System.Console.Error.WriteLine("A validation cancellation callback failed. Cleanup may be incomplete.");
-            return exitCode == 0 ? 1 : exitCode;
-        }
+        return CompletionExitCode(exitCode, callbackFailed, System.Console.Error);
+    }
 
-        return exitCode;
+    /// <summary>Prevents a failed cancellation callback from returning success or masking an earlier failure.</summary>
+    /// <param name="exitCode">The completed command's exit code.</param>
+    /// <param name="callbackFailed">Whether cancellation reported an exception after all callbacks finished.</param>
+    /// <param name="diagnostics">Destination for the cleanup warning. Child output stays private.</param>
+    internal static int CompletionExitCode(int exitCode, bool callbackFailed, TextWriter diagnostics)
+    {
+        if (!callbackFailed) return exitCode;
+        diagnostics.WriteLine("A validation cancellation callback failed. Cleanup may be incomplete.");
+        return exitCode == 0 ? 1 : exitCode;
     }
 
     /// <summary>Runs one command through the same parser and exit contract as the executable.</summary>

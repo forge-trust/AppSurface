@@ -1,6 +1,7 @@
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.RepositoryTooling;
 using static ForgeTrust.AppSurface.Evidence.Validation.RepositoryEvidenceOutputLayout;
 
@@ -15,71 +16,155 @@ internal static class LocalEvidenceOutput
     internal sealed class ManagedRun(string? packageRestoreCache, LocalEvidenceReuse? reuse = null) : IDisposable
     {
         private bool _hostCleanupUnconfirmed;
-        private IDisposable? _producerLease;
+        private bool _cleanupUnconfirmed;
+        private bool _settled;
+        private LocalEvidenceProducerGate.Reservation? _producerLease;
+        private RetryMarker? _marker;
+        private string? _pending;
+        private string? _output;
 
-        /// <summary>Reserves the machine before invalidating a pass or starting fresh producers in either output mode.</summary>
-        /// <param name="name">The OS object name shared by participating validators.</param>
-        /// <param name="checkSpace">Whether a managed package build also needs a free-space check.</param>
-        /// <exception cref="IOException">The machine is busy or safe admission could not be confirmed.</exception>
-        internal void AdmitProducers(string name, bool checkSpace)
+        /// <summary>Gets the retained caller output claim, when explicit output was requested.</summary>
+        internal LocalEvidenceOutputClaim? OutputClaim { get; private set; }
+
+        /// <summary>Claims a caller-owned path after input validation and before the very first plan write.</summary>
+        /// <param name="output">Fresh output path. The claim lasts through final output handling.</param>
+        internal void ClaimOutput(string output) => OutputClaim = LocalEvidenceOutputClaim.Create(output);
+
+        /// <summary>Gets or sets the reader used for local disk checks in tests.</summary>
+        internal Func<string, long>? ReadAvailableBytes { get; init; }
+
+        /// <summary>Gets the current managed workspace, if this invocation owns one.</summary>
+        internal EvidenceWorkspace? Workspace { get; init; }
+
+        /// <summary>Rescans retained scratch after waiting while validating the current workspace's identity.</summary>
+        internal void RecheckRetained()
         {
-            try
+            if (Workspace is null) return;
+            var scratch = Path.GetDirectoryName(Workspace.RootPath)!;
+            RequireRetainedCapacity(LocalEvidenceLifecycle.Inspect(scratch, Workspace));
+        }
+
+        /// <summary>Obtains a slot while the worktree is idle, then restores protection before any command.</summary>
+        /// <param name="name">The shared queue directory.</param>
+        /// <param name="volumes">All paths whose volumes production may use.</param>
+        /// <param name="token">Cancels the wait.</param>
+        /// <param name="report">Optional queue status sink.</param>
+        /// <param name="reservedBytes">Incoming allowance determined before acquiring the queue lock.</param>
+        /// <returns>The reservation owned by this run until cleanup.</returns>
+        internal async Task<LocalEvidenceProducerGate.Reservation> AdmitProducersAsync(string name, IReadOnlyList<string> volumes,
+            CancellationToken token, Action<string>? report = null, long reservedBytes = LocalEvidenceDiskBudget.ColdBytes)
+        {
+            if (Workspace is not null) RequireRetainedCapacity(RetainedBytes);
+            if (_pending is null || _marker is null)
+                throw new InvalidOperationException("Local evidence has no owned cleanup marker to suspend.");
+            if (CleanupUnconfirmed)
+                throw new InvalidOperationException("Local evidence cleanup is unconfirmed. Inspect the worktree before retrying.");
+            _marker.Remove();
+            _marker = null;
+            _producerLease = await LocalEvidenceProducerGate.AcquireAsync(name, volumes, token, ReadAvailableBytes,
+                report: report, reservedBytes: reservedBytes);
+            token.ThrowIfCancellationRequested();
+            try { _marker = RetryMarker.Create(_pending, _output!); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                _producerLease = LocalEvidenceProducerGate.Acquire(name);
-                RequireProducerCapacity(checkSpace);
-            }
-            catch (IOException)
-            {
-                Deferred = true;
+                RepositoryEvidenceOutputMessages.ReportFileFailure(
+                    $"Could not restore the local validation guard at {_pending}. Inspect the checkout and its running commands before retrying.");
                 throw;
+            }
+            return _producerLease;
+        }
+
+        /// <summary>Marks all earlier work as preparation so failures preserve prior published evidence.</summary>
+        internal void BeginPreparation() => Deferred = true;
+
+        /// <summary>Marks the start of fresh production after all admission checks have succeeded.</summary>
+        /// <param name="token">Cancels before invalidation.</param>
+        internal void BeginProduction(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (CleanupUnconfirmed)
+                throw new InvalidOperationException("Local evidence cleanup could not be confirmed.");
+            (_marker ?? throw new InvalidOperationException("No active local evidence cleanup marker.")).Verify();
+            Reuse?.CommitFresh(token);
+            Deferred = false;
+        }
+
+        /// <summary>On failure, report cleanup errors without replacing the original exception or cancellation.</summary>
+        public void Dispose()
+        {
+            try { Settle(); }
+            catch (IOException error) when (LocalEvidenceDiskBudget.IsRefusal(error))
+            {
+                // The queue already reported the failure and the affected reservation.
             }
         }
 
-        /// <summary>Releases the machine slot once all output and cleanup handling has finished.</summary>
-        public void Dispose() => _producerLease?.Dispose();
+        /// <summary>Closes the marker and settles the grant once. Call before announcing success so a release failure propagates.</summary>
+        internal void Settle()
+        {
+            if (_settled) return;
+            _settled = true;
+            try
+            {
+                if (!CleanupUnconfirmed)
+                {
+                    try { _marker?.Remove(); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        RepositoryEvidenceOutputMessages.ReportFileFailure(
+                            $"Could not clear the local evidence cleanup marker at {_pending}: {error.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                _marker?.Dispose();
+                if (CleanupUnconfirmed && _producerLease is { } uncertain)
+                {
+                    uncertain.Retain();
+                    RepositoryEvidenceOutputMessages.ReportFileFailure(
+                        $"Local evidence cleanup is unconfirmed. Inspect slot {uncertain.Slot}, owner {uncertain.Owner:N} before local-recover.");
+                }
+                try { OutputClaim?.Dispose(); }
+                finally { _producerLease?.Dispose(); }
+            }
+        }
 
         /// <summary>Gets or sets the managed journal. Explicit caller-owned output does not participate.</summary>
         internal LocalEvidenceLifecycle? Journal { get; set; }
 
+        /// <summary>Records a managed phase with the current host and child settlement state.</summary>
+        /// <param name="phase">Lifecycle event. The explicit output path has no managed journal.</param>
+        /// <param name="commandPending">Set before dispatching a command that has yet to report settlement.</param>
+        internal void RecordPhase(string phase, bool commandPending = false) =>
+            Journal?.Record(phase, commandPending || CleanupUnconfirmed);
+
         /// <summary>Gets the prior managed workspace inventory, or null for an incomplete scan.</summary>
         internal long? RetainedBytes { get; init; } = 0;
 
-        /// <summary>Defers fresh producers when retained data already occupies a full run's budget.</summary>
-        /// <remarks>Only checked after reuse. A deferred run has produced a plan but no proof or package.</remarks>
-        /// <param name="checkSpace">Whether to check available space before the next storage-intensive stage.</param>
-        /// <param name="readAvailableBytes">Optional volume reader for deterministic admission tests.</param>
-        internal void RequireProducerCapacity(bool checkSpace, Func<string, long>? readAvailableBytes = null)
+        /// <summary>Rejects an incomplete managed inventory or retained logical bytes at the separate backlog limit.</summary>
+        /// <param name="retained">Aggregate logical file lengths, or null for incomplete inventory.</param>
+        internal void RequireRetainedCapacity(long? retained)
         {
-            if (PackageRestoreCache is null) return;
-            if (RetainedBytes is null or >= LocalEvidenceDiskBudget.EstimatedRunBytes)
+            if (retained is null or >= LocalEvidenceDiskBudget.RetainedLimit)
             {
                 Deferred = true;
                 throw LocalEvidenceDiskBudget.Refuse("Review retained local evidence before starting another managed run. " +
                     "The worktree has at least 2.5 GiB of logical scratch or the inventory is incomplete. " +
-                    "Use local-plan to list retained paths. Keep all unverified evidence.");
-            }
-            if (!checkSpace) return;
-            try
-            {
-                LocalEvidenceDiskBudget.RequireAvailableSpace(Path.GetDirectoryName(PackageRestoreCache)!, readAvailableBytes);
-            }
-            catch (IOException)
-            {
-                Deferred = true;
-                throw;
+                    "Use task evidence:plan to list retained paths. Keep all unverified evidence.");
             }
         }
 
         /// <summary>Checks space again after packing. A refusal now leaves the candidate and its log intact.</summary>
-        /// <param name="output">The future proof directory on the managed volume.</param>
+        /// <param name="output">The proof directory on the managed or explicit output volume.</param>
         /// <param name="scratchParent">The native host's scratch parent, potentially on another volume.</param>
         /// <param name="readAvailableBytes">Optional volume reader for deterministic tests.</param>
         internal void RecheckAfterPack(string output, string scratchParent, Func<string, long>? readAvailableBytes = null)
         {
             try
             {
-                LocalEvidenceDiskBudget.RequireAvailableSpace(output, readAvailableBytes);
-                LocalEvidenceDiskBudget.RequireAvailableSpace(scratchParent, readAvailableBytes);
+                var budget = _producerLease?.Budget ?? new LocalEvidenceDiskBudget([], LocalEvidenceDiskBudget.ColdBytes);
+                budget.RequireHostSpace(output, scratchParent, readAvailableBytes ?? ReadAvailableBytes);
             }
             catch (IOException)
             {
@@ -91,7 +176,7 @@ internal static class LocalEvidenceOutput
         /// <summary>Gets whether storage admission failed after the package and build log were produced.</summary>
         internal bool RetainCandidate { get; private set; }
 
-        /// <summary>Gets whether a planning-only admission failure occurred before any producer ran.</summary>
+        /// <summary>Gets whether this execution is still preparing, with prior diagnostics protected.</summary>
         internal bool Deferred { get; private set; }
 
         /// <summary>Gets the private package-gate restore cache when output is managed.</summary>
@@ -104,20 +189,21 @@ internal static class LocalEvidenceOutput
         internal RepositoryCommandSettlement Settlement { get; } = new();
 
         /// <summary>Gets whether started commands and the evidence host have confirmed cleanup.</summary>
-        internal bool CleanupUnconfirmed => _hostCleanupUnconfirmed || Settlement.HasUnconfirmedCleanup;
+        internal bool CleanupUnconfirmed => _hostCleanupUnconfirmed || _cleanupUnconfirmed || Settlement.HasUnconfirmedCleanup;
 
         /// <summary>Records that host execution must report cleanup before publishing a result.</summary>
         internal void BeginHostExecution()
         {
             _hostCleanupUnconfirmed = true;
-            Journal?.Record("host-started", cleanupUnconfirmed: true);
+            RecordPhase("host-started");
         }
 
         /// <summary>Records whether the host confirmed cleanup.</summary>
         internal void RecordHostCleanup(bool completed)
         {
             _hostCleanupUnconfirmed = !completed;
-            Journal?.Record("host-returned", CleanupUnconfirmed);
+            if (!completed) _cleanupUnconfirmed = true;
+            RecordPhase("host-returned");
         }
 
         /// <summary>Gets the callback's outcome, even if clearing the retry marker subsequently fails.</summary>
@@ -132,17 +218,13 @@ internal static class LocalEvidenceOutput
         internal async Task<RunOutcome> RunWithRetryGuardAsync(string output, string pending, string operation,
             Func<string, ManagedRun, Task<RunOutcome>> run)
         {
-            var ownsMarker = false;
+            _pending = pending;
+            _output = output;
             RunOutcome outcome;
             try
             {
                 if (!Path.Exists(pending))
-                {
-                    using var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                    ownsMarker = true;
-                    using var writer = new StreamWriter(stream);
-                    writer.WriteLine(output);
-                }
+                    _marker = RetryMarker.Create(pending, output);
 
                 outcome = await run(output, this)
                     ?? throw new InvalidOperationException("Local evidence did not report an outcome.");
@@ -155,21 +237,64 @@ internal static class LocalEvidenceOutput
             catch (Exception failure) when (failure is not OutOfMemoryException and not StackOverflowException)
             {
                 Settlement.Observe(failure);
-                if (ownsMarker && !CleanupUnconfirmed)
-                {
-                    try { File.Delete(pending); }
-                    catch (Exception markerFailure) when (markerFailure is IOException or UnauthorizedAccessException)
-                    {
-                        RepositoryEvidenceOutputMessages.ReportFileFailure(
-                            $"Could not clear the local evidence cleanup marker at {pending}: {markerFailure.Message}");
-                    }
-                }
+                if (Deferred && _producerLease is not null && _marker is not null
+                    && failure is not OperationCanceledException && !LocalEvidenceDiskBudget.IsRefusal(failure))
+                    RepositoryEvidenceOutputMessages.ReportFileFailure(
+                        "Could not verify the checkout, inputs or plan after admission. Check the requested base and current files, " +
+                        "then rerun task evidence." + (OutputClaim is null ? "" : " Use a fresh --output directory."));
                 throw;
             }
 
-            if (ownsMarker && !CleanupUnconfirmed)
-                File.Delete(pending);
             return outcome;
+        }
+
+        /// <summary>Retains the identity of this invocation's cleanup marker across the idle transition.</summary>
+        private sealed class RetryMarker(string path, FileStream stream, CoverageArtifactObjectState original) : IDisposable
+        {
+            /// <summary>Creates a new marker without replacing any existing guard.</summary>
+            internal static RetryMarker Create(string path, string output)
+            {
+                RepositoryEvidenceOutputLayout.RequirePlainPath(path);
+                var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                try
+                {
+                    using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false, true), 1024, leaveOpen: true))
+                        writer.WriteLine(output);
+                    stream.Flush(flushToDisk: true);
+                    return new RetryMarker(path, stream, CoverageRunOutputLease.GetArtifactObjectState(stream.SafeFileHandle));
+                }
+                catch
+                {
+                    try { new RetryMarker(path, stream, CoverageRunOutputLease.GetArtifactObjectState(stream.SafeFileHandle)).Remove(); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        RepositoryEvidenceOutputMessages.ReportFileFailure(
+                            $"Could not clear the local evidence cleanup marker at {path}: {error.Message}");
+                    }
+                    finally { stream.Dispose(); }
+                    throw;
+                }
+            }
+
+            /// <summary>Requires the original, unmodified marker at its worktree path.</summary>
+            internal void Verify()
+            {
+                RepositoryEvidenceOutputLayout.RequirePlainPath(path);
+                using var named = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (CoverageRunOutputLease.GetArtifactObjectState(named.SafeFileHandle) != original)
+                    throw new IOException("Local evidence cleanup marker was changed or replaced: " + path);
+            }
+
+            /// <summary>Removes only the marker still bound to this retained file.</summary>
+            internal void Remove()
+            {
+                Verify();
+                File.Delete(path);
+                Dispose();
+            }
+
+            /// <summary>Closes the retained handle without changing the named marker.</summary>
+            public void Dispose() => stream.Dispose();
         }
     }
 
@@ -225,8 +350,10 @@ internal static class LocalEvidenceOutput
     /// <param name="run">Receives fresh scratch and cleanup tracking and returns the explicit run outcome.</param>
     /// <param name="explicitOutput">The caller's fresh unpacked output directory, if supplied.</param>
     /// <param name="cancellationToken">Cancels managed success publication before the verified archive replaces its predecessor.</param>
+    /// <param name="readAvailableBytes">Optional disk reader for deterministic local admission tests.</param>
     internal static async Task<int> RunAsync(string repository, string operation, string gitDirectory,
-        Func<string, ManagedRun, Task<RunOutcome>> run, string? explicitOutput = null, CancellationToken cancellationToken = default)
+        Func<string, ManagedRun, Task<RunOutcome>> run, string? explicitOutput = null, CancellationToken cancellationToken = default,
+        Func<string, long>? readAvailableBytes = null)
     {
         var control = RequireDirectory(PathUtils.PathUnder(gitDirectory, "appsurface-local-evidence"));
         var lockPath = PathUtils.PathUnder(control, "run.lock");
@@ -243,15 +370,16 @@ internal static class LocalEvidenceOutput
         }
 
         return explicitOutput is not null
-            ? await RunExplicitOutputAsync(explicitOutput, pending, operation, run)
-            : await RunManagedOutputAsync(repository, operation, control, pending, run, cancellationToken);
+            ? await RunExplicitOutputAsync(explicitOutput, pending, operation, run, readAvailableBytes)
+            : await RunManagedOutputAsync(repository, operation, control, pending, run, cancellationToken, readAvailableBytes);
     }
 
     private static async Task<int> RunExplicitOutputAsync(string output, string pending, string operation,
-        Func<string, ManagedRun, Task<RunOutcome>> run)
+        Func<string, ManagedRun, Task<RunOutcome>> run, Func<string, long>? readAvailableBytes)
     {
-        using var state = new ManagedRun(null);
+        using var state = new ManagedRun(null) { ReadAvailableBytes = readAvailableBytes };
         var outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
+        state.OutputClaim?.VerifyIdentity();
         if (outcome.Publication?.Manifest is { } manifest)
         {
             var summary = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName,
@@ -259,12 +387,13 @@ internal static class LocalEvidenceOutput
             await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summary,
                 RepositoryEvidenceOutputMessages.CompletedSummaryNote(manifest));
         }
+        state.Settle();
         ReportGateSuccess(outcome);
         return 0;
     }
 
     private static async Task<int> RunManagedOutputAsync(string repository, string operation, string control, string pending,
-        Func<string, ManagedRun, Task<RunOutcome>> run, CancellationToken cancellationToken)
+        Func<string, ManagedRun, Task<RunOutcome>> run, CancellationToken cancellationToken, Func<string, long>? readAvailableBytes)
     {
         var root = repository;
         foreach (var segment in LocalManagedDirectory.Split('/'))
@@ -284,88 +413,50 @@ internal static class LocalEvidenceOutput
         var reuse = operation == "local"
             ? new LocalEvidenceReuse(control, publisher.SuccessfulArchivePath)
             : null;
-        LocalEvidenceLifecycle? journal = null;
-        using var state = new ManagedRun(packageCache, reuse) { RetainedBytes = retained };
+        using var state = new ManagedRun(packageCache, reuse)
+        { RetainedBytes = retained, Workspace = workspace, ReadAvailableBytes = readAvailableBytes };
         var cleanup = false;
-        var runFailed = false;
-        var archivePublished = false;
+        var preserveResult = false;
         RunOutcome outcome;
 
         try
         {
-            try
+            state.Journal = LocalEvidenceLifecycle.Start(control, workspace.RootPath, operation);
+            RepositoryEvidenceOutputMessages.AnnounceBestEffort("Local evidence scratch: " + output);
+            outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
+            state.Journal.Record("settled");
+            if (outcome.Publication is { } publication)
             {
-                journal = LocalEvidenceLifecycle.Start(control, workspace.RootPath, operation);
-                state.Journal = journal;
-                RepositoryEvidenceOutputMessages.AnnounceBestEffort("Local evidence scratch: " + output);
-                outcome = await state.RunWithRetryGuardAsync(output, pending, operation, run);
-                journal.Record("settled");
-                if (outcome.Publication is { } publication)
-                {
-                    var inputDigest = outcome.ReusableInputDigest;
-                    var archiveDigest = await publisher.PublishSuccessAsync(publication, inputDigest is not null, cancellationToken);
-                    archivePublished = true;
-                    journal.Record("published", archiveDigest: archiveDigest);
-                    if (reuse is not null && inputDigest is not null && archiveDigest is not null)
-                        reuse.RecordSuccess(inputDigest, archiveDigest);
-                }
+                var inputDigest = outcome.ReusableInputDigest;
+                var archiveDigest = await publisher.PublishSuccessAsync(publication, inputDigest is not null, cancellationToken);
+                preserveResult = true;
+                state.Journal.Record("published", archiveDigest: archiveDigest);
+                if (reuse is not null && inputDigest is not null && archiveDigest is not null)
+                    reuse.RecordSuccess(inputDigest, archiveDigest);
             }
-            catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
-            {
-                runFailed = true;
-                journal?.Record(exception is OperationCanceledException ? "cancelled" : "failed", state.CleanupUnconfirmed);
-                try
-                {
-                    // Admission refusals produce no execution evidence. Preserve the earlier failure ZIP.
-                    if (!state.Deferred && Directory.Exists(output))
-                    {
-                        publisher.PublishDiagnostic($"Failed: {exception.GetType().Name}: {exception.Message}",
-                            finalized: state.Outcome?.Publication?.Manifest is not null,
-                            cancelled: exception is OperationCanceledException);
-                        journal?.Record("diagnostics-published", state.CleanupUnconfirmed);
-                    }
-                    cleanup = !state.CleanupUnconfirmed && !state.RetainCandidate && await CanCleanFailedRunAsync(output);
-                }
-                catch (Exception archiveFailure) when (archiveFailure is IOException or UnauthorizedAccessException or InvalidDataException)
-                {
-                    RepositoryEvidenceOutputMessages.ReportFileFailure(
-                        $"Could not retain the failed local evidence: {archiveFailure.Message}");
-                }
-
-                throw;
-            }
-
             cleanup = true;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+        {
+            preserveResult = true;
+            cleanup = await RecordFailureAsync(state, publisher, output, exception);
+            throw;
         }
         finally
         {
-            using var currentJournal = journal;
-            if (!cleanup)
+            using var journal = state.Journal;
+            if (cleanup)
+                await DisposeWorkspaceAsync(state, workspace, preserveResult);
+            else
             {
                 workspace.ReleaseOwnership();
-                journal?.Record("retained", state.CleanupUnconfirmed);
+                state.RecordPhase("retained");
                 RepositoryEvidenceOutputMessages.ReportFileFailure(
                     "Local evidence scratch retained for inspection: " + workspace.RootPath);
             }
-            else
-            {
-                try
-                {
-                    journal?.Record("disposing");
-                    await workspace.DisposeAsync();
-                    journal?.MarkRemoved();
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    workspace.ReleaseOwnership();
-                    journal?.Record("disposal-failed", state.CleanupUnconfirmed);
-                    if (!runFailed && !archivePublished) throw;
-                    RepositoryEvidenceOutputMessages.ReportFileFailure(
-                        $"Could not remove local evidence scratch at {workspace.RootPath}: {exception.Message}");
-                }
-            }
         }
 
+        state.Settle();
         if (outcome.ReusedPass)
         {
             RepositoryEvidenceOutputMessages.AnnounceBestEffort("Local evidence output: " + publisher.SuccessfulArchivePath);
@@ -378,6 +469,51 @@ internal static class LocalEvidenceOutput
         }
 
         return 0;
+    }
+
+    // A failed run may release its scratch only after preserving any diagnostics and confirming settlement.
+    private static async Task<bool> RecordFailureAsync(ManagedRun state, LocalEvidenceArchive publisher,
+        string output, Exception exception)
+    {
+        state.RecordPhase(exception is OperationCanceledException ? "cancelled" : "failed");
+        try
+        {
+            // Admission refusals produce no execution evidence. Preserve the earlier failure ZIP.
+            if (!state.Deferred && Directory.Exists(output))
+            {
+                publisher.PublishDiagnostic($"Failed: {exception.GetType().Name}: {exception.Message}",
+                    finalized: state.Outcome?.Publication?.Manifest is not null,
+                    cancelled: exception is OperationCanceledException);
+                state.RecordPhase("diagnostics-published");
+            }
+            return !state.CleanupUnconfirmed && !state.RetainCandidate && await CanCleanFailedRunAsync(output);
+        }
+        catch (Exception archiveFailure) when (archiveFailure is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            RepositoryEvidenceOutputMessages.ReportFileFailure(
+                $"Could not retain the failed local evidence: {archiveFailure.Message}");
+            return false;
+        }
+    }
+
+    private static async Task DisposeWorkspaceAsync(ManagedRun state, EvidenceWorkspace workspace, bool preserveResult)
+    {
+        try
+        {
+            state.RecordPhase("disposing");
+            await workspace.DisposeAsync();
+            state.Journal?.MarkRemoved();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Keep an original failure or a published result. A failed deletion leaves scratch to inventory,
+            // but does not imply that a previously settled producer is still running.
+            workspace.ReleaseOwnership();
+            state.RecordPhase("disposal-failed");
+            if (!preserveResult) throw;
+            RepositoryEvidenceOutputMessages.ReportFileFailure(
+                $"Could not remove local evidence scratch at {workspace.RootPath}: {exception.Message}");
+        }
     }
 
     private static void ReportGateSuccess(RunOutcome outcome)

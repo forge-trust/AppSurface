@@ -41,7 +41,13 @@ public sealed class ValidationProcessCancellationTests
         Assert.True(repeated.Cancel);
         Assert.True(cancellation.Token.IsCancellationRequested);
         Assert.True(notified);
-        Assert.True(await cancellation.CompleteAsync());
+        var failed = await cancellation.CompleteAsync();
+        Assert.True(failed);
+        using var error = new StringWriter();
+        Assert.Equal(1, Program.CompletionExitCode(0, failed, error));
+        Assert.Contains("Cleanup may be incomplete", error.ToString(), StringComparison.Ordinal);
+        Assert.Equal(130, Program.CompletionExitCode(130, failed, TextWriter.Null));
+        Assert.Equal(0, Program.CompletionExitCode(0, false, TextWriter.Null));
     }
 
     [Fact]

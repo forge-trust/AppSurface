@@ -241,13 +241,14 @@ internal sealed partial class CoverageRunOutputLease
     /// <summary>Opens an existing immediate child bound to this retained parent.</summary>
     /// <param name="name">One portable path component.</param>
     /// <param name="requirePrivate">Whether the existing child must have current-user private access.</param>
+    /// <param name="allowWindowsRenameSharing">Allow renaming a staged child while its identity remains pinned. Defaults to false.</param>
     /// <returns>A caller-owned child lease, or null if the child is missing under the still-bound parent.</returns>
     /// <exception cref="IOException">The path no longer resolves through the retained parent.</exception>
-    internal CoverageRunOutputLease? OpenArtifactChildDirectory(string name, bool requirePrivate)
+    internal CoverageRunOutputLease? OpenArtifactChildDirectory(string name, bool requirePrivate, bool allowWindowsRenameSharing = false)
     {
         ValidateArtifactComponent(name);
         var parentHandle = _outputHandle ?? throw new ObjectDisposedException(nameof(CoverageRunOutputLease));
-        var child = AcquireArtifactDirectory(Path.Join(_outputPath, name), createMissing: false, requirePrivate);
+        var child = AcquireArtifactDirectory(Path.Join(_outputPath, name), createMissing: false, requirePrivate, allowWindowsRenameSharing);
         if (child is null)
         {
             VerifyBinding();
@@ -282,8 +283,10 @@ internal sealed partial class CoverageRunOutputLease
     /// <param name="name">One portable path component.</param>
     /// <param name="beforeCreate">Optional per-call race observation after preflight; native creation still requires a fresh destination.</param>
     /// <param name="onCreated">Optional observation immediately after native creation, before validation that may fail; never called on a no-replace refusal.</param>
+    /// <param name="allowWindowsRenameSharing">Use only for staged publication that verifies the identity after the move.</param>
     /// <returns>The privately created child directory.</returns>
-    internal CoverageRunOutputLease CreateArtifactDirectory(string name, Action? beforeCreate = null, Action? onCreated = null)
+    internal CoverageRunOutputLease CreateArtifactDirectory(string name, Action? beforeCreate = null, Action? onCreated = null,
+        bool allowWindowsRenameSharing = false)
     {
         ValidateArtifactComponent(name);
         VerifyBinding();
@@ -309,7 +312,7 @@ internal sealed partial class CoverageRunOutputLease
                 throw NativeIOException("Unable to restrict newly created private directory permissions.");
         }
         VerifyBinding();
-        return OpenArtifactChildDirectory(name, requirePrivate: true)
+        return OpenArtifactChildDirectory(name, requirePrivate: true, allowWindowsRenameSharing)
             ?? throw new IOException("Created artifact directory disappeared.");
     }
 
@@ -420,6 +423,28 @@ internal sealed partial class CoverageRunOutputLease
     {
         ValidateArtifactComponent(sourceName);
         ValidateArtifactComponent(destinationName);
+        MoveValidatedEntry(sourceName, destination, destinationName, replaceFile, expectedSourceIdentity, durableDirectoryEntry, unixDirectoryFsync);
+    }
+
+    /// <summary>Publishes a staged directory to a fresh caller-selected name within this same parent.</summary>
+    /// <param name="sourceName">Portable staging name under the retained parent.</param>
+    /// <param name="destinationName">One host filename component, including host-specific names such as Unix names containing a colon.</param>
+    /// <param name="identity">Identity of the staging directory retained across publication.</param>
+    /// <remarks>Never replaces an entry. Reopen the destination and compare its identity before writing to it.
+    /// Manifest-derived names must continue to use <see cref="MoveArtifactEntry"/> for portable validation.</remarks>
+    internal void PublishFreshOutputDirectory(string sourceName, string destinationName, string identity)
+    {
+        ValidateArtifactComponent(sourceName);
+        ArgumentException.ThrowIfNullOrEmpty(identity);
+        if (string.IsNullOrEmpty(destinationName) || destinationName is "." or ".."
+            || destinationName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new IOException("Output name must be a single filename.");
+        MoveValidatedEntry(sourceName, this, destinationName, false, identity, false, null);
+    }
+
+    private void MoveValidatedEntry(string sourceName, CoverageRunOutputLease destination, string destinationName,
+        bool replaceFile, string? expectedSourceIdentity, bool durableDirectoryEntry, Func<int, int>? unixDirectoryFsync)
+    {
         if (durableDirectoryEntry && OperatingSystem.IsWindows() && unixDirectoryFsync is not null)
             throw new ArgumentException("A Unix directory-sync seam cannot be used for Windows publication.", nameof(unixDirectoryFsync));
         if (durableDirectoryEntry && !OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())

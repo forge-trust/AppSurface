@@ -33,16 +33,15 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
         ProofUnusable,
     }
 
-    /// <summary>Admits the last verified pass or invalidates its receipt before a fresh execution.</summary>
-    /// <param name="captureInputsAsync">Captures current validation inputs anew on each call.</param>
-    /// <param name="forceFresh">Whether to execute the checks regardless of a matching prior pass.</param>
-    /// <param name="verifySourceAsync">Checks the pinned source and policy before admitting the retained archive.</param>
-    /// <param name="token">Cancels the reuse check.</param>
-    /// <param name="beforeInvalidate">Admits fresh execution on a miss. A refusal leaves the prior receipt intact.</param>
-    /// <returns>The reuse decision and the latest input snapshot, which supplies the starting inputs for a fresh run on a miss.</returns>
-    internal async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> BeginAsync(
+    /// <summary>Checks retained proof without changing the receipt or archive.</summary>
+    /// <param name="captureInputsAsync">Captures current validation inputs anew.</param>
+    /// <param name="forceFresh">Skips retained proof when true.</param>
+    /// <param name="verifySourceAsync">Checks the pinned source and policy.</param>
+    /// <param name="token">Cancels the lookup.</param>
+    /// <returns>The reuse decision and most recent input snapshot.</returns>
+    internal async Task<(Decision Decision, LocalEvidenceInputFingerprint.Snapshot Inputs)> LookupAsync(
         Func<CancellationToken, Task<LocalEvidenceInputFingerprint.Snapshot>> captureInputsAsync,
-        bool forceFresh, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token, Action? beforeInvalidate = null)
+        bool forceFresh, Func<CancellationToken, Task> verifySourceAsync, CancellationToken token)
     {
         var snapshot = await captureInputsAsync(token);
         Decision decision;
@@ -64,9 +63,7 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
             }
             else
             {
-                (decision, snapshot) = await VerifyRetainedPassAsync(candidate, snapshot, VerifySourceAndInputsAsync, token);
-                if (decision == Decision.Reused)
-                    return (decision, snapshot);
+                return await VerifyRetainedPassAsync(candidate, snapshot, VerifySourceAndInputsAsync, token);
             }
 
             async Task<(Decision? Miss, LocalEvidenceInputFingerprint.Snapshot Inputs)> VerifySourceAndInputsAsync(CancellationToken cancellationToken)
@@ -85,9 +82,15 @@ internal sealed class LocalEvidenceReuse(string controlDirectory, string archive
             }
         }
 
-        beforeInvalidate?.Invoke();
-        Invalidate();
         return (decision, snapshot);
+    }
+
+    /// <summary>Invalidates the prior receipt at the start of admitted fresh production.</summary>
+    /// <param name="token">Cancels before the receipt is changed.</param>
+    internal void CommitFresh(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        Invalidate();
     }
 
     private static Decision ToDecision(LocalEvidenceInputFingerprint.UnavailableReason reason) => reason switch
