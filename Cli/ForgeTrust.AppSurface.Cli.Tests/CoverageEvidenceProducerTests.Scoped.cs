@@ -310,9 +310,7 @@ public sealed partial class CoverageEvidenceProducerTests
         }
         finally
         {
-            cancellation.Cancel();
-            runner.ReleaseAll();
-            await DrainCancelledRunAsync(run);
+            await runner.CancelAndDrainAsync(cancellation, run);
         }
     }
 
@@ -349,9 +347,7 @@ public sealed partial class CoverageEvidenceProducerTests
         }
         finally
         {
-            cancellation.Cancel();
-            runner.ReleaseAll();
-            await DrainCancelledRunAsync(run);
+            await runner.CancelAndDrainAsync(cancellation, run);
         }
     }
 
@@ -393,9 +389,7 @@ public sealed partial class CoverageEvidenceProducerTests
         }
         finally
         {
-            cancellation.Cancel();
-            runner.ReleaseAll();
-            await DrainCancelledRunAsync(run);
+            await runner.CancelAndDrainAsync(cancellation, run);
         }
     }
 
@@ -422,9 +416,7 @@ public sealed partial class CoverageEvidenceProducerTests
         }
         finally
         {
-            cancellation.Cancel();
-            runner.ReleaseAll();
-            await DrainCancelledRunAsync(run);
+            await runner.CancelAndDrainAsync(cancellation, run);
         }
     }
 
@@ -475,9 +467,7 @@ public sealed partial class CoverageEvidenceProducerTests
         }
         finally
         {
-            cancellation.Cancel();
-            runner.ReleaseAll();
-            await DrainCancelledRunAsync(run);
+            await runner.CancelAndDrainAsync(cancellation, run);
         }
     }
 
@@ -493,18 +483,6 @@ public sealed partial class CoverageEvidenceProducerTests
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ScopedProducerId, "coverage.cobertura.xml")));
         using var receipt = fixture.ReadReceipt();
         Assert.Equal("Complete", receipt.RootElement.GetProperty("reason").GetString());
-    }
-
-    private static async Task DrainCancelledRunAsync(Task run)
-    {
-        try
-        {
-            await run.WaitAsync(ScopedBarrierRunner.DeadlockGuard);
-        }
-        catch (OperationCanceledException)
-        {
-            // The caller canceled the run while releasing the fixture.
-        }
     }
 
     /// <summary>Observes the real scheduler at the process boundary and holds each test until explicitly released.</summary>
@@ -540,6 +518,21 @@ public sealed partial class CoverageEvidenceProducerTests
         internal void ReleaseAll()
         {
             foreach (var barrier in _barriers.Values) barrier.Released.TrySetResult();
+        }
+
+        /// <summary>Unblocks every test and waits for the cancelled run before disposing the fixture.</summary>
+        internal async Task CancelAndDrainAsync(CancellationTokenSource cancellation, Task run)
+        {
+            cancellation.Cancel();
+            ReleaseAll();
+            try
+            {
+                await run.WaitAsync(DeadlockGuard);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                // The run observed cancellation while the fixture was releasing its barriers.
+            }
         }
 
         internal void AssertStartedOnly(params string[] expected)

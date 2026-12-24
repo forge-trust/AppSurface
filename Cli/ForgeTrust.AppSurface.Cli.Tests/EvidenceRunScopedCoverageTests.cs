@@ -29,7 +29,7 @@ public sealed class EvidenceRunScopedCoverageTests
         Assert.Contains("Evidence result: TargetedComplete", fixture.Console.ReadOutputString(), StringComparison.Ordinal);
         Assert.True(File.Exists(fixture.ReceiptPath));
         var verified = await fixture.VerifyAsync();
-        Assert.Equal(structured ? "1.2" : "1.0", verified.ContractVersion);
+        Assert.Equal(structured ? "1.3" : "1.0", verified.ContractVersion);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, verified.ClaimKind);
         Assert.Equal(["config-patch"], verified.ClosedObligationIds);
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ProducerId, "coverage.cobertura.xml")));
@@ -164,9 +164,9 @@ public sealed class EvidenceRunScopedCoverageTests
             PolicyPath = TestPathUtils.PathUnder(Root, "evidence.policy.json");
             var policy = Policy(exclusive);
             File.WriteAllBytes(PolicyPath, EvidenceCanonicalJson.Serialize(policy));
-            foreach (var path in policy.Profiles[0].Producers[0].CoverageScope!.Projects)
+            var projects = policy.Profiles[0].Producers[0].CoverageScope!.Projects;
+            foreach (var project in projects.Select(path => TestPathUtils.PathUnder(Repository, path)))
             {
-                var project = TestPathUtils.PathUnder(Repository, path);
                 Directory.CreateDirectory(Path.GetDirectoryName(project)!);
                 File.WriteAllText(project, "<Project />");
             }

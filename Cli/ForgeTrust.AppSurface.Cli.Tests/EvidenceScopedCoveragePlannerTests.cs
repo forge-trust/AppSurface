@@ -122,6 +122,39 @@ public sealed class EvidenceScopedCoveragePlannerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Execution_RoundTripsSnakeCaseSettings(bool structured)
+    {
+        var serializer = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+        var execution = new EvidenceCoverageExecutionOptions("Release", EvidenceCoverageTestResultFormat.Junit, 2)
+        {
+            CooperativeChildLifetime = true,
+            ExclusiveTestProjects = structured ? ["tests/S/S.csproj"] : null,
+        };
+
+        var json = JsonSerializer.Serialize(execution, serializer);
+        Assert.Contains("\"test_results\":1", json, StringComparison.Ordinal);
+        Assert.Contains("\"cooperative_child_lifetime\":true", json, StringComparison.Ordinal);
+        Assert.Contains(structured ? "\"exclusive_test_projects\":" : "\"parallelism\":2", json, StringComparison.Ordinal);
+        var restored = JsonSerializer.Deserialize<EvidenceCoverageExecutionOptions>(json, serializer);
+        Assert.Equal(EvidenceCanonicalJson.Serialize(execution), EvidenceCanonicalJson.Serialize(restored!));
+    }
+
+    [Theory]
+    [InlineData("""{"test_results":1,"TEST_RESULTS":0}""")]
+    [InlineData("""{"TestResults":1,"test_results":0}""")]
+    [InlineData("""{"exclusive_test_projects":["tests/S/S.csproj"]}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusive_test_projects":[],"EXCLUSIVE_TEST_PROJECTS":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusive_test_projects":[],"ExclusiveTestProjects":[]}}""")]
+    [InlineData("""{"parallelism":{"limit":2,"exclusive_test_projects":[],"extra":true}}""")]
+    public void Execution_RejectsAmbiguousOrInvalidSnakeCaseMembers(string json)
+    {
+        var serializer = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<EvidenceCoverageExecutionOptions>(json, serializer));
+    }
+
+    [Theory]
     [InlineData("""[]""")]
     [InlineData("""{"configuration":null}""")]
     [InlineData("""{"configuration":42}""")]

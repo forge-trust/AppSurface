@@ -7,6 +7,8 @@ namespace ForgeTrust.AppSurface.Evidence.Contracts;
 /// <remarks>
 /// Integer-only readers must fail before running a policy that requires isolation. Keep unrelated options
 /// extensible, but reject a sibling selection and require exactly the two members of the structured form.
+/// Reads accept contract names and the serializer's naming policy spellings, ignoring case. Supplying
+/// both spellings of one member counts as a duplicate.
 /// The planner validates bounds, producer kind and scope membership for both JSON and typed declarations.
 /// </remarks>
 internal sealed class EvidenceCoverageExecutionOptionsJsonConverter : JsonConverter<EvidenceCoverageExecutionOptions>
@@ -36,7 +38,7 @@ internal sealed class EvidenceCoverageExecutionOptionsJsonConverter : JsonConver
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
-            var name = reader.GetString()!;
+            var name = ReadName(ref reader, options, Configuration, TestResults, Parallelism, Cooperative, Projects);
             if (!seen.Add(name))
             {
                 throw new JsonException();
@@ -122,7 +124,7 @@ internal sealed class EvidenceCoverageExecutionOptionsJsonConverter : JsonConver
         string[]? projects = null;
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
-            var name = reader.GetString()!;
+            var name = ReadName(ref reader, options, Limit, Projects);
             reader.Read();
             if (Is(name, Limit) && limit is null)
             {
@@ -147,6 +149,25 @@ internal sealed class EvidenceCoverageExecutionOptionsJsonConverter : JsonConver
 
     private static int ReadLimit(ref Utf8JsonReader reader) =>
         reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var limit) ? limit : throw new JsonException();
+
+    // Normalize before checking for duplicates. A policy spelling and the original contract spelling
+    // both refer to the same member, even when the policy inserts separators.
+    private static string ReadName(ref Utf8JsonReader reader, JsonSerializerOptions options, params ReadOnlySpan<string> members)
+    {
+        var name = reader.GetString()!;
+        if (options.PropertyNamingPolicy is { } policy)
+        {
+            foreach (var member in members)
+            {
+                if (Is(name, policy.ConvertName(member)))
+                {
+                    return member;
+                }
+            }
+        }
+
+        return name;
+    }
 
     private static bool Is(string name, string expected) => string.Equals(name, expected, StringComparison.OrdinalIgnoreCase);
 }

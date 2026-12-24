@@ -249,17 +249,11 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
-    public void StructuredCoverageRequiresVersion12ForSelectedAndUnselectedPolicies()
+    public void StructuredCoverageRequiresVersion13ForSelectedAndUnselectedPolicies()
     {
         var scoped = StructuredCoverageProfile([FirstCoverageProject]);
         var full = FullProfile();
-        var grouped = new EvidenceProfile("grouped", EvidenceProfileScope.Targeted, [],
-            [new EvidenceProducerDeclaration("grouped-tests", EvidenceTestProducerContract.Kind, "1", [],
-                [EvidenceTestProducerContract.AssertionId], [TestProducerPolicyFixtures.ReceiptSlot(65536)], 60)
-            {
-                Test = new EvidenceTestDeclaration([new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" }]),
-            }],
-            [new EvidenceObligation("grouped-complete", "tests", "Run the group.", ["grouped-tests"], EvidenceTestProducerContract.AssertionId)]);
+        var grouped = GroupedProfile();
         var policy = CreatePolicy(full) with
         {
             Profiles = [full, scoped],
@@ -288,14 +282,14 @@ public sealed class EvidenceNamedPlanTests
             var manifest = EvidenceManifestBuilder.Build(plan, []);
             var readPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
             var readManifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(EvidenceCanonicalJson.Serialize(manifest));
-            Assert.Equal("1.2", plan.ContractVersion);
-            Assert.Equal("1.2", manifest.ContractVersion);
+            Assert.Equal("1.3", plan.ContractVersion);
+            Assert.Equal("1.3", manifest.ContractVersion);
             Assert.True(EvidenceManifestBuilder.Verify(readPlan, readManifest));
             var replayed = readPlan.RequestedProfileId is { } id
                 ? _planner.ResolveProfile(readPlan.PolicySnapshot!, id)
                 : _planner.Resolve(readPlan.PolicySnapshot!, readPlan.ChangedPaths);
             Assert.Equal(readPlan.PlanDigest, replayed.PlanDigest);
-            foreach (var version in new[] { "1.0", "1.1" })
+            foreach (var version in new[] { "1.0", "1.1", "1.2" })
             {
                 var downgraded = readPlan with { ContractVersion = version, PlanDigest = string.Empty };
                 downgraded = downgraded with { PlanDigest = EvidenceDigest.CanonicalSha256(downgraded) };
@@ -351,7 +345,7 @@ public sealed class EvidenceNamedPlanTests
     [Theory]
     [InlineData(false, 2)]
     [InlineData(true, 0)]
-    public void ScalarParallelismStillRoundTripsWithoutRequiringVersion12(bool custom, int parallelism)
+    public void ScalarParallelismPreservesTheBaselineContract(bool custom, int parallelism)
     {
         var profile = custom ? FullProfile() : StructuredCoverageProfile([FirstCoverageProject]);
         profile = profile with
@@ -413,7 +407,8 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Theory]
-    [InlineData("version")]
+    [InlineData("unsupported")]
+    [InlineData("missing-schedule")]
     [InlineData("legacy1.0")]
     [InlineData("legacy1.1")]
     [InlineData("missing")]
@@ -434,7 +429,8 @@ public sealed class EvidenceNamedPlanTests
         var changedPaths = new[] { new NormalizedDiffPath("src/a.cs") };
         var changed = change switch
         {
-            "version" => named with { ContractVersion = "1.3" },
+            "unsupported" => named with { ContractVersion = "1.4" },
+            "missing-schedule" => named with { ContractVersion = "1.3" },
             "legacy1.0" => named with { ContractVersion = "1.0" },
             "legacy1.1" => named with { ContractVersion = "1.1" },
             "missing" => named with { RequestedProfileId = null },
@@ -507,7 +503,7 @@ public sealed class EvidenceNamedPlanTests
         Assert.True(EvidenceManifestBuilder.VerifyForGate(read.Plan, readManifest));
         Assert.False(EvidenceManifestBuilder.Verify(read.Plan, readManifest with { ContractVersion = "1.1" }));
         Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidenceManifest[]>(EvidenceCanonicalJson.Serialize(
-            new[] { readManifest with { ContractVersion = "1.3" } })));
+            new[] { readManifest with { ContractVersion = "1.4" } })));
     }
 
     [Theory]
@@ -550,24 +546,7 @@ public sealed class EvidenceNamedPlanTests
         using var schema = ReadSchema("1.2");
         var definitions = schema.RootElement.GetProperty("$defs");
         var planShape = definitions.GetProperty("Plan");
-        var producer = new EvidenceProducerDeclaration(
-            "grouped",
-            EvidenceTestProducerContract.Kind,
-            "1",
-            [],
-            [EvidenceTestProducerContract.AssertionId],
-            [TestProducerPolicyFixtures.ReceiptSlot(65536)],
-            60)
-        {
-            Test = new EvidenceTestDeclaration([new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" }]),
-        };
-        var profile = new EvidenceProfile(
-            "grouped",
-            EvidenceProfileScope.Targeted,
-            [],
-            [producer],
-            [new EvidenceObligation("grouped-complete", "tests", "The group ran and passed.", [producer.Id], EvidenceTestProducerContract.AssertionId)]);
-        var plan = _planner.Resolve(CreatePolicy(profile), [new NormalizedDiffPath("src/Feature.cs")]);
+        var plan = _planner.Resolve(CreatePolicy(GroupedProfile()), [new NormalizedDiffPath("src/Feature.cs")]);
 
         Assert.Equal("1.2", plan.ContractVersion);
         AssertEmittedShape(plan, planShape);
@@ -604,10 +583,9 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal("string", executionProperties.GetProperty("TestResults").GetProperty("type").GetString());
         Assert.Equal(new[] { "None", "Junit" }, executionProperties.GetProperty("TestResults").GetProperty("enum")
             .EnumerateArray().Select(value => value.GetString()));
-        var scalar = executionProperties.GetProperty("Parallelism").GetProperty("oneOf")[0];
-        Assert.Equal("integer", scalar.GetProperty("type").GetString());
-        Assert.False(scalar.TryGetProperty("minimum", out _));
-        Assert.False(scalar.TryGetProperty("maximum", out _));
+        Assert.Equal("integer", executionProperties.GetProperty("Parallelism").GetProperty("type").GetString());
+        Assert.False(executionProperties.GetProperty("Parallelism").TryGetProperty("minimum", out _));
+        Assert.False(executionProperties.GetProperty("Parallelism").TryGetProperty("maximum", out _));
         Assert.True(executionProperties.GetProperty("CooperativeChildLifetime").GetProperty("const").GetBoolean());
 
         var producerShape = definitions.GetProperty("Producer");
@@ -615,9 +593,7 @@ public sealed class EvidenceNamedPlanTests
         Assert.Equal("string", producerProperties.GetProperty("CoverageArtifactRetention").GetProperty("type").GetString());
         Assert.False(producerProperties.GetProperty("CoverageArtifactRetention").TryGetProperty("enum", out _));
 
-        var coverageConditions = producerShape.GetProperty("allOf");
-        Assert.Equal(2, coverageConditions.GetArrayLength());
-        var coverageCondition = coverageConditions[0];
+        var coverageCondition = Assert.Single(producerShape.GetProperty("allOf").EnumerateArray());
         var kindPattern = coverageCondition.GetProperty("if").GetProperty("properties").GetProperty("Kind")
             .GetProperty("pattern").GetString()!;
         Assert.Matches(kindPattern, "coverage");
@@ -653,13 +629,18 @@ public sealed class EvidenceNamedPlanTests
     }
 
     [Fact]
-    public void Version12SchemaRestrictsStructuredParallelismToScopedCoverage()
+    public void Version13SchemaRestrictsStructuredParallelismToScopedCoverage()
     {
-        using var schema = ReadSchema("1.2");
+        using var schema = ReadSchema("1.3");
         var definitions = schema.RootElement.GetProperty("$defs");
+        var plan = _planner.Resolve(CreatePolicy(StructuredCoverageProfile([FirstCoverageProject])), [new NormalizedDiffPath("src/a.cs")]);
+        AssertEmittedShape(plan, definitions.GetProperty("Plan"));
+        AssertEmittedShape(EvidenceManifestBuilder.Build(plan, []), definitions.GetProperty("Manifest"));
+
         var parallelism = definitions.GetProperty("CoverageExecution").GetProperty("properties").GetProperty("Parallelism");
         var forms = parallelism.GetProperty("oneOf");
         Assert.Equal(2, forms.GetArrayLength());
+        Assert.Equal("integer", forms[0].GetProperty("type").GetString());
         var structured = forms[1];
         Assert.Equal("object", structured.GetProperty("type").GetString());
         Assert.False(structured.GetProperty("additionalProperties").GetBoolean());
@@ -756,23 +737,19 @@ public sealed class EvidenceNamedPlanTests
             .GetProperty("DiffDigest").GetProperty("const").GetString());
     }
 
-    [Fact]
-    public void Version12ManifestSchemaMatchesVersion11ExceptContractVersionConstant()
+    [Theory]
+    [InlineData("1.2")]
+    [InlineData("1.3")]
+    public void ExtendedManifestSchemaMatchesVersion11ExceptContractVersionConstant(string version)
     {
-        using var schema11 = ReadSchema("1.1");
-        using var schema12 = ReadSchema("1.2");
-        var manifest11 = JsonNode.Parse(schema11.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!
-            .AsObject();
-        var manifest12 = JsonNode.Parse(schema12.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!
-            .AsObject();
-        var contractVersion11 = manifest11["properties"]!["ContractVersion"]!["const"]!.GetValue<string>();
-        var contractVersion12 = manifest12["properties"]!["ContractVersion"]!["const"]!.GetValue<string>();
-
-        Assert.Equal("1.1", contractVersion11);
-        Assert.Equal("1.2", contractVersion12);
-        manifest12["properties"]!["ContractVersion"]!["const"] = contractVersion11;
-        Assert.True(JsonNode.DeepEquals(manifest11, manifest12),
-            "The 1.2 Manifest definition should match 1.1 apart from ContractVersion.");
+        using var baseline = ReadSchema("1.1");
+        using var schema = ReadSchema(version);
+        var expected = JsonNode.Parse(baseline.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!;
+        var actual = JsonNode.Parse(schema.RootElement.GetProperty("$defs").GetProperty("Manifest").GetRawText())!;
+        Assert.Equal("1.1", expected["properties"]!["ContractVersion"]!["const"]!.GetValue<string>());
+        expected["properties"]!["ContractVersion"]!["const"] = version;
+        Assert.True(JsonNode.DeepEquals(expected, actual),
+            $"The {version} Manifest definition should match 1.1 apart from ContractVersion.");
     }
 
     [Fact]
@@ -872,6 +849,27 @@ public sealed class EvidenceNamedPlanTests
     private static EvidenceProfile FullProfile() => new("full", EvidenceProfileScope.Targeted, [],
         [new EvidenceProducerDeclaration("runner", "custom", "1", [], ["complete"], [], 30)],
         [new EvidenceObligation("all-tests", "suite", "Run the entire suite.", ["runner"], "complete")]);
+
+    private static EvidenceProfile GroupedProfile()
+    {
+        var producer = new EvidenceProducerDeclaration(
+            "grouped",
+            EvidenceTestProducerContract.Kind,
+            "1",
+            [],
+            [EvidenceTestProducerContract.AssertionId],
+            [TestProducerPolicyFixtures.ReceiptSlot(65536)],
+            60)
+        {
+            Test = new EvidenceTestDeclaration([new EvidenceTestProject("tests/A/A.csproj") { Group = "lifecycle-cli" }]),
+        };
+        return new EvidenceProfile(
+            "grouped",
+            EvidenceProfileScope.Targeted,
+            [],
+            [producer],
+            [new EvidenceObligation("grouped-complete", "tests", "The group ran and passed.", [producer.Id], EvidenceTestProducerContract.AssertionId)]);
+    }
 
     private static EvidenceProfile StructuredCoverageProfile(IReadOnlyList<string> exclusive)
     {

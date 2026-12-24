@@ -24,7 +24,7 @@ public sealed class EvidencePlanner
     /// <summary>Resolves one declared policy profile without examining changed paths.</summary>
     /// <param name="policy">Consumer policy. All profiles and rules are validated before selecting the named profile.</param>
     /// <param name="profileId">Exact, case-sensitive ID of a profile in the policy.</param>
-    /// <returns>A version 1.2 plan bound to the requested ID and the policy.</returns>
+    /// <returns>A plan bound to the requested ID and the policy, using 1.3 for structured scoped coverage and 1.2 otherwise.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
     /// <exception cref="EvidencePlanningException">
     /// The policy or ID is invalid, the profile is unknown, a built-in coverage producer lacks a coverage gate or scope,
@@ -159,10 +159,10 @@ public sealed class EvidencePlanner
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static id => id, StringComparer.Ordinal)
             .ToArray());
-        var contractVersion = requestedProfileId is not null
-            || EvidenceContractVersions.RequiresVersion12(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V12
-            : EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot) ? EvidenceContractVersions.V11
-            : EvidencePlan.CurrentContractVersion;
+        var contractVersion = EvidenceContractVersions.RequiredSelectionVersion(policySnapshot, profileSnapshot, requestedProfileId)
+            ?? (EvidenceContractVersions.RequiresVersion11(policySnapshot, profileSnapshot)
+                ? EvidenceContractVersions.V11
+                : EvidencePlan.CurrentContractVersion);
 
         var draft = new EvidencePlan(
             ContractVersion: contractVersion,

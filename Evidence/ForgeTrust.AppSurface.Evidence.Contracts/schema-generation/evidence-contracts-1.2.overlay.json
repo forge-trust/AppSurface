@@ -12,45 +12,15 @@
   {
     "op": "replace",
     "path": "/description",
-    "value": "Canonical emitted JSON for a plan selected by named policy profile, for a changed-path plan whose policy selects a test group or structured scoped coverage, and for the manifest of either. Runtime validation checks the exact profile ID, the changed-path plan's policy features, plan and manifest binding, and policy replay."
+    "value": "Canonical emitted JSON for a plan selected by named policy profile, for a changed-path plan whose policy selects a test group, and for the manifest of either. Runtime validation checks the exact profile ID, that a changed-path plan's policy selects a test group, plan and manifest binding, and policy replay."
   },
   {
-    "op": "replace",
-    "path": "/$defs/CoverageExecution/properties/Parallelism",
-    "value": {
-      "oneOf": [
-        {
-          "type": "integer"
-        },
-        {
-          "type": "object",
-          "properties": {
-            "Limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 32
-            },
-            "ExclusiveTestProjects": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 32,
-              "uniqueItems": true,
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 512
-              },
-              "description": "Exact repository-relative project paths from CoverageScope. Runtime validation also checks case-insensitive uniqueness and scope membership."
-            }
-          },
-          "required": [
-            "Limit",
-            "ExclusiveTestProjects"
-          ],
-          "additionalProperties": false
-        }
-      ]
-    }
+    "op": "remove",
+    "path": "/$defs/CoverageExecution/properties/Parallelism/minimum"
+  },
+  {
+    "op": "remove",
+    "path": "/$defs/CoverageExecution/properties/Parallelism/maximum"
   },
   {
     "op": "remove",
@@ -87,30 +57,6 @@
                 "managed",
                 "full"
               ]
-            }
-          }
-        }
-      },
-      {
-        "if": {
-          "properties": {
-            "Kind": {
-              "const": "coverage"
-            }
-          },
-          "required": [
-            "Kind",
-            "CoverageScope"
-          ]
-        },
-        "else": {
-          "properties": {
-            "CoverageExecution": {
-              "properties": {
-                "Parallelism": {
-                  "type": "integer"
-                }
-              }
             }
           }
         }

@@ -249,7 +249,7 @@ public sealed class CoverageArtifactMetadataDurabilityTests
 - **Group ID.** 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` (`ASEVD167`). The same ID may be used in several projects; each entry is checked on its own.
 - **One selection per entry.** `filter` is either a string or the group object. An object with any other property, or with both, does not load (`ASEVD205`). A policy built in code with both `Filter` and `Group` set is rejected with `ASEVD166`. To combine a group with other terms, write the whole selection as a filter string, for example `TestGroup=lifecycle-cli|FullyQualifiedName~Shared`.
 - **Membership.** A test joins a group only by carrying the trait. `explain` starts no process and does not check membership; the run does, with the same `EmptyDiscovery` and `BelowMinimum` reasons as a filter. Set `minimumTests` so that a trait removed by mistake fails the run.
-- **Contract version.** A policy that selects a group in any profile plans as Evidence contract 1.2, whether the plan is selected by changed paths or by `--profile`. See [mixed versions](#test-groups-and-mixed-versions).
+- **Contract version.** A group in any profile requires contract 1.2 for both changed paths and `--profile`. A [structured schedule](#isolating-scoped-projects) takes precedence and requires 1.3. See [mixed versions](#test-groups-and-mixed-versions).
 
 **When to use a group, and when a filter.** Use a group when the set is a list of classes that someone chose, so the choice lives beside the tests and a rename does not break it. Keep a filter when new tests should join by name, such as `FullyQualifiedName~CoverageFanIn`, because a new class in that family would not carry the trait. In this repository the [test hosts guide](../../guides/test-sharding.md#test-groups-are-a-separate-label) explains how groups sit beside test hosts.
 
@@ -388,7 +388,7 @@ A [group entry](#selecting-a-test-group) is written as an object under `filter` 
 
 - Tested on 2026-12-15 with released CLI 0.2.0-preview.15 against a run made by a CLI that knows groups: `explain` on the group policy fails with `ASEVD205`, and `verify` on the run's manifest fails with `ASEVD209` because it cannot read the plan. Both exit nonzero.
 - An earlier test on 2026-12-12 showed that the same release ignores a plain `"group"` property beside `path`, which is why that shape is not used.
-- A plan that selects a group but is labelled 1.0 or 1.1, and a changed-path plan labelled 1.2 whose policy uses neither a group nor [scoped project isolation](#isolating-scoped-projects), are both rejected when read.
+- The reader rejects a group labelled 1.0 or 1.1 and a changed-path plan labelled 1.2 without a group. A [structured schedule](#isolating-scoped-projects) anywhere in the policy requires 1.3.
 
 **Rollout order:** upgrade every CLI that runs `explain`, `run` or `verify`, and every prepared host, then add a group entry to a shared policy. **Rollback:** replace the group object with the filter string `TestGroup=<id>` first, then downgrade. The filter string selects the same tests but gives a different `PlanDigest` and no `group` or `selectionSha256` in the receipt.
 
@@ -468,7 +468,7 @@ To run a test project without overlapping other projects in the same scoped run,
 - Exclusive projects run one at a time before ordinary work. Both groups retain scope order. [Test hosts](../../guides/test-sharding.md#hosts-under-coverage-run) of an isolated project may overlap each other. Ordinary processes share the limit. The run merges all projects once and evaluates the same scoped gate and receipt.
 - The CLI rejects malformed schedules, extra fields inside the object and `coverageExecution.exclusiveTestProjects` as a sibling with `ASEVD205`. See [planner diagnostics](../ForgeTrust.AppSurface.Evidence.Planner/README.md#scoped-coverage-diagnostics) for invalid limits (`ASEVD130`) and invalid subsets or applicability (`ASEVD168`).
 
-Upgrade all readers and verifiers before writing the object. An integer-only reader rejects it at policy read time. Structured schedules require [contract 1.2](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation) even in an unselected profile. For rollback, set `parallelism` to the integer `1` and regenerate evidence. This preserves isolation while serializing ordinary work. Whole-solution coverage continues to use integer parallelism.
+Upgrade the CLI, prepared hosts and all verifiers before writing the object. An integer-only reader rejects it at policy read time. Structured schedules require [contract 1.3](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation) even in an unselected profile. For rollback, set `parallelism` to the integer `1` and regenerate evidence. This preserves isolation while serializing ordinary work. Whole-solution coverage continues to use integer parallelism.
 
 ### How a scoped run is scored
 

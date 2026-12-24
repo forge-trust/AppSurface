@@ -48,7 +48,7 @@ public sealed record EvidenceCoverageExecutionOptions(
     /// For scoped coverage, specify one or more exact repository-relative paths from
     /// <see cref="EvidenceCoverageScope.Projects"/>, unique ignoring case. These augment automatic isolation.
     /// The list is encoded inside <c>parallelism</c> alongside <c>limit</c> so integer-only readers reject it.
-    /// A non-null list requires contract 1.2. Its order affects identity, while scope order determines scheduling
+    /// A non-null list requires contract 1.3. Its order affects identity, while scope order determines scheduling
     /// within the exclusive and ordinary groups.
     /// </remarks>
     public IReadOnlyList<string>? ExclusiveTestProjects { get; init; }
