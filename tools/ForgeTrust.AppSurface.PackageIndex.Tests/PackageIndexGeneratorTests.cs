@@ -2296,6 +2296,7 @@ public sealed class PackageIndexGeneratorTests : IDisposable
         var retainedPaths = Value(retention, "path").Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(path => Path.GetFullPath(Expand(path))).ToArray();
         Assert.Contains(request.ReportPath, retainedPaths);
+        Assert.Contains(TestPathUtils.PathUnder(smokeDirectory, "durable-template-public-replay.json"), retainedPaths);
         Assert.Contains(proof.ReceiptPath, retainedPaths);
         Assert.Contains(proof.ReceiptPath + ".carrier.json", retainedPaths);
 

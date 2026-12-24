@@ -461,3 +461,25 @@ sets a 70-minute timeout so the 25-minute environment wait still leaves up to
 45 minutes for active smoke install work. The
 smoke step fails if the installed command exits non-zero or if help output does
 not identify the command users are expected to type.
+
+### Recover a published prerelease
+
+Check the original [prerelease workflow](./workflows/nuget-prerelease-publish.yml) and its publication
+ledger first. After a successful push, **never rerun the publishing job to repair smoke**. Retry only
+`smoke-install` for transient failures. Inspect the phase in its log and the
+`durable-template-public-replay.json` receipt when the consumer proof started.
+
+If the tagged verifier itself is defective, merge its repair and use the
+[release recovery option](../tools/ForgeTrust.AppSurface.Release/README.md#recover-a-prerelease-smoke-failure)
+while the original artifacts are retained. In [Release Publish](./workflows/release-publish.yml) select
+`main`, specify the original version and annotated tag, leave the base at `main`, disable recommended
+promotion and set `recover-prerelease-run` to the original run ID. This dispatch publishes the verified
+docs and GitHub prerelease on success. It has no NuGet push step.
+
+Recovery accepts only attempt one of a protected tag push with a successful NuGet publish step and
+no other unsuccessful job besides the failed public smoke check. Keep the publication-start receipt,
+producer bundle and candidate proof intact. Missing evidence or a failed replay stops publication.
+The validation job retains the smoke report and available receipts in
+`prerelease-smoke-recovery-<run>-<attempt>`. Confirm the [Pages catalog and exact tree](../guides/version-switching.md)
+after deployment. A [main build](../CONTRIBUTING.md#documentation-publishing-and-recovery) exported before
+the GitHub release became public may still carry an older catalog.
