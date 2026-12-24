@@ -171,8 +171,8 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
 
     /// <summary>
     /// Routes every changed path to the selected scope with the shorter <see cref="NestedTimeoutSeconds"/>.
-    /// The nested CLI accepts a single concurrency limit for its explicit project list, so a route that
-    /// includes an exclusive project stays serial. Other routes can use both slots after the build.
+    /// The nested CLI runs the matching exclusive projects alone, then uses the configured concurrency
+    /// for the remaining projects. Match by filename against the repository list and preserve scope order.
     /// </summary>
     /// <param name="producer">The selected scoped declaration.</param>
     /// <param name="root">Checkout containing the repository's exclusive project list.</param>
@@ -182,11 +182,14 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var projects = producer.CoverageScope!.Projects;
         var exclusive = File.ReadLines(PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var matches = projects.Where(project => exclusive.Contains(Path.GetFileName(project))).ToArray();
         var nested = producer with
         {
             TimeoutSeconds = NestedTimeoutSeconds,
-            CoverageExecution = new(Parallelism: projects.Any(project => exclusive.Contains(Path.GetFileName(project)))
-                ? 1 : RepositoryCheckSettings.CoverageParallelism),
+            CoverageExecution = new(Parallelism: RepositoryCheckSettings.CoverageParallelism)
+            {
+                ExclusiveTestProjects = matches.Length == 0 ? null : matches,
+            },
         };
         var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [nested],
             [new(producer.Id + "-0", "repository-change",

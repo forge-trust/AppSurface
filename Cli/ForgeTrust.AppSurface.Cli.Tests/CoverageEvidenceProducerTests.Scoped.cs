@@ -9,8 +9,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Scoped patch coverage branch of the built-in coverage producer, against a two-assembly fixture.</summary>
 /// <remarks>
-/// The fixture declares one test project that references only <c>Alpha</c>. The fake report generator writes the merged
-/// Cobertura report each case needs, so the tests drive the real run, gate, reader and classifier without a build.
+/// The fixture declares test projects and a fake merged Cobertura report. The tests drive the real run, gate, reader
+/// and classifier without a build, including controlled scheduling at the process boundary.
 /// </remarks>
 public sealed partial class CoverageEvidenceProducerTests
 {
@@ -275,6 +275,337 @@ public sealed partial class CoverageEvidenceProducerTests
         Assert.Empty(result.SatisfiedAssertionIds);
     }
 
+    private static readonly string[] SchedulingProjects =
+    [
+        "tests/one/One.Tests.csproj",
+        "tests/exclusive/Exclusive.Tests.csproj",
+        "tests/two/Two.Tests.csproj",
+        "tests/three/Three.Tests.csproj",
+    ];
+
+    [Fact]
+    public async Task Scoped_ShouldRunTheExclusiveProjectAloneAndUseTwoOrdinarySlotsBeforeMergingOnce()
+    {
+        var projects = SchedulingProjects;
+        var runner = new ScopedBarrierRunner(projects);
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered, runner: runner, projects: projects,
+            execution: new EvidenceCoverageExecutionOptions(Parallelism: 2) { ExclusiveTestProjects = [projects[1]] });
+        using var cancellation = new CancellationTokenSource();
+        var run = fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), cancellationToken: cancellation.Token);
+        try
+        {
+            await runner.WaitForStartAsync(projects[1]);
+            runner.AssertStartedOnly(projects[1]);
+            runner.Release(projects[1]);
+            await Task.WhenAll(runner.WaitForStartAsync(projects[0]), runner.WaitForStartAsync(projects[2]));
+            runner.AssertStartedOnly(projects[1], projects[0], projects[2]);
+            runner.Release(projects[0]);
+            await runner.WaitForStartAsync(projects[3]);
+            runner.Release(projects[2]);
+            runner.Release(projects[3]);
+
+            var result = await run.WaitAsync(ScopedBarrierRunner.DeadlockGuard);
+            AssertScopedPass(fixture, result, projects.Length);
+            runner.AssertSchedule([projects[1]], expectedOrdinaryPeak: 2);
+        }
+        finally
+        {
+            await runner.CancelAndDrainAsync(cancellation, run);
+        }
+    }
+
+    [Theory]
+    [InlineData("multiple")]
+    [InlineData("all")]
+    [InlineData("none")]
+    [InlineData("one")]
+    public async Task Scoped_ShouldHonorExclusiveSelectionsInScopeOrder(string selection)
+    {
+        var projects = selection == "one" ? new[] { SchedulingProjects[0] } : SchedulingProjects;
+        string[] exclusive = selection switch
+        {
+            "multiple" => [projects[3], projects[1]],
+            "all" => projects,
+            "one" => projects,
+            _ => [],
+        };
+        var execution = new EvidenceCoverageExecutionOptions(Parallelism: 2)
+        {
+            ExclusiveTestProjects = exclusive.Length == 0 ? null : exclusive,
+        };
+        var runner = new ScopedBarrierRunner(projects);
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered, runner: runner, projects: projects,
+            execution: execution);
+        using var cancellation = new CancellationTokenSource();
+        var run = fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), cancellationToken: cancellation.Token);
+        try
+        {
+            await runner.ReleaseInScheduleOrderAsync(projects, exclusive);
+            var result = await run.WaitAsync(ScopedBarrierRunner.DeadlockGuard);
+            AssertScopedPass(fixture, result, projects.Length);
+            runner.AssertSchedule(exclusive, expectedOrdinaryPeak: Math.Min(2, projects.Length - exclusive.Length));
+        }
+        finally
+        {
+            await runner.CancelAndDrainAsync(cancellation, run);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Scoped_ShouldStopHeldProjectsWithoutPassingOnCancellationOrDeadline(bool expireDeadline)
+    {
+        var projects = SchedulingProjects;
+        var runner = new ScopedBarrierRunner(projects);
+        var clock = new DeadlineTimeProvider(TimeSpan.FromSeconds(60));
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered, runner: runner, projects: projects,
+            clock: clock, execution: new EvidenceCoverageExecutionOptions(Parallelism: 2) { ExclusiveTestProjects = [projects[1]] });
+        using var cancellation = new CancellationTokenSource();
+        var run = fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), cancellationToken: cancellation.Token);
+        try
+        {
+            await runner.WaitForStartAsync(projects[1]);
+            if (expireDeadline)
+            {
+                clock.Expire();
+                var result = await run.WaitAsync(ScopedBarrierRunner.DeadlockGuard);
+                Assert.Equal(EvidenceProducerOutcome.TimedOut, result.Outcome);
+                Assert.Empty(result.SatisfiedAssertionIds);
+                using var receipt = fixture.ReadReceipt();
+                Assert.Equal("DeadlineExceeded", receipt.RootElement.GetProperty("reason").GetString());
+                runner.AssertStartedOnly(projects[1]);
+            }
+            else
+            {
+                runner.Release(projects[1]);
+                await Task.WhenAll(runner.WaitForStartAsync(projects[0]), runner.WaitForStartAsync(projects[2]));
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(ScopedBarrierRunner.DeadlockGuard));
+                Assert.False(File.Exists(fixture.ReceiptPath));
+            }
+
+            Assert.Equal(0, fixture.Merger.Count);
+        }
+        finally
+        {
+            await runner.CancelAndDrainAsync(cancellation, run);
+        }
+    }
+
+    [Fact]
+    public async Task Scoped_ShouldWithholdAPassingReceiptWhenAnExclusiveProjectFails()
+    {
+        var projects = SchedulingProjects;
+        var runner = new ScopedBarrierRunner(projects) { FailingProject = projects[1] };
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered, runner: runner, projects: projects,
+            execution: new EvidenceCoverageExecutionOptions(Parallelism: 2) { ExclusiveTestProjects = [projects[1]] });
+        using var cancellation = new CancellationTokenSource();
+        var run = fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1), cancellationToken: cancellation.Token);
+        try
+        {
+            await runner.WaitForStartAsync(projects[1]);
+            runner.Release(projects[1]);
+            // A nonzero test exit can leave the scheduler running the remaining projects.
+            runner.ReleaseAll();
+            var result = await run.WaitAsync(ScopedBarrierRunner.DeadlockGuard);
+            Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
+            Assert.Empty(result.SatisfiedAssertionIds);
+            using var receipt = fixture.ReadReceipt();
+            Assert.Equal("RunFailed", receipt.RootElement.GetProperty("reason").GetString());
+        }
+        finally
+        {
+            await runner.CancelAndDrainAsync(cancellation, run);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScopedScheduler_ShouldClassifyFromRepositoryRootEvenWhenInvokedInAnIntegrationDirectory(bool nested)
+    {
+        string[] projects =
+        [
+            "tests/IntegrationTestsExtra/Near.Tests.csproj",
+            "IntegrationTests/First.Tests.csproj",
+            "tests/IntegrationTests/Foo.Tests.csproj",
+            "tests/Suffix.IntegrationTests.csproj",
+            "tests/browser/Browser.Tests.csproj",
+            "tests/one/Shared.Tests.csproj",
+            "tests/two/Shared.Tests.csproj",
+        ];
+        string[] exclusive = [projects[1], projects[2], projects[3], projects[4], projects[5]];
+        var runner = new ScopedBarrierRunner(projects);
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered, runner: runner, projects: projects);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(fixture.Root, projects[4]),
+            "<Project><PackageReference Include=\"Microsoft.Playwright\" /></Project>");
+
+        // The existing request working-directory option models a nested invocation without changing the process cwd.
+        var output = TestPathUtils.PathUnder(fixture.Root, "scheduler-output");
+        var request = CoverageEvidenceProducer.CreateRunRequest(fixture.Solution, output,
+            new CoverageEvidenceRunSettings(new(Parallelism: 2))) with
+        {
+            TestProjects = projects.Select(project => TestPathUtils.PathUnder(fixture.Root, project)).ToArray(),
+            ExclusiveTestProjects = [TestPathUtils.PathUnder(fixture.Root, projects[5])],
+            WorkingDirectory = nested ? TestPathUtils.PathUnder(fixture.Root, "tests", "IntegrationTests") : fixture.Root,
+            ScopedRepositoryRoot = fixture.Root,
+            OutputDirectory = output,
+        };
+        var workflow = new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(runner, fixture.Merger, TimeProvider.System));
+        var gate = new CoverageGateRequest(TestPathUtils.PathUnder(output, "coverage.cobertura.xml"), output, 0, 0);
+        using var cancellation = new CancellationTokenSource();
+        var run = workflow.RunAndGateAsync(request, gate, CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null), cancellation.Token);
+        try
+        {
+            await runner.ReleaseInScheduleOrderAsync(projects, exclusive);
+            var result = await run.WaitAsync(ScopedBarrierRunner.DeadlockGuard);
+            Assert.True(result.Run.Success);
+            Assert.Equal(1, fixture.Merger.Count);
+            Assert.Equal(projects.Length, fixture.Merger.Inputs.Count);
+            runner.AssertSchedule(exclusive, expectedOrdinaryPeak: 2);
+        }
+        finally
+        {
+            await runner.CancelAndDrainAsync(cancellation, run);
+        }
+    }
+
+    private static void AssertScopedPass(ScopedFixture fixture, EvidenceProducerResult result,
+        int projectCount)
+    {
+        Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+        Assert.Equal(new[] { EvidenceScopedCoverageContract.AssertionId }, result.SatisfiedAssertionIds);
+        Assert.Equal(ScopedCoverageReceipt.ReceiptRelativePath, Assert.Single(result.Artifacts!).RelativePath);
+        Assert.Equal(1, fixture.Merger.Count);
+        Assert.Equal(projectCount, fixture.Merger.Inputs.Count);
+        Assert.Equal(projectCount, fixture.Merger.Inputs.Distinct(StringComparer.Ordinal).Count());
+        Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ScopedProducerId, "coverage.cobertura.xml")));
+        using var receipt = fixture.ReadReceipt();
+        Assert.Equal("Complete", receipt.RootElement.GetProperty("reason").GetString());
+    }
+
+    /// <summary>Observes the real scheduler at the process boundary and holds each test until explicitly released.</summary>
+    private sealed class ScopedBarrierRunner(IReadOnlyList<string> projects) : ScopedTestRunner(0)
+    {
+        internal static readonly TimeSpan DeadlockGuard = TimeSpan.FromSeconds(30);
+
+        private sealed class Barrier
+        {
+            internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private sealed record Start(string Project, string[] ActiveBefore);
+
+        private readonly Dictionary<string, Barrier> _barriers = projects.ToDictionary(
+            static project => project, static _ => new Barrier(), StringComparer.Ordinal);
+        private readonly object _sync = new();
+        private readonly HashSet<string> _active = new(StringComparer.Ordinal);
+        private readonly List<Start> _starts = [];
+        private Dictionary<string, string> _projectByPath = new(StringComparer.Ordinal);
+
+        internal string? FailingProject { get; init; }
+
+        internal void BindRoot(string root) =>
+            _projectByPath = projects.ToDictionary(project => TestPathUtils.PathUnder(root, project), static project => project,
+                StringComparer.Ordinal);
+
+        internal Task WaitForStartAsync(string project) => _barriers[project].Started.Task.WaitAsync(DeadlockGuard);
+
+        internal void Release(string project) => _barriers[project].Released.TrySetResult();
+
+        internal void ReleaseAll()
+        {
+            foreach (var barrier in _barriers.Values) barrier.Released.TrySetResult();
+        }
+
+        /// <summary>Unblocks every test and waits for the cancelled run before disposing the fixture.</summary>
+        internal async Task CancelAndDrainAsync(CancellationTokenSource cancellation, Task run)
+        {
+            cancellation.Cancel();
+            ReleaseAll();
+            try
+            {
+                await run.WaitAsync(DeadlockGuard);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                // The run observed cancellation while the fixture was releasing its barriers.
+            }
+        }
+
+        internal void AssertStartedOnly(params string[] expected)
+        {
+            lock (_sync)
+            {
+                Assert.Equal(expected.Order(StringComparer.Ordinal), _starts.Select(start => start.Project).Order(StringComparer.Ordinal));
+            }
+        }
+
+        internal async Task ReleaseInScheduleOrderAsync(IReadOnlyList<string> scope, IReadOnlyList<string> exclusive)
+        {
+            var exclusiveSet = exclusive.ToHashSet(StringComparer.Ordinal);
+            foreach (var project in scope.Where(exclusiveSet.Contains))
+            {
+                await WaitForStartAsync(project);
+                Release(project);
+            }
+
+            foreach (var batch in scope.Where(project => !exclusiveSet.Contains(project)).Chunk(2))
+            {
+                await Task.WhenAll(batch.Select(WaitForStartAsync));
+                foreach (var project in batch) Release(project);
+            }
+        }
+
+        internal void AssertSchedule(IReadOnlyList<string> exclusive, int expectedOrdinaryPeak)
+        {
+            lock (_sync)
+            {
+                Assert.Empty(_active);
+                Assert.Equal(projects.Order(StringComparer.Ordinal), _starts.Select(start => start.Project).Order(StringComparer.Ordinal));
+                var exclusiveSet = exclusive.ToHashSet(StringComparer.Ordinal);
+                Assert.Equal(projects.Where(exclusiveSet.Contains), _starts.Where(start => exclusiveSet.Contains(start.Project)).Select(start => start.Project));
+                foreach (var start in _starts)
+                {
+                    if (exclusiveSet.Contains(start.Project)) Assert.Empty(start.ActiveBefore);
+                    else Assert.DoesNotContain(start.ActiveBefore, exclusiveSet.Contains);
+                }
+
+                var ordinaryPeak = _starts.Where(start => !exclusiveSet.Contains(start.Project))
+                    .Select(start => start.ActiveBefore.Length + 1).DefaultIfEmpty(0).Max();
+                Assert.Equal(expectedOrdinaryPeak, ordinaryPeak);
+            }
+        }
+
+        protected override async Task<CoverageRunProcessResult> RunTestAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
+        {
+            var project = _projectByPath[request.Arguments[1]];
+            var barrier = _barriers[project];
+            lock (_sync)
+            {
+                _starts.Add(new Start(project, [.. _active]));
+                Assert.True(_active.Add(project));
+                barrier.Started.TrySetResult();
+            }
+
+            try
+            {
+                await barrier.Released.Task.WaitAsync(cancellationToken);
+                var result = await base.RunTestAsync(request, cancellationToken);
+                return project == FailingProject ? new CoverageRunProcessResult(1, "test failed") : result;
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _active.Remove(project);
+                }
+            }
+        }
+    }
+
     /// <summary>Creates a producer whose fake run reports <paramref name="mergedCobertura"/> as the merged report.</summary>
     internal static CoverageEvidenceProducer CreateScopedProducer(string mergedCobertura, int testExitCode = 0) => new(
         new CoverageEvidenceExecutionWorkflow(
@@ -315,21 +646,24 @@ public sealed partial class CoverageEvidenceProducerTests
     {
         private readonly TestDirectory _directory;
 
-        private ScopedFixture(TestDirectory directory, CoverageEvidenceProducer producer, ScopedTestRunner runner, int timeoutSeconds)
+        private ScopedFixture(TestDirectory directory, CoverageEvidenceProducer producer, ScopedTestRunner runner, FixedReportGenerator merger, int timeoutSeconds,
+            IReadOnlyList<string> projects, EvidenceCoverageExecutionOptions? execution)
         {
             _directory = directory;
             Producer = producer;
             Runner = runner;
+            Merger = merger;
             Declaration = EvidenceScopedCoveragePlannerTests.CreateProducer() with
             {
                 Id = ScopedProducerId,
                 TimeoutSeconds = timeoutSeconds,
                 CoverageScope = new EvidenceCoverageScope(
-                    [ScopedProject],
+                    projects,
                     [new EvidenceCoverageScopeSource("src/Alpha/**", "Alpha"), new EvidenceCoverageScopeSource("src/Beta/**", "Beta")],
                     MinPatchLinePercent: 80,
                     PatchLineMode: "measurable",
                     TolerancePercent: 0),
+                CoverageExecution = execution,
             };
         }
 
@@ -347,6 +681,8 @@ public sealed partial class CoverageEvidenceProducerTests
 
         public ScopedTestRunner Runner { get; }
 
+        public FixedReportGenerator Merger { get; }
+
         public EvidenceProducerDeclaration Declaration { get; }
 
         public static async Task<ScopedFixture> CreateAsync(
@@ -354,19 +690,32 @@ public sealed partial class CoverageEvidenceProducerTests
             int testExitCode = 0,
             ICoverageRunProcessRunner? runner = null,
             TimeProvider? clock = null,
-            int timeoutSeconds = 60)
+            int timeoutSeconds = 60,
+            IReadOnlyList<string>? projects = null,
+            EvidenceCoverageExecutionOptions? execution = null)
         {
             var directory = TestDirectory.Create();
             await File.WriteAllTextAsync(TestPathUtils.PathUnder(directory.Path, "sample.slnx"), "{}");
-            var project = TestPathUtils.PathUnder(directory.Path, ScopedProject);
-            Directory.CreateDirectory(Path.GetDirectoryName(project)!);
-            await File.WriteAllTextAsync(project, "<Project />");
-            var testRunner = new ScopedTestRunner(testExitCode);
+            projects ??= [ScopedProject];
+            foreach (var relativeProject in projects)
+            {
+                var project = TestPathUtils.PathUnder(directory.Path, relativeProject);
+                Directory.CreateDirectory(Path.GetDirectoryName(project)!);
+                await File.WriteAllTextAsync(project, "<Project />");
+            }
+
+            if (runner is ScopedBarrierRunner barriers)
+            {
+                barriers.BindRoot(directory.Path);
+            }
+
+            var testRunner = runner as ScopedTestRunner ?? new ScopedTestRunner(testExitCode);
+            var merger = new FixedReportGenerator(mergedCobertura);
             var producer = new CoverageEvidenceProducer(
                 new CoverageEvidenceExecutionWorkflow(
-                    new CoverageRunWorkflow(runner ?? testRunner, new FixedReportGenerator(mergedCobertura), TimeProvider.System)),
+                    new CoverageRunWorkflow(runner ?? testRunner, merger, TimeProvider.System)),
                 clock);
-            return new ScopedFixture(directory, producer, testRunner, timeoutSeconds);
+            return new ScopedFixture(directory, producer, testRunner, merger, timeoutSeconds, projects, execution);
         }
 
         public async Task<EvidenceProducerResult> RunAsync(
@@ -394,39 +743,60 @@ public sealed partial class CoverageEvidenceProducerTests
         public void Dispose() => _directory.Dispose();
     }
 
-    private sealed class ScopedTestRunner(int testExitCode) : ICoverageRunProcessRunner
+    private class ScopedTestRunner(int testExitCode) : ICoverageRunProcessRunner
     {
         public List<IReadOnlyList<string>> TestArguments { get; } = [];
 
         public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
         {
-            request.Lease.Complete();
-            switch (request.Arguments.FirstOrDefault())
+            try
             {
-                case "msbuild":
-                    return CoverageCapabilityFixture.Evaluate(request);
-                case "test":
-                    TestArguments.Add(request.Arguments);
-                    var resultsIndex = request.Arguments.ToList().FindIndex(static argument => argument == "--results-directory");
-                    var collector = TestPathUtils.PathUnder(request.Arguments[resultsIndex + 1], "collector");
-                    Directory.CreateDirectory(collector);
-                    await File.WriteAllTextAsync(TestPathUtils.PathUnder(collector, "coverage.cobertura.xml"), "<coverage line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>", cancellationToken);
-                    if (request.OutputFile is not null)
-                    {
-                        await File.WriteAllTextAsync(request.OutputFile, "coverage test output", cancellationToken);
-                    }
-
-                    return new CoverageRunProcessResult(testExitCode, "coverage test output");
-                default:
-                    return new CoverageRunProcessResult(0, "build output");
+                return request.Arguments.FirstOrDefault() switch
+                {
+                    "msbuild" => CoverageCapabilityFixture.Evaluate(request),
+                    "test" => await RunTestAsync(request, cancellationToken),
+                    _ => new CoverageRunProcessResult(0, "build output"),
+                };
             }
+            finally
+            {
+                request.Lease.Complete();
+            }
+        }
+
+        protected virtual async Task<CoverageRunProcessResult> RunTestAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
+        {
+            lock (TestArguments)
+            {
+                TestArguments.Add(request.Arguments);
+            }
+
+            var resultsIndex = request.Arguments.ToList().FindIndex(static argument => argument == "--results-directory");
+            var collector = TestPathUtils.PathUnder(request.Arguments[resultsIndex + 1], "collector");
+            Directory.CreateDirectory(collector);
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(collector, "coverage.cobertura.xml"),
+                "<coverage line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>", cancellationToken);
+            if (request.OutputFile is not null)
+            {
+                await File.WriteAllTextAsync(request.OutputFile, "coverage test output", cancellationToken);
+            }
+
+            return new CoverageRunProcessResult(testExitCode, "coverage test output");
         }
     }
 
     private sealed class FixedReportGenerator(string cobertura) : ICoverageRunReportGenerator
     {
+        private int _count;
+
+        internal int Count => Volatile.Read(ref _count);
+        internal IReadOnlyList<string> Inputs { get; private set; } = [];
+
         public async Task<CoverageRunMergeResult> MergeAsync(IReadOnlyList<string> coverageFiles, string outputDirectory, CancellationToken cancellationToken)
         {
+            Interlocked.Increment(ref _count);
+            Inputs = coverageFiles.ToArray();
+            Assert.All(Inputs, path => Assert.True(File.Exists(path)));
             Directory.CreateDirectory(outputDirectory);
             var coberturaPath = TestPathUtils.PathUnder(outputDirectory, "Cobertura.xml");
             var summaryPath = TestPathUtils.PathUnder(outputDirectory, "Summary.txt");

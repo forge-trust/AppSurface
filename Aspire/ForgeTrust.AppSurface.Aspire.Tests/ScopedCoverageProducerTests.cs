@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
@@ -82,26 +83,136 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     public void Constructor_RejectsMissingSettings() =>
         Assert.Throws<ArgumentNullException>(() => new ScopedCoverageProducer(ProducerId, null!));
 
-    [Theory]
-    [InlineData("Independent.Tests.csproj", 2)]
-    [InlineData("EXCLUSIVE.Tests.csproj", 1)]
-    public void NestedPolicy_PreservesScopeAndGatesWhileBoundingConcurrencyAndTime(string secondProject, int parallelism)
+    private static EvidenceProducerDeclaration ReadCheckedInRoute(string root, string id)
+    {
+        var policyPath = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
+        var policy = EvidenceCanonicalJson.Deserialize<EvidencePolicy>(File.ReadAllBytes(policyPath));
+        var profile = Assert.Single(policy.Profiles, profile => profile.Id == id);
+        return Assert.Single(profile.Producers, producer => producer.Id == id);
+    }
+
+    [Fact]
+    public void NestedPolicy_UsesTheCheckedInExclusiveListForDurableTesting()
+    {
+        var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var outer = ReadCheckedInRoute(root, "scoped-durable-testing");
+
+        var policy = ScopedCoverageProducer.NestedPolicy(outer, root);
+        var nested = Assert.Single(Assert.Single(policy.Profiles).Producers);
+        var execution = Assert.IsType<EvidenceCoverageExecutionOptions>(nested.CoverageExecution);
+        Assert.Equal(2, execution.Parallelism);
+        Assert.Equal(["Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj"],
+            execution.ExclusiveTestProjects);
+    }
+
+    [Fact]
+    public void NestedPolicy_IsolatesOnlyTheExplicitlyListedProjectInTheCheckedInConfigRoute()
+    {
+        const string id = "scoped-config-testing";
+        const string configTests = "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj";
+        var outer = ReadCheckedInRoute(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), id);
+        var scope = Assert.IsType<EvidenceCoverageScope>(outer.CoverageScope);
+
+        Assert.Equal(
+        [
+            "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests/ForgeTrust.AppSurface.Config.GoogleSecretManager.Tests.csproj",
+            "Config/ForgeTrust.AppSurface.Config.LocalSecrets.Tests/ForgeTrust.AppSurface.Config.LocalSecrets.Tests.csproj",
+            "Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj",
+            configTests,
+        ], scope.Projects);
+        Assert.Equal([new EvidenceCoverageScopeSource("Config/ForgeTrust.AppSurface.Config.Testing/**", "ForgeTrust.AppSurface.Config.Testing")], scope.Sources);
+        Assert.Equal(95, scope.MinPatchLinePercent);
+        Assert.Equal(85, scope.MinPatchBranchPercent);
+        Assert.Equal("codecov", scope.PatchLineMode);
+        Assert.Equal(0.5m, scope.TolerancePercent);
+        Assert.Equal([EvidenceScopedCoverageContract.AssertionId], outer.AssertionIds);
+        Assert.Equal(EvidenceDigest.CanonicalSha256(ScopedCoverageProducer.Declaration(id, scope)), EvidenceDigest.CanonicalSha256(outer));
+
+        // Exercise explicit isolation independently of which projects need it in the live repository.
+        File.WriteAllText(TestPathUtils.PathUnder(Repository, "scripts", "coverage-exclusive-projects.txt"),
+            Path.GetFileName(configTests) + "\n");
+        var nestedPolicy = ScopedCoverageProducer.NestedPolicy(outer, Repository);
+        var nested = Assert.Single(Assert.Single(nestedPolicy.Profiles).Producers);
+        var execution = Assert.IsType<EvidenceCoverageExecutionOptions>(nested.CoverageExecution);
+        Assert.Equal(ScopedCoverageProducer.NestedTimeoutSeconds, nested.TimeoutSeconds);
+        Assert.Equal(2, execution.Parallelism);
+        Assert.Equal([configTests], execution.ExclusiveTestProjects);
+        using var json = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(nestedPolicy));
+        var parallelism = json.RootElement.GetProperty("Profiles")[0].GetProperty("Producers")[0]
+            .GetProperty("CoverageExecution").GetProperty("Parallelism");
+        Assert.Equal(2, parallelism.GetProperty("Limit").GetInt32());
+        Assert.Equal(configTests, Assert.Single(parallelism.GetProperty("ExclusiveTestProjects").EnumerateArray()).GetString());
+        Assert.Equal(EvidenceDigest.CanonicalSha256(outer with
+        {
+            TimeoutSeconds = ScopedCoverageProducer.NestedTimeoutSeconds,
+            CoverageExecution = new(Parallelism: 2) { ExclusiveTestProjects = [configTests] }
+        }),
+            EvidenceDigest.CanonicalSha256(nested));
+    }
+
+    [Fact]
+    public void NestedPolicy_MatchesFilenamesIgnoringCaseAndKeepsEveryMatchInScopeOrder()
     {
         var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope with
         {
-            Projects = [.. Scope.Projects, $"Tests/{secondProject}"]
+            Projects = ["Tests/Independent.Tests.csproj", "First/EXCLUSIVE.Tests.csproj", "Second/exclusive.tests.csproj", "Tests/Other.Tests.csproj"],
         });
 
         var policy = ScopedCoverageProducer.NestedPolicy(declaration, Repository);
         var plan = new EvidencePlanner().Resolve(policy, [new NormalizedDiffPath("anything/at/all.cs")]);
 
         var producer = Assert.Single(plan.Profile.Producers);
-        Assert.True(producer.TimeoutSeconds < declaration.TimeoutSeconds);
-        Assert.Equal(EvidenceDigest.CanonicalSha256(declaration with { CoverageExecution = new(Parallelism: parallelism) }),
+        Assert.Equal(ScopedCoverageProducer.NestedTimeoutSeconds, producer.TimeoutSeconds);
+        Assert.Equal(EvidenceDigest.CanonicalSha256(declaration with
+        {
+            CoverageExecution = new(Parallelism: 2)
+            { ExclusiveTestProjects = ["First/EXCLUSIVE.Tests.csproj", "Second/exclusive.tests.csproj"] }
+        }),
             EvidenceDigest.CanonicalSha256(producer with { TimeoutSeconds = declaration.TimeoutSeconds }));
         var obligation = Assert.Single(plan.Profile.Obligations);
         Assert.Equal(EvidenceScopedCoverageContract.AssertionId, obligation.RequiredAssertionId);
         Assert.Equal([ProducerId], obligation.RequiredProducerIds);
+    }
+
+    [Fact]
+    public void NestedPolicy_UsesIntegerParallelismWhenNoProjectsMatch()
+    {
+        var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope);
+        var policy = ScopedCoverageProducer.NestedPolicy(declaration, Repository);
+        var producer = Assert.Single(Assert.Single(policy.Profiles).Producers);
+
+        var execution = Assert.IsType<EvidenceCoverageExecutionOptions>(producer.CoverageExecution);
+        Assert.Equal(2, execution.Parallelism);
+        Assert.Null(execution.ExclusiveTestProjects);
+        using var json = JsonDocument.Parse(EvidenceCanonicalJson.Serialize(policy));
+        var parallelism = json.RootElement.GetProperty("Profiles")[0].GetProperty("Producers")[0]
+            .GetProperty("CoverageExecution").GetProperty("Parallelism");
+        Assert.Equal(2, parallelism.GetInt32());
+    }
+
+    [Fact]
+    public void NestedPolicy_EmitsEveryMatchWhenAllProjectsAreExclusive()
+    {
+        File.WriteAllText(TestPathUtils.PathUnder(Repository, "scripts", "coverage-exclusive-projects.txt"),
+            "Second.Tests.csproj\nFirst.Tests.csproj\n");
+        var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope with
+        {
+            Projects = ["Tests/First.Tests.csproj", "Tests/Second.Tests.csproj"],
+        });
+
+        var producer = Assert.Single(Assert.Single(ScopedCoverageProducer.NestedPolicy(declaration, Repository).Profiles).Producers);
+        var execution = Assert.IsType<EvidenceCoverageExecutionOptions>(producer.CoverageExecution);
+        Assert.Equal(2, execution.Parallelism);
+        Assert.Equal(declaration.CoverageScope!.Projects, execution.ExclusiveTestProjects);
+    }
+
+    [Fact]
+    public void NestedPolicy_RequiresTheRepositoryExclusiveProjectList()
+    {
+        File.Delete(TestPathUtils.PathUnder(Repository, "scripts", "coverage-exclusive-projects.txt"));
+        var declaration = ScopedCoverageProducer.Declaration(ProducerId, Scope);
+
+        Assert.Throws<FileNotFoundException>(() => ScopedCoverageProducer.NestedPolicy(declaration, Repository));
     }
 
     [Theory]
