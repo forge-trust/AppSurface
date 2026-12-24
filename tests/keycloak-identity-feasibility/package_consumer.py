@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
 from package_worker import SmokeFailure, exercise_worker
@@ -152,11 +153,29 @@ def archive(cache: Path, package: str, version: str) -> Path:
     return cache / package.lower() / version / f'{package.lower()}.{version}.nupkg'
 
 
+def verify_source(package, name: str, version: str, commit: str) -> None:
+    """Match the package identity and Git revision in the same snapshot used to load the worker."""
+    specs = [item for item in package.infolist() if item.filename.lower().endswith('.nuspec')]
+    if len(specs) != 1 or specs[0].filename != name + '.nuspec':
+        raise SmokeFailure('ambiguous package metadata')
+    root = ElementTree.fromstring(package.read(specs[0]))
+    metadata, = root.findall('{*}metadata')
+    repo, = metadata.findall('{*}repository')
+    if ([node.text for node in metadata.findall('{*}id')] != [name]
+            or [node.text for node in metadata.findall('{*}version')] != [version]
+            or repo.get('type') != 'git' or repo.get('commit') != commit
+            or repo.get('url') != 'https://github.com/forge-trust/AppSurface'):
+        raise SmokeFailure('package source identity mismatch')
+
+
 def inspect_pair(cache: Path, args, receipt: dict) -> None:
     """Bind the worker manifest and both host libraries to the exact restored archive snapshots."""
     with open_worker_package_pair(archive(cache, PURE, args.version), archive(cache, ADAPTER, args.version)) as pair:
         if pair.pure_sha256 != args.pure_sha256 or pair.adapter_sha256 != args.adapter_sha256:
             raise SmokeFailure('archive identity mismatch')
+        verify_source(pair.pure_package, PURE, args.version, args.source_commit)
+        verify_source(pair.adapter_package, ADAPTER, args.version, args.source_commit)
+        receipt['sourceCommit'] = args.source_commit
         pure, payload = pair.read_payload()
         verify_dependencies(payload)
         adapter = pair.adapter_package.read(f'lib/net10.0/{ADAPTER}.dll')
@@ -215,6 +234,9 @@ def prepare_consumer(root: Path, name: str, args, pin: bytes, receipt: dict) -> 
             graph = verify_graph(json.loads(assets.read_bytes()), cache, source, name, args.version)
             if stage == 'restore':
                 receipt['packagesSha512'][name] = graph
+                receipt.setdefault('packagesSha256', {})[name] = {
+                    key: digest(archive(cache, *key.split('/')).read_bytes()) for key in graph
+                }
                 if name == HOST:
                     inspect_pair(cache, args, receipt)
                 elif digest(archive(cache, PURE, args.version).read_bytes()) != args.pure_sha256:
@@ -243,6 +265,8 @@ def run(args, receipt: dict) -> None:
         raise SmokeFailure('expected one normalized coordinated version')
     if not all(re.fullmatch('[a-f0-9]{64}', x) for x in (args.pure_sha256, args.adapter_sha256)):
         raise SmokeFailure('expected SHA-256 inputs')
+    if not re.fullmatch('[a-f0-9]{40}', args.source_commit):
+        raise SmokeFailure('expected exact Git commit')
     if not args.nuget_org:
         args.feed = args.feed.resolve(strict=True)
         if not args.feed.is_dir():
@@ -259,6 +283,10 @@ def run(args, receipt: dict) -> None:
             raise SmokeFailure('consumer must be outside the source tree')
         for name in (HOST, WEB):
             prepare_consumer(root, name, args, pin, receipt)
+        for inventory in (receipt['packagesSha256'], receipt['packagesSha512']):
+            if any(inventory[HOST][key] != inventory[WEB][key]
+                   for key in inventory[HOST].keys() & inventory[WEB].keys()):
+                raise SmokeFailure('consumers restored conflicting package identities')
         receipt['stage'] = 'web-configuration-rejection'
         cwd = root / 'runtime'
         cwd.mkdir()
@@ -280,6 +308,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dotnet', type=Path, required=True)
     parser.add_argument('--version', required=True)
+    parser.add_argument('--source-commit', required=True, help='Exact reviewed Git revision in both package manifests')
     parser.add_argument('--pure-sha256', required=True)
     parser.add_argument('--adapter-sha256', required=True)
     parser.add_argument('--evidence', type=Path, required=True)

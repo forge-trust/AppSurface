@@ -30,7 +30,7 @@ FIXTURE_PRIVATE_FIELDS = {
 
 def google_broker(*, issuer="omitted", enabled=True):
     """Independent fixture for the managed broker in the sample and consumer-shaped replay."""
-    return {"providerId": "google", "enabled": enabled, "config": {
+    return {"providerId": "google", "enabled": enabled, "directIssuerState": issuer, "config": {
         "clientId": "synthetic-proof-client", "googleIssuerState": issuer,
         "managedEndpointOverridesSet": {"authorizationUrl": False, "tokenUrl": False,
                                         "userInfoUrl": False, "logoutUrl": False},

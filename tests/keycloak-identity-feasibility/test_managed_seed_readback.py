@@ -67,9 +67,12 @@ class FakeAdminApi:
             return FakeResponse([])
         if path == realm_path + '/identity-provider/instances':
             try:
-                return FakeResponse([next(self.broker_states)])
+                self.listed = next(self.broker_states)
+                return FakeResponse([self.listed])
             except StopIteration:
                 return FakeResponse([])
+        if path == realm_path + '/identity-provider/instances/google':
+            return FakeResponse(next(self.broker_states, self.listed))
         if self.profile_attributes is not None:
             if path == realm_path + '/users?exact=true&username=seeded-user':
                 return FakeResponse([{
