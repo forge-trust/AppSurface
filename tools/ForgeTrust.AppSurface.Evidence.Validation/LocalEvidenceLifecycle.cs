@@ -1,6 +1,7 @@
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Aspire;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -82,7 +83,7 @@ internal sealed class LocalEvidenceLifecycle : IDisposable
 
     private static Stream OpenJournal(string path)
     {
-        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.Read };
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.Read | FileShare.Delete };
         if (!OperatingSystem.IsWindows())
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         return new FileStream(path, options);
@@ -91,13 +92,32 @@ internal sealed class LocalEvidenceLifecycle : IDisposable
     /// <summary>Marks completed disposal. Call only after the workspace lease successfully removed its own tree.</summary>
     internal void MarkRemoved() => _removed = true;
 
+    /// <summary>Retires one journal or cleanup marker while the original file is still open.</summary>
+    /// <param name="path">Absolute per-worktree control file path under a plain directory.</param>
+    /// <param name="original">The invocation's retained file. On Windows it must allow delete sharing.</param>
+    /// <remarks>Use after any marker content checks. The artifact lease verifies the identity during
+    /// cleanup, including after quarantine on Unix. A replacement never authorizes its own removal.</remarks>
+    /// <exception cref="IOException">The control entry is missing, unsafe or no longer belongs to this run.</exception>
+    internal static void RetireControlFile(string path, FileStream original)
+    {
+        using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(Path.GetDirectoryName(path)!,
+            createMissing: false, requirePrivate: false)
+            ?? throw new IOException("The local evidence control directory disappeared.");
+        parent.DeleteArtifactEntry(Path.GetFileName(path), maximumEntries: 1,
+            expectedIdentity: CoverageRunOutputLease.GetArtifactObjectIdentity(original.SafeFileHandle));
+    }
+
     /// <summary>Closes the journal and retires only the current record following confirmed workspace disposal.</summary>
     public void Dispose()
     {
         try
         {
-            _stream.Dispose();
-            if (_removed) File.Delete(_path);
+            try
+            {
+                if (_removed && _stream is FileStream { CanWrite: true } file)
+                    RetireControlFile(_path, file);
+            }
+            finally { _stream.Dispose(); }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {

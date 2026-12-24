@@ -337,7 +337,9 @@ The [per-run journal](./LocalEvidenceLifecycle.cs) lives in the worktree Git met
 `appsurface-local-evidence/evidence-workspace-<id>.jsonl`. Its first record identifies the operation,
 workspace, process ID and start time. Later records track packing, host settlement, publication, disposal
 and retention as applicable. Publication records include a verified archive digest when captured for reuse.
-The validator retires the record after it removes its own workspace. A crash can leave a partial line or an
+The validator retires the record after it removes its own workspace. Journal and cleanup marker removal
+check the identity of the original open file. If a path has been replaced, preserve the replacement and
+inspect the reported control directory before retrying. A crash can leave a partial line or an
 orphan record. A journal, an absent retry marker or a newer ZIP cannot establish that an older run is safe
 to remove. Never replay a partial proof as a passing claim.
 

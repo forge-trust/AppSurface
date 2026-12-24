@@ -289,7 +289,7 @@ internal static class LocalEvidenceOutput
             internal void Remove()
             {
                 Verify();
-                File.Delete(path);
+                LocalEvidenceLifecycle.RetireControlFile(path, stream);
                 Dispose();
             }
 

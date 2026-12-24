@@ -173,6 +173,40 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
     }
 
     [Fact]
+    public void JournalCleanup_PreservesAReplacementAtTheOriginalPath()
+    {
+        Directory.CreateDirectory(Control);
+        var workspace = PathUnder(Scratch, "evidence-workspace-" + Guid.NewGuid().ToString("N"));
+        string path;
+        var moved = PathUnder(Control, "moved");
+        using (var journal = LocalEvidenceLifecycle.Start(Control, workspace, "local"))
+        {
+            path = Assert.Single(Directory.GetFiles(Control, "*.jsonl"));
+            File.Move(path, moved);
+            File.WriteAllText(path, "replacement");
+            journal.MarkRemoved();
+        }
+
+        Assert.Equal("replacement", File.ReadAllText(path));
+        Assert.Contains("started", File.ReadAllText(moved), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ControlFileRetirement_RequiresTheRetainedMarkerAfterVerification()
+    {
+        Directory.CreateDirectory(Control);
+        var pending = PathUnder(Control, "run.pending-cleanup");
+        var moved = PathUnder(Control, "original");
+        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        File.Move(pending, moved);
+        File.WriteAllText(pending, "replacement");
+
+        Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
+        Assert.Equal("replacement", File.ReadAllText(pending));
+        Assert.True(File.Exists(moved));
+    }
+
+    [Fact]
     public void JournalCreationFailure_PreservesTheExistingPath()
     {
         Directory.CreateDirectory(Control);
