@@ -8,6 +8,131 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
 public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
 {
+    private const string PostgresDataVolume = "school-portal-data";
+
+    private static AppSurfaceKeycloakRegistrationSnapshot CreatePostgresSnapshot(string root)
+    {
+        var settings = new AppSurfaceKeycloakOptions
+        {
+            KeycloakPort = FreePort(),
+            WebProofPort = FreePort(),
+            ClientMode = KeycloakClientMode.Confidential,
+            RequireIdentitySeed = true,
+            PersistentVolumeName = VolumeName,
+            SupervisedExecution = new()
+            {
+                RunRoot = TestPathUtils.PathUnder(root, "runs"),
+                LeaseRoot = TestPathUtils.PathUnder(root, "leases"),
+                DockerEndpoint = DockerEndpoint()
+            }
+        };
+        settings.SeededUsers.Clear();
+        return settings.CreateRegistrationSnapshot();
+    }
+
+    private static AppSurfaceKeycloakSupervisedPostgres DeclarePostgres(string payload,
+        IResourceBuilder<ParameterResource> database, IResourceBuilder<ParameterResource> reader) => new()
+        {
+            DatabaseName = "school_portal",
+            DataVolume = AppSurfaceKeycloakPostgresVolume.Create(PostgresDataVolume),
+            DatabasePassword = database,
+            ReaderPassword = reader,
+            Migration = new("migrate", payload, "App.dll", []),
+            IdentitySeed = new("seed-workload", payload, "App.dll", []),
+            SubjectMapping = new("mapping", payload, "App.dll", []),
+            Web = new("web-workload", payload, "App.dll", [])
+        };
+
+    // protects: the registered graph and the database boundary before ownership or credential resolution.
+    // fails_when: a changed mount, a database used as Keycloak storage, or a late registration is accepted.
+    // no_claim: the daemon observations are synthetic and the Aspire host has no DCP executor.
+    [MacOSArm64Theory]
+    [InlineData("changed-keycloak-mount")]
+    [InlineData("postgres-as-keycloak")]
+    [InlineData("removed-explicit-start")]
+    [InlineData("late-registration")]
+    public async Task PostgresRejectsAmbiguousOwnershipBeforeReservingOrResolvingSecrets(string scenario)
+    {
+        using var temp = new TempDirectory();
+        var root = PhysicalTempRoot(temp.Path);
+        var builder = SyntheticAspireHostFixture.CreateBuilder(root);
+        builder.Services.AddSingleton<IHostLifetime>(new RuntimeLifetime(false, false));
+        var snapshot = CreatePostgresSnapshot(root);
+        var resolutions = 0;
+        IResourceBuilder<ParameterResource> Secret(string name) =>
+            builder.AddParameter(name, () => { resolutions++; return "synthetic-" + name; }, secret: true);
+        var credentials = new AppSurfaceKeycloakCredentialBindings { ClientSecret = Secret("client") };
+        var bindings = credentials.CreateSnapshot(builder, snapshot.Desired, builder.AddParameter("admin", "admin"), Secret("password"));
+        var calls = new List<string[]>();
+        var docker = new SupervisedDocker(DockerEndpoint(), (_, args) =>
+        {
+            calls.Add(args);
+            return Task.FromResult(args switch
+            {
+                ["info", ..] => DaemonId,
+                ["image", "inspect", _] => "[{\"Id\":\"" + ImageId + "\"}]",
+                ["volume", "ls", ..] => VolumeName,
+                ["volume", "inspect", VolumeName] => SyntheticDockerVolumeInspection.Serialize(
+                    VolumeName, SyntheticDockerFixture.VolumeRoot,
+                    postgresBinding: $"v1:other-keycloak:{VolumeName}:school_portal:1234567890abcdef1234567890abcdef"),
+                ["ps", ..] => "",
+                _ => throw new InvalidOperationException("Unexpected command during ownership preflight.")
+            });
+        });
+        var registration = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", snapshot, bindings, docker);
+        var run = registration.SupervisedRun!;
+        var declaration = DeclarePostgres(root, Secret("database"), Secret("reader"));
+        var phases = new List<string>();
+        run.LifecycleObservation = (phase, _) =>
+        {
+            phases.Add(phase);
+            return Task.CompletedTask;
+        };
+        if (scenario != "late-registration") run.WithPostgres(declaration);
+        if (scenario == "changed-keycloak-mount")
+        {
+            var annotations = registration.Resource.Resource.Annotations;
+            var mount = Assert.Single(annotations.OfType<ContainerMountAnnotation>(), m => m.Source == VolumeName);
+            annotations.Remove(mount);
+            registration.Resource.WithVolume("foreign-volume", mount.Target);
+        }
+        if (scenario == "removed-explicit-start")
+        {
+            var annotations = builder.Resources.Single(r => r.Name == "mapping").Annotations;
+            annotations.Remove(Assert.Single(annotations.OfType<ExplicitStartupAnnotation>()));
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var result = await run.RunAsync(builder.Build(), timeout.Token);
+        Assert.Equal("ASKEYC028", result.Code);
+        Assert.False(result.ActiveRetained);
+        Assert.DoesNotContain("reserved", phases);
+        Assert.Equal(0, resolutions);
+        Assert.False(Directory.Exists(run.RunDirectory));
+        if (scenario == "postgres-as-keycloak")
+        {
+            Assert.Contains(calls, call => call is ["volume", "inspect", VolumeName]);
+            Assert.All(calls, call => Assert.True(call is ["info", ..] or ["image", "inspect", ..]
+                or ["volume", "ls" or "inspect", ..] or ["ps", ..]));
+        }
+        else
+        {
+            Assert.False(Directory.Exists(snapshot.Options.SupervisedExecution!.LeaseRoot));
+            if (scenario == "changed-keycloak-mount")
+            {
+                Assert.Contains(calls, call => call[0] == "info");
+                Assert.All(calls, call => Assert.True(call is ["info", ..] or ["image", "inspect", ..]));
+            }
+            else Assert.Empty(calls);
+        }
+        if (scenario == "late-registration")
+        {
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithPostgres(declaration));
+            Assert.Equal("ASKEYC027", error.Code);
+            Assert.DoesNotContain(builder.Resources, r => r.Name == "app-postgres");
+        }
+    }
+
     // protects: The real supervisor joins both gates, then fences before permitting DCP cleanup.
     // fails_when: A failed dependency launches web or an attached database permits private cleanup.
     // no_claim: The separate mixed-resource replay exercises actual DCP, SQL, Chromium and owner loss.
@@ -40,22 +165,7 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         var builder = SyntheticAspireHostFixture.CreateBuilder(root);
         builder.Services.AddSingleton<IHostLifetime>(new RuntimeLifetime(false, false));
-        var settings = new AppSurfaceKeycloakOptions
-        {
-            KeycloakPort = FreePort(),
-            WebProofPort = FreePort(),
-            ClientMode = KeycloakClientMode.Confidential,
-            RequireIdentitySeed = true,
-            PersistentVolumeName = VolumeName,
-            SupervisedExecution = new()
-            {
-                RunRoot = TestPathUtils.PathUnder(root, "runs"),
-                LeaseRoot = TestPathUtils.PathUnder(root, "leases"),
-                DockerEndpoint = DockerEndpoint()
-            }
-        };
-        settings.SeededUsers.Clear();
-        var snapshot = settings.CreateRegistrationSnapshot();
+        var snapshot = CreatePostgresSnapshot(root);
         IResourceBuilder<ParameterResource> Secret(string name) => builder.AddParameter(name, () => "synthetic-" + name, secret: true);
         var credentials = new AppSurfaceKeycloakCredentialBindings { ClientSecret = Secret("client") };
         var bindings = credentials.CreateSnapshot(builder, snapshot.Desired, builder.AddParameter("admin", () => "admin"), Secret("admin-pass"));
@@ -65,12 +175,12 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
             "seed-failed" => WorkloadFailure.SeedNonzero,
             _ => WorkloadFailure.None
         };
-        var fixture = new SyntheticDockerFixture(new(failure, true, false, "new"), lifetime, settings.KeycloakPort, null);
+        var fixture = new SyntheticDockerFixture(new(failure, true, false, "new"), lifetime, snapshot.Options.KeycloakPort, null);
         var pgId = new string('e', 64);
         var initializing = mode == "healthy";
         var unhealthy = mode == "unhealthy";
         string? binding = null;
-        const string data = "school-portal-data";
+        const string data = PostgresDataVolume;
         var docker = new SupervisedDocker(DockerEndpoint(), async (ct, args) =>
         {
             if (args is ["volume", "create", "--label", var label, data])
@@ -114,19 +224,11 @@ public sealed partial class AppSurfaceKeycloakSupervisedWorkflowTests
         });
         using var http = new HttpClient(new TransportReadinessHandler(false, false));
         var run = AppSurfaceKeycloakSupervisedRun.Register(builder, "identity", snapshot, bindings, docker, () => http).SupervisedRun!;
-        run.WithPostgres(new()
-        {
-            DatabaseName = "school_portal",
-            DataVolume = AppSurfaceKeycloakPostgresVolume.Create(data),
-            DatabasePassword = Secret("database"),
-            ReaderPassword = mode == "shared-password"
-                ? builder.AddParameter("reader", () => "synthetic-admin-pass", secret: true)
-                : Secret("reader"),
-            Migration = new("migrate", payload, "App.dll", []),
-            IdentitySeed = new("seed-workload", payload, "App.dll", []),
-            SubjectMapping = new("mapping", payload, "App.dll", []),
-            Web = new("web-workload", payload, "App.dll", [])
-        });
+        var database = Secret("database");
+        var reader = mode == "shared-password"
+            ? builder.AddParameter("reader", () => "synthetic-admin-pass", secret: true)
+            : Secret("reader");
+        run.WithPostgres(DeclarePostgres(payload, database, reader));
         if (mode == "unrelated") builder.AddExecutable("other", "unused", root);
         if (mode == "changed-graph")
             builder.Resources.Single(r => r.Name == "app-postgres").Annotations.Add(new CommandLineArgsCallbackAnnotation(args => args.Add("unsafe")));

@@ -38,12 +38,16 @@ public sealed class SupervisedPostgresDependencyTests
     [InlineData("seed-aliased")]
     [InlineData("client-aliased")]
     [InlineData("admin-aliased")]
+    [InlineData("username-aliased")]
+    [InlineData("provider-aliased")]
     [InlineData("public-parameter")]
+    [InlineData("public-reader")]
     [InlineData("foreign")]
     [InlineData("wrong-key")]
     [InlineData("missing-role")]
     [InlineData("duplicate")]
     [InlineData("reserved")]
+    [InlineData("existing-server")]
     [InlineData("override-database")]
     [InlineData("existing-seed")]
     [InlineData("volume-alias")]
@@ -59,9 +63,13 @@ public sealed class SupervisedPostgresDependencyTests
             builder.AddParameter(name, () => throw new InvalidOperationException(), secret: true);
         var client = Secret("client");
         var admin = Secret("admin");
-        var run = builder.AddAppSurfaceKeycloak("identity", builder.AddParameter("user", "admin"), admin,
-            new() { ClientSecret = mode == "public-client" ? null : client }, options =>
+        var user = mode == "username-aliased" ? Secret("user") : builder.AddParameter("user", "admin");
+        var provider = Secret("provider");
+        var credentials = new AppSurfaceKeycloakCredentialBindings { ClientSecret = mode == "public-client" ? null : client };
+        credentials.IdentityProviderSecrets.Add("google", provider);
+        var run = builder.AddAppSurfaceKeycloak("identity", user, admin, credentials, options =>
             {
+                options.IdentityProviders.Add(new("google", "synthetic-provider-client"));
                 options.PersistentVolumeName = mode == "unnamed" ? null : Volume;
                 options.ClientMode = mode == "public-client" ? KeycloakClientMode.Public : KeycloakClientMode.Confidential;
                 options.RequireIdentitySeed = true;
@@ -73,6 +81,7 @@ public sealed class SupervisedPostgresDependencyTests
         var reader = Secret("reader");
         var step = new AppSurfaceKeycloakSupervisedWorkload("migrate", root.Path, "App.dll", []);
         if (mode == "existing-seed") run.WithSeed(step with { Name = "extra" });
+        if (mode == "existing-server") builder.AddContainer("app-postgres", "postgres", "16.16");
         var declaration = new AppSurfaceKeycloakSupervisedPostgres
         {
             DatabaseName = "school_portal",
@@ -87,11 +96,19 @@ public sealed class SupervisedPostgresDependencyTests
                 "database" => null!,
                 "client-aliased" => client,
                 "admin-aliased" => admin,
+                "username-aliased" => user,
                 "public-parameter" => builder.AddParameter("not-secret", "abc"),
                 "foreign" => SyntheticAspireHostFixture.CreateBuilder(root.Path).AddParameter("outside", "foreign", secret: true),
                 _ => database
             },
-            ReaderPassword = mode switch { "reader" => null!, "same" => database, _ => reader },
+            ReaderPassword = mode switch
+            {
+                "reader" => null!,
+                "same" => database,
+                "provider-aliased" => provider,
+                "public-reader" => builder.AddParameter("not-secret", "abc"),
+                _ => reader
+            },
             Migration = step,
             IdentitySeed = step with
             {
@@ -134,6 +151,78 @@ public sealed class SupervisedPostgresDependencyTests
         for (var index = 1; index < chain.Length; index++)
             Assert.Same(chain[index - 1], Assert.Single(chain[index].Annotations.OfType<WaitAnnotation>(),
                 edge => edge.WaitType == WaitType.WaitForCompletion).Resource);
+    }
+
+    // A malformed role must leave the builder and the run available for a corrected declaration.
+    [Theory]
+    [InlineData("database", "reserved-name")]
+    [InlineData("database", "missing-volume")]
+    [InlineData("migration", "missing")]
+    [InlineData("migration", "missing-inputs")]
+    [InlineData("migration", "extra-secret")]
+    [InlineData("seed", "missing")]
+    [InlineData("seed", "missing-inputs")]
+    [InlineData("seed", "unbound-secret")]
+    [InlineData("mapping", "missing")]
+    [InlineData("mapping", "missing-inputs")]
+    [InlineData("mapping", "missing-environment")]
+    [InlineData("web", "missing-inputs")]
+    [InlineData("web", "extra-secret")]
+    public void InvalidPostgresDeclarationCanBeCorrectedWithoutRebuildingTheHost(string role, string defect)
+    {
+        using var root = new TempDirectory();
+        var builder = SyntheticAspireHostFixture.CreateBuilder(root.Path);
+        var resolutions = 0;
+        IResourceBuilder<ParameterResource> Secret(string name) =>
+            builder.AddParameter(name, () => { resolutions++; return "fixture-" + name; }, secret: true);
+        var run = builder.AddAppSurfaceKeycloak("identity", builder.AddParameter("user", "admin"), Secret("admin"),
+            new() { ClientSecret = Secret("client") }, options =>
+            {
+                options.PersistentVolumeName = Volume;
+                options.ClientMode = KeycloakClientMode.Confidential;
+                options.RequireIdentitySeed = true;
+                options.SeededUsers.Clear();
+                options.SupervisedExecution = new() { RunRoot = root.Path, LeaseRoot = root.Path };
+            }).SupervisedRun!;
+        var database = Secret("database");
+        var reader = Secret("reader");
+        var extra = Secret("custom-secret");
+        var volume = AppSurfaceKeycloakPostgresVolume.Create("portal-data");
+        var initial = builder.Resources.ToArray();
+
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => run.WithPostgres(Declaration(defect)));
+        Assert.Equal("ASKEYC027", error.Code);
+        Assert.Equal(initial, builder.Resources);
+        Assert.Same(run, run.WithPostgres(Declaration(null)));
+        Assert.Equal(0, resolutions);
+        Assert.False(Directory.Exists(run.RunDirectory));
+
+        AppSurfaceKeycloakSupervisedPostgres Declaration(string? fault) => new()
+        {
+            DatabaseName = fault == "reserved-name" ? "postgres" : "school_portal",
+            DataVolume = fault == "missing-volume" ? null! : volume,
+            DatabasePassword = database,
+            ReaderPassword = reader,
+            Migration = Workload("migration", fault),
+            IdentitySeed = Workload("seed", fault),
+            SubjectMapping = Workload("mapping", fault),
+            Web = Workload("web", fault)
+        };
+
+        AppSurfaceKeycloakSupervisedWorkload Workload(string name, string? fault)
+        {
+            var step = new AppSurfaceKeycloakSupervisedWorkload(name, root.Path, "App.dll", []);
+            if (name != role || fault is null) return step;
+            return fault switch
+            {
+                "missing" => null!,
+                "missing-inputs" => step with { PrivateInputs = null! },
+                "missing-environment" => step with { Environment = null! },
+                "extra-secret" => step with { PrivateInputs = step.PrivateInputs.Add("Extra", extra) },
+                "unbound-secret" => step with { PrivateInputs = step.PrivateInputs.Add("Unknown", null!) },
+                _ => throw new ArgumentOutOfRangeException(nameof(fault))
+            };
+        }
     }
 
     [Theory]
@@ -258,19 +347,21 @@ public sealed class SupervisedPostgresDependencyTests
     }
 
     [Theory]
-    [InlineData("create")]
-    [InlineData("reuse")]
-    [InlineData("missing")]
-    [InlineData("unlabelled")]
-    [InlineData("existing")]
-    [InlineData("different-creator")]
-    [InlineData("different-keycloak")]
-    [InlineData("different-database")]
-    [InlineData("socket-exists")]
-    [InlineData("replaced")]
-    [InlineData("create-race")]
-    [InlineData("secret-name")]
-    public async Task OnlyDeliberateCreationOrExactDetachedReuseCanStage(string mode)
+    [InlineData("create", "staged")]
+    [InlineData("reuse", "staged")]
+    [InlineData("missing", "preflight")]
+    [InlineData("unlabelled", "preflight")]
+    [InlineData("existing", "preflight")]
+    [InlineData("different-creator", "preflight")]
+    [InlineData("different-keycloak", "preflight")]
+    [InlineData("different-database", "preflight")]
+    [InlineData("socket-exists", "preflight")]
+    [InlineData("replaced", "prepare")]
+    [InlineData("disappeared", "prepare")]
+    [InlineData("attached-after-preflight", "prepare")]
+    [InlineData("create-race", "prepare")]
+    [InlineData("secret-name", "prepare")]
+    public async Task OnlyDeliberateCreationOrExactDetachedReuseCanStage(string mode, string expected)
     {
         using var root = new TempDirectory();
         const string data = "school-portal-data";
@@ -289,6 +380,7 @@ public sealed class SupervisedPostgresDependencyTests
         };
         var commands = new List<string[]>();
         var createdAt = "created";
+        var attached = false;
         var docker = new SupervisedDocker("unix:///var/run/docker.sock", (_, args) =>
         {
             commands.Add(args);
@@ -303,11 +395,11 @@ public sealed class SupervisedPostgresDependencyTests
                 ["volume", "ls", ..] => (existing ? data : "") + (mode == "socket-exists" ? "\nmixed-socket-" + Owner : ""),
                 ["volume", "inspect", var name] => SyntheticDockerVolumeInspection.Serialize(name, "/fixture/pg", createdAt, binding),
                 ["image", "inspect", _] => JsonSerializer.Serialize(new[] { new { Id } }),
-                ["ps", ..] => "",
+                ["ps", ..] => attached ? Id : "",
                 _ => throw new InvalidOperationException()
             });
         });
-        if (mode is not ("create" or "create-race" or "reuse" or "replaced" or "secret-name"))
+        if (expected == "preflight")
         {
             await Assert.ThrowsAsync<InvalidOperationException>(() => postgres.PreflightAsync(docker, default));
             Assert.DoesNotContain(commands, command => command[1] == "create");
@@ -315,13 +407,17 @@ public sealed class SupervisedPostgresDependencyTests
         }
         await postgres.PreflightAsync(docker, default);
         if (mode == "replaced") createdAt = "changed";
-        if (mode is "replaced" or "create-race" or "secret-name")
+        if (mode == "disappeared") existing = false;
+        if (mode == "attached-after-preflight") attached = true;
+        if (expected == "prepare")
         {
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 postgres.PrepareVolumeAsync(docker, mode == "secret-name" ? ["portal"] : [], default));
-            if (mode == "secret-name") Assert.DoesNotContain(commands, command => command[1] == "create");
+            if (mode != "create-race") Assert.DoesNotContain(commands, command => command[1] == "create");
+            if (attached) Assert.Equal(2, commands.Count(command => command[0] == "ps"));
             return;
         }
+        Assert.Equal("staged", expected);
         var observed = await postgres.PrepareVolumeAsync(docker, [], default);
         Assert.Equal($"v1:{Volume}:{data}:school_portal:{volume.CreatorOwnerId ?? Owner}", observed.PostgresBinding);
         Assert.Equal(create ? 1 : 0, commands.Count(command => command[1] == "create"));
