@@ -149,7 +149,10 @@ public sealed class AlpineDownloadTests
     private sealed class TempDirectory : IDisposable
     {
         internal string Path { get; } = TestPathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "alpine-download-tests-" + Guid.NewGuid().ToString("N"));
-        internal TempDirectory() => Directory.CreateDirectory(Path);
+        internal TempDirectory()
+        {
+            Directory.CreateDirectory(Path);
+        }
         public void Dispose() => Directory.Delete(Path, recursive: true);
     }
 }

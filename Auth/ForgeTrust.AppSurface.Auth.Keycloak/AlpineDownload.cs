@@ -18,7 +18,10 @@ internal sealed class AlpineDownload : IDisposable
     internal AlpineDownload() : this(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.None }) { }
 
     /// <summary>Creates a test transport and takes ownership of its handler.</summary>
-    internal AlpineDownload(HttpMessageHandler handler) => _client = new HttpClient(handler ?? throw new ArgumentNullException(nameof(handler)), true) { Timeout = Timeout.InfiniteTimeSpan };
+    internal AlpineDownload(HttpMessageHandler handler)
+    {
+        _client = new HttpClient(handler ?? throw new ArgumentNullException(nameof(handler)), true) { Timeout = Timeout.InfiniteTimeSpan };
+    }
 
     /// <summary>Fetches bounded bytes to an absent destination and returns their lowercase SHA-256.</summary>
     /// <param name="approvedUri">The caller-approved canonical HTTPS URI.</param>

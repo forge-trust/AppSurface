@@ -12,7 +12,10 @@ public sealed class RuntimeAcquisitionReceipt
 {
     internal sealed record Fields(string IndexUri, string SnapshotDigest, DateTimeOffset AcquiredUtc);
     internal Fields Value { get; }
-    private RuntimeAcquisitionReceipt(Fields value) => Value = value;
+    private RuntimeAcquisitionReceipt(Fields value)
+    {
+        Value = value;
+    }
 
     /// <summary>
     /// Verify an external receipt against its separately authenticated SHA-256. The closed JSON fields
@@ -55,7 +58,9 @@ public sealed class RuntimePackageCandidate : IDisposable
     internal RuntimePackageResolution Resolution { get; }
     internal RuntimeAcceptance Acceptance { get; }
     internal RuntimePackageCandidate(RuntimePackageResolution resolution, RuntimeAcceptance acceptance, string? scratch = null)
-        => (Resolution, Acceptance, this.scratch) = (resolution, acceptance, scratch);
+    {
+        (Resolution, Acceptance, this.scratch) = (resolution, acceptance, scratch);
+    }
 
     /// <summary>The exact candidate recipe. Only the candidate overload of CaptureAsync can seal it.</summary>
     public KeycloakSecurityRecipe Recipe => Resolution.Recipe;
