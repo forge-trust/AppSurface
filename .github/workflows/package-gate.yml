@@ -4,6 +4,9 @@ on:
   pull_request:
     branches:
       - main
+      - codex/950-ci-full-base
+      - codex/950-ci-scoped-base
+      - codex/950-ci-tuned-base
   push:
     branches:
       - main
