@@ -1,10 +1,13 @@
 """Run the agent bootstrap in an isolated checkout with no real downloads or builds."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from typing import NamedTuple
 import unittest
@@ -26,7 +29,10 @@ if name == "uname":
     print(os.environ.get("PLATFORM", "Linux x86_64"))
 elif name == "curl":
     target = Path(args[args.index("-o") + 1])
-    target.write_bytes(b'{"releases":[]}' if target.suffix == ".json" else b"not a release archive")
+    if "NODE_ARCHIVE" in os.environ:
+        target.write_bytes(Path(os.environ["NODE_ARCHIVE"]).read_bytes())
+    else:
+        target.write_bytes(b'{"releases":[]}' if target.suffix == ".json" else b"not a release archive")
 elif name == "tar":
     sys.exit(92)
 elif args == ["--version"]:
@@ -63,10 +69,10 @@ class AgentSetupTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)
         (self.checkout / "ForgeTrust.AppSurface.slnx").touch()
-        fake_bin = self.base / "fake bin"
-        self.stub(fake_bin, "uname", "curl", "tar", "yarn")
+        self.fake_bin = self.base / "fake bin"
+        self.stub(self.fake_bin, "uname", "curl", "yarn", "node", "npm", "pnpm")
         self.env = {
-            "HOME": str(self.home), "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.home), "PATH": f"{self.fake_bin}{os.pathsep}{os.environ['PATH']}",
             "TRACE": str(self.trace), "TEST_ENV": str(self.test_env),
             "DOTNET_VERSION": SDK, "PNPM_VERSION": PNPM,
             "TASK_VERSION": "3.55.0", "NODE_VERSION": "v24.18.0",
@@ -100,6 +106,12 @@ class AgentSetupTests(unittest.TestCase):
         records = map(json.loads, self.trace.read_text().splitlines())
         return [Invocation(Path(cwd), tool, args) for cwd, tool, args in records]
 
+    def in_fresh_shell(self, command: str) -> str:
+        script = 'source "${APPSURFACE_HOME:-$HOME/.local/share/appsurface}/env.sh"\n' + command
+        return subprocess.run(
+            ["/bin/bash", "-ec", script], cwd=self.base, env=self.env,
+            text=True, capture_output=True, check=True).stdout
+
     def test_disabled_setup_preserves_legacy_yarn_globs(self):
         self.assertEqual([], self.run_setup(BE_RESTORE="0"))
         projects = [self.checkout / "web apps" / name for name in ("one", "two")]
@@ -131,6 +143,7 @@ class AgentSetupTests(unittest.TestCase):
         self.assertFalse((self.checkout / "state").exists())
 
     def test_invalid_archive_is_never_extracted(self):
+        self.stub(self.fake_bin, "tar")
         for platform, artifact in (("Linux x86_64", "linux-x64"), ("Linux aarch64", "linux-arm64"),
                                    ("Darwin arm64", "darwin-arm64"), ("Darwin x86_64", "darwin-x64")):
             with self.subTest(platform=platform):
@@ -138,6 +151,28 @@ class AgentSetupTests(unittest.TestCase):
                 self.assertEqual(["uname", "curl"], [call.tool for call in calls])
                 self.assertIn(f"-{artifact}.tar.gz", " ".join(calls[1].args))
                 self.assertEqual([], list(self.tools.iterdir()))
+
+    def test_uncached_node_archive_is_extracted_and_reused(self):
+        self.prepare_tools(web=False)
+        release = self.base / f"node-{self.env['NODE_VERSION']}-linux-x64"
+        self.stub(release / "bin", "node", "npm", "pnpm")
+        archive = self.base / f"{release.name}.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(release, arcname=release.name)
+
+        # Pin the fixture in the disposable checkout so both the checksum tool and tar run for real.
+        installer = self.checkout / "agent-setup.sh"
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        installer.write_text(re.sub(r"node_sha=[a-f0-9]{64}", f"node_sha={digest}", installer.read_text()))
+        calls = self.run_setup(NODE_ARCHIVE=str(archive))
+        downloads = [call for call in calls if call.tool == "curl"]
+        self.assertEqual(1, len(downloads))
+        self.assertIn(f"https://nodejs.org/dist/{self.env['NODE_VERSION']}/{archive.name}", downloads[0].args)
+        self.assertTrue(os.access(self.node_bin / "node", os.X_OK))
+        self.assertEqual(self.node_bin / "node", Path(self.in_fresh_shell("command -v node").strip()))
+
+        repeated = self.run_setup()
+        self.assertFalse(any(call.tool == "curl" for call in repeated))
 
     def test_default_full_restores_and_runs_checks_from_the_checkout(self):
         self.prepare_tools()
@@ -162,13 +197,10 @@ class AgentSetupTests(unittest.TestCase):
             self.assertIn(Invocation(self.checkout, tool, args), calls)
         self.assertEqual("unchanged", bashrc.read_text())
         self.assertEqual("full", json.loads(self.test_env.read_text())["APPSURFACE_PROFILE"])
-        shell = subprocess.run(
-            ["/bin/bash", "-ec", 'source "$HOME/.local/share/appsurface/env.sh"; '
-             'echo "$DOTNET_ROOT"; command -v dotnet node pnpm task'],
-            cwd=self.base, env=self.env, text=True, capture_output=True, check=True)
+        output = self.in_fresh_shell('echo "$DOTNET_ROOT"; command -v dotnet node pnpm task')
         self.assertEqual([self.sdk_home, self.sdk_home / "dotnet", self.node_bin / "node",
                           self.node_bin / "pnpm", self.task_home / "task"],
-                         [Path(line) for line in shell.stdout.splitlines()])
+                         [Path(line) for line in output.splitlines()])
 
     def test_core_needs_no_web_manifest_node_or_aspire(self):
         self.prepare_tools(web=False)
@@ -193,11 +225,8 @@ class AgentSetupTests(unittest.TestCase):
         marker.mkdir(parents=True)
         self.env.update(APPSURFACE_HOME=str(self.tools), TMPDIR=str(sandbox))
         self.run_setup(APPSURFACE_PROFILE="core")
-        shell = subprocess.run(
-            ["/bin/bash", "-ec", 'source "$APPSURFACE_HOME/env.sh"; '
-             "python3 -c 'import json, os; print(json.dumps(dict(os.environ)))'"],
-            cwd=self.base, env=self.env, text=True, capture_output=True, check=True)
-        for environment in (json.loads(self.test_env.read_text()), json.loads(shell.stdout)):
+        output = self.in_fresh_shell("python3 -c 'import json, os; print(json.dumps(dict(os.environ)))'")
+        for environment in (json.loads(self.test_env.read_text()), json.loads(output)):
             self.assertEqual("core", environment["APPSURFACE_PROFILE"])
             self.assertEqual("4", environment["DOTNET_PROCESSOR_COUNT"])
             self.assertEqual("false", environment["DOTNET_GENERATE_ASPNET_CERTIFICATE"])

@@ -37,8 +37,13 @@ Use a clean checkout to protect local edits. Run `task build` for a full solutio
 
    > Read and follow the “Start a task” section of `.github/codex-cloud.md` in the AppSurface checkout.
 
-Run setup, check for **Setup passed** and review `git status --short` before publishing. Open a new
-task in the published environment and run the first-task checks below.
+Before setup, check that `$APPSURFACE_HOME/tmp` has no Git ancestor. A sandbox can create a synthetic
+`/workspace/.git` as well as `/tmp/.git`. Leave both markers intact. If the installer reports a marker,
+choose another writable home outside Git trees. If the marker exists only in the shell sandbox,
+request approval to run the same install command outside that sandbox.
+
+Check for **Setup passed** and review `git status --short` before publishing. Open a new task in
+the published environment. If the task cannot find the Start skill, follow the section below directly.
 
 ## Start a task
 
@@ -52,13 +57,25 @@ source "${APPSURFACE_HOME:-$HOME/.local/share/appsurface}/env.sh"
 
 On the first task after publishing, confirm the profile, tools and checkout. Expect `PASS 10/10`
 from the configuration example and no Core failures. A Windows-only test skips on Linux.
+When the Linux sandbox adds `/workspace/.git`, the [Core path tests](../ForgeTrust.AppSurface.Core.Tests/PathUtilsTests.cs)
+can mistake the shared temporary directory for a Git checkout. In that case, use the following
+`-e` override on Core test runs. It changes only the test host's temporary directory and preserves
+the parent shell's NuGet cache and locking paths.
 
 ```bash
 echo "$APPSURFACE_PROFILE"
 dotnet --version
 task --version
 dotnet run --project examples/config-key-contract --no-restore -c Release
-dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore -c Release
+if [[ -e /workspace/.git ]]; then
+    (
+        test_tmp=$(mktemp -d /dev/shm/appsurface-core.XXXXXXXX) || exit 1
+        trap 'rm -rf -- "$test_tmp"' EXIT
+        dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore -c Release -e "TMPDIR=$test_tmp"
+    )
+else
+    dotnet test ForgeTrust.AppSurface.Core.Tests --no-restore -c Release
+fi
 if [[ "$APPSURFACE_PROFILE" == full ]]; then
     node --version
     pnpm --version
@@ -110,9 +127,8 @@ setup and in later shells.
   Keep the same settings across shells and share `NUGET_SCRATCH` when sharing NuGet caches.
 - `DOTNET_PROCESSOR_COUNT` defaults to `4`. Set it in the environment for a different allocation.
   Setup disables .NET telemetry and ASP.NET development certificate generation.
-- `TMPDIR` uses `$APPSURFACE_HOME/tmp`. The [Core path tests](../ForgeTrust.AppSurface.Core.Tests/PathUtilsTests.cs)
-  require a directory without a `.git` ancestor. Leave any sandbox-created `/tmp/.git` intact. If the
-  installer finds a Git marker, choose another `APPSURFACE_HOME` and rerun setup.
+- `TMPDIR` uses `$APPSURFACE_HOME/tmp`. See [Start a task](#start-a-task) for the Core test override
+  when the task sandbox adds a Git marker after setup.
 - If first-run NuGet initialization fails creating the `NuGet-Migrations` mutex, check the writable
   directories first. If the sandbox blocks mutex creation, request approval to retry the same install
   command outside the shell sandbox with the same environment settings.
