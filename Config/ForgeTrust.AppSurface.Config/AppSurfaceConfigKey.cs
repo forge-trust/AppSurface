@@ -65,9 +65,12 @@ public sealed class AppSurfaceConfigKey : IEquatable<AppSurfaceConfigKey>
         }
 
         var segments = value.Split(':');
-        if (segments.Any(segment => !IsValidSegment(segment)))
+        foreach (var segment in segments)
         {
-            return false;
+            if (!IsValidSegment(segment))
+            {
+                return false;
+            }
         }
 
         key = new AppSurfaceConfigKey(ImmutableArray.CreateRange(segments));
