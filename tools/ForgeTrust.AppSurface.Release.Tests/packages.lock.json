@@ -323,7 +323,7 @@
       "forgetrust.appsurface.console": {
         "type": "Project",
         "dependencies": {
-          "CliFx": "[3.0.0, )",
+          "CliFx": "[3.0.1, )",
           "ForgeTrust.AppSurface.Core": "[0.1.0, )"
         }
       },
@@ -339,7 +339,7 @@
         "type": "Project",
         "dependencies": {
           "AngleSharp": "[1.11.3, 1.11.3]",
-          "CliFx": "[3.0.0, )",
+          "CliFx": "[3.0.1, )",
           "ForgeTrust.AppSurface.Console": "[0.1.0, )",
           "ForgeTrust.AppSurface.ReleaseContracts": "[0.1.0, )",
           "Markdig": "[1.2.0, )",
@@ -363,9 +363,9 @@
       },
       "CliFx": {
         "type": "CentralTransitive",
-        "requested": "[3.0.0, )",
-        "resolved": "3.0.0",
-        "contentHash": "pdwqGjsOnD/aHgbFGJJOk1U5JOEsFwVhVMb2LqHUQmPEVSZf2YgyGeZvCtP2SHndBEHxgUVNlNXX37o9uz62bw=="
+        "requested": "[3.0.1, )",
+        "resolved": "3.0.1",
+        "contentHash": "wYdIZOMl+qnmRlaqiuATHzcRthzjO1XKOSC89M45aVa6+ZBQ4H508KcBQlpGJqLfbnxz3w+r8fBuXYJcsIe1FA=="
       },
       "CliWrap": {
         "type": "CentralTransitive",
