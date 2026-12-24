@@ -172,9 +172,8 @@ internal static class NativeDependencyResolver
             }
 
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            foreach (var binding in _bindings)
+            foreach (var bytes in _bindings.Select(Encoding.UTF8.GetBytes))
             {
-                var bytes = Encoding.UTF8.GetBytes(binding);
                 var length = new byte[4];
                 BinaryPrimitives.WriteInt32LittleEndian(length, bytes.Length);
                 digest.AppendData(length);
@@ -224,9 +223,8 @@ internal static class NativeDependencyResolver
                 throw Invalid("Invalid image loader cache.");
             }
 
-            foreach (var line in lines.Skip(cacheIndex + 2).Take(count))
+            foreach (var match in lines.Skip(cacheIndex + 2).Take(count).Select(static line => CacheEntry.Match(line)))
             {
-                var match = CacheEntry.Match(line);
                 if (!match.Success || !IsName(match.Groups[1].Value) || !IsSystemFile(match.Groups[2].Value))
                 {
                     throw Invalid("Unsupported image loader cache entry.");
@@ -420,9 +418,9 @@ internal static class NativeDependencyResolver
                         throw Invalid("Native search directory does not exist in the sealed output.");
                     }
 
-                    foreach (var suffix in new[] { "glibc-hwcaps", "tls", "aarch64" })
+                    foreach (var child in new[] { "glibc-hwcaps", "tls", "aarch64" }
+                                 .Select(suffix => PathUtils.PathUnder(host, suffix)))
                     {
-                        var child = PathUtils.PathUnder(host, suffix);
                         if (File.Exists(child) || Directory.Exists(child) || new FileInfo(child).LinkTarget is not null)
                         {
                             throw Invalid("Unmodeled native hardware-capability search directory.");

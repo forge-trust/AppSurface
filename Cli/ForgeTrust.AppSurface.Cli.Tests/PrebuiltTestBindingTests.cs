@@ -466,18 +466,18 @@ public sealed class PrebuiltTestBindingTests
         Assert.False(TestBuildRecordReader.IsInputError(new OperationCanceledException()));
         Assert.False(TestBuildRecordReader.IsInputError(TestBuildRecordReader.Failure("test")));
 
-        foreach (var changed in new[]
+        foreach (var bytes in new[]
         {
             Record with { Graph = [null!] },
             Record with { SelectionSha256 = "wrong" }, Record with { Identity = Identity with { Attempt = "2" } },
-        })
+        }.Select(EvidenceCanonicalJson.Serialize))
         {
-            var bytes = EvidenceCanonicalJson.Serialize(changed);
             Assert.Throws<EvidenceCliException>(() => TestBuildRecordReader.Read(bytes, EvidenceDigest.Sha256(bytes), Identity, Draft));
         }
-        foreach (var changed in new[] { Record with { Graph = null! }, Record with { Outputs = null! } })
+
+        foreach (var bytes in new[] { Record with { Graph = null! }, Record with { Outputs = null! } }
+                     .Select(EvidenceCanonicalJson.Serialize))
         {
-            var bytes = EvidenceCanonicalJson.Serialize(changed);
             Assert.Throws<JsonException>(() => TestBuildRecordReader.Read(bytes, EvidenceDigest.Sha256(bytes), Identity, Draft));
         }
     }
