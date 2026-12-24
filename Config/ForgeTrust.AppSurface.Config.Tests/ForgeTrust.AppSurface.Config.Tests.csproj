@@ -32,6 +32,9 @@
     <ProjectReference Include="../ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj" />
     <ProjectReference Include="../../tests/ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Config.Testing/ForgeTrust.AppSurface.Config.Testing.csproj" />
+    <!-- Build the smoke-test apps here so the tests can launch them without running MSBuild during coverage. -->
+    <ProjectReference Include="../../examples/console-app/ConsoleAppExample.csproj" ReferenceOutputAssembly="false" Private="false" />
+    <ProjectReference Include="../../examples/config-validation/ConfigValidationExample.csproj" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
 
   <ItemGroup>

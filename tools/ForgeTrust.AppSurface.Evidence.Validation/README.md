@@ -509,10 +509,12 @@ fails when an `extraTests` entry is not a solution test project or is already de
 references no source project that its coverage report can name, or when a hand-written rule or profile uses a
 generated route.
 
-Each area has an `id`, its `directories`, and an optional `extraTests` list. Use `extraTests` for a test project
-that opens or runs an area file by path, which no project reference shows. For example,
-`ForgeTrust.AppSurface.Config.Tests` launches `examples/console-app` with `dotnet run`, so the `example-console`
-area names it.
+Each area has an `id`, its `directories`, and an optional `extraTests` list. Use `extraTests` only when a test
+opens or runs an area file by path and the project graph cannot identify the dependency. Build-only project
+references count for test selection. For example, [Config.Tests](../../Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj)
+builds the [console example](../../examples/console-app/README.md) and the [validation example](../../examples/config-validation/README.md)
+before its smoke tests launch their DLLs. This lets Config.Tests run alongside other projects without nested
+builds and includes it in `example-console` automatically.
 
 Area profiles copy the policy's own `packages` profile producers and obligations, so package checks keep a
 single definition.
