@@ -270,7 +270,7 @@ internal static class RepositoryEvidenceWorkflow
                 NativeCoverageContractVersion = nativeCoverageContractVersion,
                 IncludeKeycloakNativeCoverage = coverageRoute.IncludesKeycloakForContract(nativeCoverageContractVersion),
                 VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
-                PackageRestoreCache = managedRun?.PackageRestoreCache,
+                UseDeveloperPackages = managedRun?.UseDeveloperPackages == true,
                 CoverageCollectionDirectory = ValidationInputs.OptionalPath(request.CoverageCollection, "--coverage-collection"),
                 EvidenceAttempt = request.EvidenceAttempt,
                 CoverageScheduleTimingsPath = ValidationInputs.OptionalPath(request.CoverageScheduleTimings, "--coverage-schedule-timings"),

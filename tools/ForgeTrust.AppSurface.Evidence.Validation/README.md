@@ -197,9 +197,29 @@ A crash or unconfirmed cleanup leaves the marker in place and blocks execution e
 `--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
 marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
 and keep any scratch needed for investigation. Run recovery
-planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis. The private
-`.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
-between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.
+planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis.
+
+### Shared validation cache
+
+By default, [managed local package checks](./PackageChecksProducer.cs) reuse
+[NuGet's global packages folder](https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders)
+across worktrees. The [package tool](../ForgeTrust.AppSurface.PackageIndex/README.md) and its solution restore
+use locked dependencies and the checked-in [NuGet.org configuration](../../NuGet.package-gate.config).
+NuGet honors an inherited `NUGET_PACKAGES` path or its normal default. Processes sharing package or HTTP
+caches must use the same `NuGetScratch` directory for locking. Each checkout keeps its own build outputs,
+restore metadata and [evidence](../../CONTRIBUTING.md#local-verification).
+
+Use a trusted package folder. [NuGet can reuse an installed version before checking sources](https://learn.microsoft.com/en-us/nuget/consume-packages/package-source-mapping#package-pattern-requirements).
+Locked restore checks the dependency graph. It does not independently verify every extracted file.
+Use [explicit output](#local-development) for a fresh package folder. CI and changes to the public feed
+configuration also select a run-specific package folder. The validator compares the configuration's SHA-256
+after normalizing line endings. Review the sources before updating that digest.
+
+[Package installation checks](../ForgeTrust.AppSurface.PackageIndex/README.md), compatibility fixtures and
+cold-cache tests keep their own package directories and feeds. Do not redirect them to the developer cache.
+Existing `.scratch/package-restore/` directories stay in place. Older worktrees may still reference them.
+
+### Reusing a verified pass
 
 Managed `local` can reuse the last verified pass in the same worktree
 as long as the selected inputs and the entire archive still match. The worktree lock and cleanup guard also

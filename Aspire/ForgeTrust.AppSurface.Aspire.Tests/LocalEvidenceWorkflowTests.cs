@@ -113,7 +113,7 @@ public sealed class LocalEvidenceWorkflowTests(
         {
             runCalls++;
             Assert.Equal(RepositoryEvidenceOperation.Run, options.Operation);
-            Assert.Null(execution.ManagedRun.PackageRestoreCache);
+            Assert.False(execution.ManagedRun.UseDeveloperPackages);
             await execution.VerifySourceAsync(cancellationToken);
             return await BuildCompleteProofAsync(options, cancellationToken);
         });
@@ -1817,7 +1817,7 @@ public sealed class LocalEvidenceWorkflowTests(
     }
 
     [Fact]
-    public async Task ManagedOutput_ForwardsCacheAndRetainsScratchWhenExecutorReportsUnconfirmedCleanup()
+    public async Task ManagedOutput_UsesDeveloperPackagesOutsideCiAndRetainsScratchOnUnconfirmedCleanup()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
@@ -1826,7 +1826,9 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, execution) =>
         {
             var managed = execution.ManagedRun;
-            Assert.Equal(TestPathUtils.PathUnder(retained, ".scratch", "package-restore"), managed.PackageRestoreCache);
+            Assert.Equal(Environment.GetEnvironmentVariable("CI") is null &&
+                Environment.GetEnvironmentVariable("GITHUB_ACTIONS") is null, managed.UseDeveloperPackages);
+            Assert.False(Directory.Exists(TestPathUtils.PathUnder(retained, ".scratch", "package-restore")));
             await execution.VerifySourceAsync(token);
 
             var failure = new EvidenceCommandException("cleanup_failed", "The child did not exit.");

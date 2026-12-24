@@ -161,6 +161,9 @@ assertion’s failure message. Use `System.Diagnostics.Process` directly when th
 
 For routine edit and review cycles, run the build and focused tests for the affected projects. Reuse their worktree-local build outputs and the shared developer package caches for ordinary restores. Keep the isolated restores and feeds required by packaging and compatibility checks.
 
+Managed local package checks [reuse NuGet's global packages folder](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#shared-validation-cache)
+for locked public dependencies. Use a trusted developer cache and keep NuGet scratch settings consistent across worktrees.
+
 Before pushing substantive changes, run the repository-selected final evidence after the last relevant edit. Run a separate full-solution build or test pass when needed to cover an obligation outside that selection.
 
 ```bash

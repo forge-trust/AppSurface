@@ -22,17 +22,32 @@ public sealed class PackageChecksProducerTests
     private static readonly string[] Assertions = ["package/manifest@1", "package/generated-docs@1", "package/archives-and-consumers@1"];
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ProduceAsync_RunsOnlyThreePackageChecksAndRetainsBoundedProofs(bool managedLocal)
+    [InlineData(false, "public", false)]
+    [InlineData(true, "public", true)]
+    [InlineData(true, "crlf", true)]
+    [InlineData(true, "missing", false)]
+    [InlineData(true, "oversized", false)]
+    [InlineData(true, "custom", false)]
+    public async Task ProduceAsync_RunsOnlyThreePackageChecksAndRetainsBoundedProofs(
+        bool managedLocal, string policy, bool inheritPackages)
     {
         using var root = new TemporaryDirectory("package-checks-tests-");
         var output = TestPathUtils.PathUnder(root.FullName, "evidence");
         Directory.CreateDirectory(output);
-        var cache = managedLocal
-            ? TestPathUtils.PathUnder(root.FullName, "package-restore")
-            : TestPathUtils.PathUnder(output, "package-checks", "nuget-packages");
-        var settings = Settings(root.FullName, output) with { PackageRestoreCache = managedLocal ? cache : null };
+        const string configName = "NuGet.package-gate.config";
+        var config = TestPathUtils.PathUnder(root.FullName, configName);
+        var source = TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory), configName);
+        var publicConfig = await File.ReadAllTextAsync(source);
+        if (policy != "missing")
+            await File.WriteAllTextAsync(config, policy switch
+            {
+                "custom" => publicConfig.Replace("api.nuget.org", "private.example.invalid", StringComparison.Ordinal),
+                "oversized" => publicConfig + new string(' ', 4096),
+                "crlf" => publicConfig.ReplaceLineEndings("\r\n"),
+                _ => publicConfig,
+            });
+        var cache = TestPathUtils.PathUnder(output, "package-checks", "nuget-packages");
+        var settings = Settings(root.FullName, output) with { UseDeveloperPackages = managedLocal };
         var requests = new List<EvidenceCommandRequest>();
         var producer = new PackageChecksProducer(settings, async (request, _) =>
         {
@@ -62,7 +77,12 @@ public sealed class PackageChecksProducerTests
         Assert.All(requests, request =>
         {
             Assert.Equal(Path.GetFullPath(root.FullName), request.WorkingDirectory);
-            Assert.Equal(cache, request.Environment["NUGET_PACKAGES"]);
+            if (inheritPackages)
+                Assert.False(request.Environment.ContainsKey("NUGET_PACKAGES"));
+            else
+                Assert.Equal(cache, request.Environment["NUGET_PACKAGES"]);
+            Assert.False(request.Environment.ContainsKey("NUGET_HTTP_CACHE_PATH"));
+            Assert.False(request.Environment.ContainsKey("NUGET_SCRATCH"));
             Assert.Equal(settings.DotnetPath, request.Environment["DOTNET_HOST_PATH"]);
             Assert.StartsWith(Path.GetDirectoryName(settings.DotnetPath) + Path.PathSeparator, request.Environment["PATH"], StringComparison.Ordinal);
             Assert.DoesNotContain("restore", request.Arguments);
@@ -71,7 +91,9 @@ public sealed class PackageChecksProducerTests
         var version = ValueAfter(requests[2].Arguments, "--package-version");
         Assert.Matches("^0\\.0\\.0-evidence\\.[0-9a-f]{32}$", version);
         Assert.Contains("--configuration", requests[0].Arguments);
-        Assert.Contains("--property:RestoreConfigFile=" + Path.Join(root.FullName, "NuGet.package-gate.config"), requests[0].Arguments);
+        Assert.Contains("--property:RestoreConfigFile=" + config, requests[0].Arguments);
+        Assert.Equal(inheritPackages, requests[0].Arguments.Contains("--property:RestoreLockedMode=true"));
+        Assert.Equal(!inheritPackages, Directory.Exists(cache));
         Assert.Equal("Release", ValueAfter(requests[0].Arguments, "--configuration"));
         Assert.Contains(artifacts.WrittenArtifacts, a => a.LogicalName == "package-manifest");
         Assert.Contains(artifacts.WrittenArtifacts, a => a.LogicalName == "package-report");

@@ -23,8 +23,9 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
     /// <summary>Requires the additional Keycloak captures and same-run primary compiler symbols.</summary>
     internal bool IncludeKeycloakNativeCoverage { get; init; }
 
-    /// <summary>Optional stable, private local package-gate restore cache. Consumer proof caches are independent.</summary>
-    internal string? PackageRestoreCache { get; init; }
+    /// <summary>Allows locked public package-gate restores to inherit NuGet's global packages folder.
+    /// Defaults to an isolated restore under the run output. Consumer proofs choose their own caches.</summary>
+    internal bool UseDeveloperPackages { get; init; }
 
     /// <summary>Optional same-run CI collection to verify and gate instead of collecting again. Never used for local patches.</summary>
     internal string? CoverageCollectionDirectory { get; init; }
