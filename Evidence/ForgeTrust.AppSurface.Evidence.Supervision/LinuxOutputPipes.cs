@@ -48,6 +48,9 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
 {
     private readonly SafeFileHandle _stdoutWrite;
     private readonly SafeFileHandle _stderrWrite;
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+    private readonly PipeReader? _stderrReader;
+#endif
     /// <summary>Gets the original paired pumps for account settlement after the stop attempt.</summary>
     internal SupervisionOutputPipeOwnership Ownership { get; }
 
@@ -56,8 +59,22 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     {
         _stdoutWrite = stdoutWrite;
         _stderrWrite = stderrWrite;
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+        _stderrReader = stderr as PipeReader;
+#endif
         Ownership = new(stdout, stderr, stdoutWrite, stderrWrite);
     }
+
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+    /// <summary>Arms only the worker's original stderr pump before starting its collector.</summary>
+    internal Task<bool> ObserveCancellationPhase()
+    {
+        var reader = _stderrReader ?? throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
+        var matcher = new LinuxCancellationPhaseMatcher(LinuxAllocationCancellation.PhaseFrame(LinuxRunWorkspace.SlotCase));
+        reader.ObserveCancellationPhase(matcher);
+        return matcher.Completion;
+    }
+#endif
 
     /// <summary>Gets the borrowed stdout write handle for typed D-Bus WriteVariantHandle serialization.</summary>
     /// <remarks>Do not dispose, retarget or use after CloseWriteCopies; the actual start operation must join first.</remarks>
@@ -153,10 +170,30 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     /// <remarks>The paired collector exclusively uses asynchronous reads. FileStream retains descriptor ownership.</remarks>
     private sealed class PipeReader(SafeFileHandle handle) : FileStream(handle, FileAccess.Read, bufferSize: 1)
     {
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+        private LinuxCancellationPhaseMatcher? _cancellationPhase;
+
+        /// <summary>Registers the one worker-only phase check before the first read.</summary>
+        internal void ObserveCancellationPhase(LinuxCancellationPhaseMatcher matcher)
+        {
+            if (_cancellationPhase is not null) throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidSequence);
+            _cancellationPhase = matcher;
+        }
+#endif
+
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
             ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = ReadPipeAsync(buffer, cancellationToken);
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+            if (_cancellationPhase is { } matcher) return matcher.ObserveReadAsync(read, buffer);
+#endif
+            return read;
+        }
+
+        private async ValueTask<int> ReadPipeAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
             const int interrupted = 4, wouldBlock = 11;
             while (true)

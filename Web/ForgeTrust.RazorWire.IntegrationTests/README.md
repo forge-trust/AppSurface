@@ -30,13 +30,15 @@ It also includes an AppSurface Docs browser regression test that runs against `W
 
 The [stream-ordering browser cases](RazorWireMvcPlaywrightTests.cs) exercise the
 [SWR rendering contract](../ForgeTrust.RazorWire/Docs/swr-stream-ordering.md) with one or eight writers,
-holding the stale response before delivery or at its selected frame render. Their local Playwright route
-marks the controlled responses with `X-RazorWire-Test-Response` and adds `data-swr-test-response` only to
+holding the stale response before delivery or at its selected frame render. Each case starts an unmarked
+reload first to reproduce a background refresh racing the test. Playwright intercepts only the distinct
+stale and fresh query URLs so the background request cannot take the stale response's place.
+The route marks the controlled responses with `X-RazorWire-Test-Response` and adds `data-swr-test-response` only to
 the stale incoming frame. The render pause matches that frame marker. The browser observer wraps the
 pinned Turbo response receivers and records completion after the original receiver returns, including
 an intentional stale discard; receiver exceptions remain observable failures.
 
-These markers exist only in the test context. The fresh control uses a unique query URL and must remove
+These markers exist only in the test context. The fresh control must remove
 the local sentinel and retain every streamed user. Do not use a shared `reload().then(...)` flag as a
 response-completion signal: pinned Turbo has one visit resolver per frame, so an overlapping earlier
 response can fulfill a later visit's promise before that later response renders. Keep both response

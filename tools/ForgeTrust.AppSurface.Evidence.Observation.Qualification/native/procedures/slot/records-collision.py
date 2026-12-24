@@ -1,4 +1,4 @@
-"""Verify a single source-selected slot collision against the original joined output."""
+"""Verify one source-selected allocation failure against the original joined output."""
 
 import base64
 import hashlib
@@ -12,10 +12,13 @@ ARCHIVE_NAMES = BASELINE_NAMES | {"negative-descriptor.json", "negative-account-
 SENTINEL = b"issue779-owned-slot-sentinel\n"
 SENTINEL_HASH = hashlib.sha256(SENTINEL).hexdigest()
 MARKER = b"ASEVDOBS:Allocate:Io\n"
+CANCEL_MARKER = b"ASEVDOBS:Allocate:Cancelled\n"
+COLLISIONS = ("N05", "N06")
+CANCELLATIONS = {"N08": ("BeforeAllocation", "None"), "N09": ("BeforeActivation", "Completed")}
 FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
 WORKER_ERROR = b"ASEVD409: Fresh output allocation or activation failed." + FIX
 ROOT_ERROR = b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX
-# The worker terminates before EXIT. Only this specific server failure can accompany a collision.
+# The worker terminates before EXIT. Only this specific server failure can accompany an allocation rejection.
 CONTROL_FAILURE = {"stage": "WorkerTerminalTaskCompleted", "operation": None,
                    "error_kind": "Unknown", "diagnostic_code": None}
 ROOT_FAILURE = {"schema": "evidence-native-observation-failure-v4", "phase": "ServerRun",
@@ -68,6 +71,29 @@ def _inspection(case, before, after, ids):
     require(after == dict(before, phase="post_join"), "slot-substitution")
 
 
+def _checkpoint(case, before, after, ids):
+    fields = {"schema", "control", "phase", "accounts", "parent", "replacement", "slot", "signal"}
+    signal = 2 if case in CANCELLATIONS else 0
+    for record, phase, expected_signal in ((before, "setup", 0), (after, "post_join", signal)):
+        require(type(record) is dict and set(record) == fields
+                and record["schema"] == "issue779-slot-lifecycle-inspection-v1"
+                and record["phase"] == phase and record["control"] == case
+                and type(record["signal"]) is int and record["signal"] == expected_signal
+                and record["accounts"] == list(ids) and all(type(n) is int for n in record["accounts"]),
+                "slot-checkpoint")
+        parent = record["parent"]
+        _metadata(parent, ids[0], ids[1], 0o40700)
+        for name, selected in (("replacement", "N07"), ("slot", "N09")):
+            other = record[name]
+            if case != selected:
+                require(other is None, "slot-unexpected-directory")
+                continue
+            _metadata(other, ids[0], ids[1], 0o40700)
+            require(other["inode"] != parent["inode"]
+                    and all(other[k] == parent[k] for k in ("device_major", "device_minor")), "slot-identity")
+    require(after == dict(before, phase="post_join", signal=signal), "slot-substitution")
+
+
 def _worker_stderr(raw, case):
     data = decode(raw)
     require(type(data) is dict and set(data) == {"schema", "stdout_base64", "stderr_base64", "stdout_bytes",
@@ -79,32 +105,46 @@ def _worker_stderr(raw, case):
     stderr = base64.b64decode(data["stderr_base64"], validate=True)
     require(base64.b64encode(stderr).decode("ascii") == data["stderr_base64"]
             and len(stderr) == data["stderr_bytes"], "slot-worker-encoding")
-    failure, newline, tail = stderr.partition(b"\n")
-    require(0 < len(failure) < 1024 and b"\r" not in failure and newline and tail == MARKER + WORKER_ERROR,
+    body, terminal, expected = stderr, MARKER + WORKER_ERROR, ALLOCATION
+    if case == "N07":
+        expected = dict(ALLOCATION, operation="CheckParentIdentity", nativeErrno=None)
+    elif case in CANCELLATIONS:
+        phase, operation = CANCELLATIONS[case]
+        frame = {"schema": "issue779-cancellation-phase-v1", "case": case, "phase": phase, "native_authority": False}
+        first, _, body = stderr.partition(b"\n")
+        require(first == json.dumps(frame, separators=(",", ":")).encode(), "slot-worker-phase")
+        expected = dict(ALLOCATION, phase=phase, operation=operation, stageOutcome="Cancelled",
+                        terminalCode="CallerCancelled", errorClass="Cancelled", nativeErrno=None)
+        terminal = CANCEL_MARKER + f"ASEVDOBS-CLOSED:{case}\n".encode() + WORKER_ERROR
+    failure, newline, tail = body.partition(b"\n")
+    require(0 < len(failure) < 1024 and b"\r" not in failure and newline and tail == terminal,
             "slot-worker-terminal")
     allocation = decode(failure)
-    require(allocation == ALLOCATION and type(allocation["nativeErrno"]) is int, "slot-worker-allocation")
+    require(allocation == expected and type(allocation["nativeErrno"]) is type(expected["nativeErrno"]),
+            "slot-worker-allocation")
     return stderr
 
 
 def _fixture_result(members, *, source, base, generation, case):
-    require(case in ("N05", "N06") and members["logs/n01.stdout"] == b""
+    family = "collision" if case in COLLISIONS else "lifecycle"
+    disposition = "removed" if case in CANCELLATIONS else "quarantined"
+    require(case in (*COLLISIONS, "N07", *CANCELLATIONS) and members["logs/n01.stdout"] == b""
             and not {"raw-evidence-plan.json", "raw-evidence-manifest.json", "raw-evidence-summary.json",
                      "final-files.sha256"}.intersection(members), "slot-no-publication")
     result = decode(members["fixture-result.json"])
     run, policy = result["generation"], result["policy_sha256"]
     require(re.fullmatch("[0-9a-f]{32}", run) and re.fullmatch("[0-9a-f]{64}", policy)
             and result == {
-                "schema": "issue779-slot-collision-v1", "control": case, "generation": run,
+                "schema": f"issue779-slot-{family}-v1", "control": case, "generation": run,
                 "input_generation": generation, "source_revision": source, "base_revision": base,
                 "policy_sha256": policy, "owner_unit": f"appsurface-evidence-owner-{run}.service",
                 "worker_unit": f"appsurface-evidence-worker-{run}.service", "root_exit": 1, "n02_exit": 1,
-                "n03_exit": 0, "n03_result_sha256": result["n03_result_sha256"], "account_disposition": "quarantined",
+                "n03_exit": 0, "n03_result_sha256": result["n03_result_sha256"], "account_disposition": disposition,
                 "owned_process_groups_joined": True, "trusted_enabled": False, "native_acceptance": False,
             } and all(type(result[k]) is int for k in ("root_exit", "n02_exit", "n03_exit"))
             and all(type(result[k]) is bool for k in ("owned_process_groups_joined", "trusted_enabled", "native_acceptance")),
             "slot-result")
-    require(members["fixture-stdout.log"].endswith(f"{case}_SLOT_COLLISION_TERMINAL\n".encode()),
+    require(members["fixture-stdout.log"].endswith(f"{case}_SLOT_{family.upper()}_TERMINAL\n".encode()),
             "slot-fixture-terminal")
     policy_record = (f"  /run/appsurface-evidence-fixture/{run}/request.json\n"
                      f"{policy}  /var/lib/appsurface-evidence-fixture/{run}/tool/fixture-policy.json\n").encode()
@@ -114,13 +154,14 @@ def _fixture_result(members, *, source, base, generation, case):
     return run, policy
 
 
-def _root_frames(raw):
+def _root_frames(raw, case):
     require(len(raw) <= 14336 and b"\r" not in raw, "slot-root-bound")
     lines = raw.splitlines(keepends=True)
     require(len(lines) == 7 and all(line.endswith(b"\n") and len(line) <= cap for line, cap in
             zip(lines, (1025, 1025, 4097, 4097, 64, 1024, 512))), "slot-root-framing")
     setup, joined, kernel, worker, marker, failure, error = lines
-    require(marker == MARKER and decode(failure) == ROOT_FAILURE and error == ROOT_ERROR, "slot-root-terminal")
+    expected_marker = CANCEL_MARKER if case in CANCELLATIONS else MARKER
+    require(marker == expected_marker and decode(failure) == ROOT_FAILURE and error == ROOT_ERROR, "slot-root-terminal")
     return decode(setup), decode(joined), kernel, worker
 
 
@@ -129,8 +170,11 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
     try:
         run, policy = _fixture_result(members, source=source, base=base, generation=generation, case=case)
         ids = _accounts(members["negative-account-ids.tsv"])
-        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"])
-        _inspection(case, before, after, ids)
+        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"], case)
+        if case in COLLISIONS:
+            _inspection(case, before, after, ids)
+        else:
+            _checkpoint(case, before, after, ids)
         live = members["worker-live.json"]
         require(len(live) <= 4096, "slot-identity-bound")
         descriptor = require_slot_identity(

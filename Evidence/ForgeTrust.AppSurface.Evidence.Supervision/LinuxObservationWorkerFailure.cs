@@ -14,6 +14,9 @@ internal enum LinuxObservationWorkerPhase
     Exit,
 }
 
+/// <summary>Closed phases of the allocation/activation callback; None means it was not entered.</summary>
+internal enum EvidenceAllocationPhase { None, BeforeAllocation, Allocation, BeforeActivation, Activation, Completed }
+
 /// <summary>Transfers only closed diagnostics from the original joined stderr pump.</summary>
 internal static class LinuxObservationWorkerFailure
 {

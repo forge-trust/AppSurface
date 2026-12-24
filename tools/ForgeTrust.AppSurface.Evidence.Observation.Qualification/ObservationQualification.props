@@ -2,12 +2,15 @@
   <!-- Preserve the build-property path used by the native N01–N03 runner. -->
   <PropertyGroup>
     <EvidencePrivateQualification Condition="'$(EvidencePrivateQualification)' == ''">None</EvidencePrivateQualification>
-    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N05'">$(DefineConstants);EVIDENCE_PRIVATE_N05</DefineConstants>
-    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N06'">$(DefineConstants);EVIDENCE_PRIVATE_N06</DefineConstants>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N05'">$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N05</DefineConstants>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N06'">$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N06</DefineConstants>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N07'">$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N07</DefineConstants>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N08'">$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N08</DefineConstants>
+    <DefineConstants Condition="'$(EvidencePrivateQualification)' == 'N09'">$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N09</DefineConstants>
   </PropertyGroup>
   <Target Name="ValidateEvidencePrivateQualification" BeforeTargets="PrepareForBuild">
-    <Error Condition="'$(EvidencePrivateQualification)' != 'None' and '$(EvidencePrivateQualification)' != 'N05' and '$(EvidencePrivateQualification)' != 'N06'"
-           Text="EvidencePrivateQualification must be None, N05 or N06." />
+    <Error Condition="'$(EvidencePrivateQualification)' != 'None' and '$(EvidencePrivateQualification)' != 'N05' and '$(EvidencePrivateQualification)' != 'N06' and '$(EvidencePrivateQualification)' != 'N07' and '$(EvidencePrivateQualification)' != 'N08' and '$(EvidencePrivateQualification)' != 'N09'"
+           Text="EvidencePrivateQualification must be None, N05, N06, N07, N08 or N09." />
   </Target>
   <Target Name="RejectPrivateEvidenceQualificationPackage" BeforeTargets="Pack">
     <Error Condition="'$(EvidencePrivateQualification)' != 'None'"
