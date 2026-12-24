@@ -79,7 +79,7 @@ Use `--profile` on `explain` and `run` by itself as the selection input. Combini
 
 ### Schedule and manual workflow
 
-Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier needs a version that supports evidence contract 1.2. Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
+Set the trusted repository variables `EVIDENCE_NUGET_SOURCE` and `EVIDENCE_CLI_VERSION` to the approved feed and exact coordinated package version. The verifier must support contract 1.2 for named selection and 1.3 if any profile in the policy declares [scoped project isolation](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects). Configure the policy, solution, and overall-only profile in the workflow source. The checkout's `global.json` pins its SDK.
 
 ```yaml
 name: Full evidence

@@ -1,12 +1,51 @@
 # Skoolit Persistence fixture extraction
 
-The adoption question is whether Skoolit can delete its PostgreSQL database lifecycle while retaining the speed and behavior of its existing optimized fixture. The control is [Skoolit main at 858cdf74](https://github.com/forge-trust/skoolit/tree/858cdf74bca123d36ce205fc6528a6fad9a566ba). The earlier [Durable Work and Flow experiment](https://github.com/forge-trust/AppSurface/issues/931) compared template clones with fresh databases in a different workload.
+**Include the [PostgreSQL testing package](../../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/README.md) in the next coordinated public preview.** The Linux trial against [Skoolit at c582b076](https://github.com/forge-trust/skoolit/tree/c582b07661da5bd81e242a43a52241456cbe9ce0) passed the cleanup and performance criteria. Skoolit can delegate the database lifecycle to AppSurface while preserving observed suite performance and isolation. Adoption in Skoolit is a separate change.
 
-## Decision
+## Compatibility and preview scope
+
+AppSurface owns compatibility for the [PostgreSQL testing package](../../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/README.md) under the [pre-1.0 upgrade policy](../../releases/upgrade-policy.md). The supported boundary covers database identity, cloning, the advisory lock protocol, cancellation and cleanup. Skoolit owns its schema, per-project key assignments, server provisioning and host receipts.
+
+The [current Skoolit fixture](https://github.com/forge-trust/skoolit/blob/c582b07661da5bd81e242a43a52241456cbe9ce0/tests/Skoolit.Tests.Shared/PostgresTestSupport.cs) changed after the original measurements. It selects [WAL_LOG on Linux servers](https://github.com/forge-trust/skoolit/blob/c582b07661da5bd81e242a43a52241456cbe9ce0/docs/testing/postgres-clone-tail.md#ordinary-disk-on-linux) and [separate catalog keys](https://github.com/forge-trust/skoolit/blob/c582b07661da5bd81e242a43a52241456cbe9ce0/docs/testing/postgres-catalog-lock-performance.md) for Web and Persistence Integration. AppSurface now supports those choices and coordinates cluster readers with role initialization across the keys. The [1 GiB memory-backed data directory](https://github.com/forge-trust/skoolit/blob/c582b07661da5bd81e242a43a52241456cbe9ce0/docs/testing/core-postgres-tmpfs-decision.md) is a host setting. Durability settings stay enabled.
+
+The package suite passed all 90 tests on Linux ARM64 with PostgreSQL 17.5 on a 1 GiB tmpfs and on macOS ARM64 with PostgreSQL 17.12. Server logs recorded 28 clone statements per run, all `WAL_LOG` on Linux and all `FILE_COPY` on macOS. Both catalogs returned to the three built-in databases. This verifies the two server paths independently of the consumer measurements.
+
+## Linux acceptance on 23 December 2026
+
+The [Skoolit cleanup procedure](https://github.com/forge-trust/skoolit/blob/c582b07661da5bd81e242a43a52241456cbe9ce0/docs/testing/postgres-template-cleanup.md#focused-proof-commands) passed on Linux ARM64. The test host restored `ForgeTrust.AppSurface.PostgreSql.Testing` version `0.2.0-rc.fixture.2` from a local feed. The restored archive matched SHA-256 `659f2e900cad529ee386bf69630ff5331ca6604fa8a4ac8f3a36ddf444d7ab6c`. This version identifies the local proof only. Install the [coordinated preview](../../packages/README.md) once released.
+
+The consumer used .NET SDK 10.0.405, Npgsql 10.0.4 and disposable PostgreSQL 16.16 on a 1 GiB tmpfs with fsync, synchronous commit and full-page writes enabled. The temporary adapter retained Skoolit's EF initialization, project keys and receipt writer. It delegated fresh databases, clones, cluster locks and teardown to the installed package. The parent executed once with both process-proof switches and required PostgreSQL enabled. All five child scenarios completed in 26.38 seconds of parent test time. Success, assertion failure and xUnit timeout produced the expected cleanup receipts and coverage. The missing-completion and pre-start cases produced the expected missing records. Only `postgres`, `template0` and `template1` were present before and after.
+
+The parent also passed against PostgreSQL 17.10 on Linux ARM64 with the same five scenarios and unchanged database inventory. Both runs set `SKOOLIT_TEMPLATE_CLEANUP_PROCESS_PROOF=1`, `SKOOLIT_REQUIRE_TEMPLATE_CLEANUP_PROCESS_PROOF=1` and `SKOOLIT_REQUIRE_POSTGRES_TESTS=1`. The child processes collected XPlat coverage. These fault-injection runs were separate from timing.
+
+The separate [Persistence Integration project](https://github.com/forge-trust/skoolit/tree/c582b07661da5bd81e242a43a52241456cbe9ce0/tests/Skoolit.Persistence.Integration.Tests) also passed 2,228 of 2,228 tests on both fixtures, with identical case names and outcomes. The adapter replaced tests of private helper internals with observable database and lock behavior. Each arm used an isolated PostgreSQL 17.10 cluster, paired two host receipts, removed all three registered templates and returned to its initial database inventory. The final catalogs matched. These runs checked compatibility only.
+
+## Linux performance on 23 December 2026
+
+The [performance criterion](#performance-criterion) passed. The ratio of medians was 0.9924, a 0.76% decrease. Four of five pairs stayed within the 5% slowdown limit. The first pair exceeded it. Variation across runs makes this evidence for preserved performance, with no clear speedup.
+
+| Pair | First to run | Skoolit fixture (s) | AppSurface fixture (s) | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Skoolit | 91.120 | 99.333 | +9.01% |
+| 2 | AppSurface | 126.823 | 121.749 | −4.00% |
+| 3 | Skoolit | 112.139 | 107.724 | −3.94% |
+| 4 | AppSurface | 106.685 | 108.271 | +1.49% |
+| 5 | Skoolit | 108.544 | 107.392 | −1.06% |
+| **Median** | | **108.544** | **107.724** | **−0.76%** |
+
+Each arm used a fresh PostgreSQL 17.10 cluster with a 1 GiB tmpfs, a 2 GiB server container limit and the durability settings above. Both used the same SDK and Npgsql version as the acceptance runs. After an uncounted warm-up per arm, the [coverage command](#performance-criterion) ran with AppSurface CLI `0.2.0-preview.15`. Elapsed time includes coverage and teardown and excludes cluster preparation. Median absolute deviations were 3.595 seconds for Skoolit, 0.546 seconds for AppSurface and 0.0288 for paired ratios.
+
+Both warm-ups and all ten measured runs passed all 456 cases in the current `Skoolit.Persistence.Tests` project. The JUnit case and outcome fingerprint was `5c4096ea6394922e9ef294759e00eeed5f0b87c3992860d56d9a704571f39072`. Each run matched two host start/completion pairs and verified removal of three templates. Database inventories were unchanged. Final roles, memberships and schemas matched across arms, with no remaining test clients. Persistence Integration now has a separate project, so these times only compare fixtures within the current suite.
+
+Two earlier attempts were discarded in full. The first lost the baseline server to a 1 GiB container memory limit. The second found different inheritance flags on three recovery roles after initialization. For the final series, each disposable cluster started with `skoolit_recovery_authority_owner`, `skoolit_recovery_curation_handoff` and `skoolit_recovery_evidence_reader` set to `NOLOGIN NOINHERIT`. Both warm-ups and all five pairs ran again with those identical preconditions. This setup is confined to the benchmark.
+
+## Original macOS adoption decision
+
+The original control was [Skoolit at 858cdf74](https://github.com/forge-trust/skoolit/tree/858cdf74bca123d36ce205fc6528a6fad9a566ba). The earlier [Durable Work and Flow experiment](https://github.com/forge-trust/AppSurface/issues/931) compared template clones with fresh databases in a different workload.
 
 **Adopt the AppSurface lifecycle for Skoolit Persistence, subject to the normal Linux release checks.** The final consumer removes 523 lines from its shared helper and 400 net lines of downstream C# including tests. The five-pair local trial met both predeclared speed criteria. The median changed from 415.6 to 411.6 seconds, 0.95% faster. Run-to-run variation was much larger than that difference. The reason to adopt is transferring lifecycle maintenance while preserving observed suite performance and database isolation.
 
-## Measured wall time
+## Original macOS wall time
 
 Each row compares one run of the existing optimized Skoolit fixture with one run of the final AppSurface consumer. Times include the coverage runner and host teardown. Negative values mean the candidate completed sooner.
 
@@ -28,7 +67,7 @@ The [AppSurface package](../../PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testi
 
 ## Reproducing the trial dependency
 
-The source commit is `1ad8236004a8317aff49768b29e64dbdff4b9efa`. From a checkout of that commit with the AppSurface GitHub origin, use the pinned .NET 10.0.402 SDK and a new output directory:
+The original macOS trial used source commit `1ad8236004a8317aff49768b29e64dbdff4b9efa`. From a checkout of that commit with the AppSurface GitHub origin, use the pinned .NET 10.0.402 SDK and a new output directory.
 
 ```sh
 dotnet pack PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing -c Release \
@@ -42,7 +81,7 @@ Two independent checkouts produced identical package bytes. The SHA-256 of `Forg
 
 The predeclared bound permits at most a 5% increase in median elapsed time for the complete Skoolit Persistence test project. At least four of five alternating pairs must also fall within that bound. Each arm gets an uncounted warm-up. The benchmark uses real PostgreSQL, Release binaries, the same case inventory and outcomes, and the same coverage collector. Each run must clean its owned templates and disposable databases.
 
-The comparison uses the [Skoolit benchmark runbook](https://github.com/forge-trust/skoolit/blob/858cdf74bca123d36ce205fc6528a6fad9a566ba/docs/testing/issue1002-coverage-benchmark.md) and AppSurface CLI `0.2.0-preview.14`. After independent Release builds and tool restore in each checkout, run the collector against the full project. Set `SKOOLIT_REQUIRE_POSTGRES_TESTS=1` and point `SKOOLIT_POSTGRES_TEST_CONNECTION` at the dedicated PostgreSQL 17.12 instance. Use a fresh output directory and cleanup-receipt request for every run.
+The original macOS comparison used the [Skoolit benchmark runbook](https://github.com/forge-trust/skoolit/blob/858cdf74bca123d36ce205fc6528a6fad9a566ba/docs/testing/issue1002-coverage-benchmark.md), PostgreSQL 17.12 and AppSurface CLI `0.2.0-preview.14`. After independent Release builds and tool restore in each checkout, run the collector against the full project. Set `SKOOLIT_REQUIRE_POSTGRES_TESTS=1` and point `SKOOLIT_POSTGRES_TEST_CONNECTION` at the dedicated instance. Use a fresh output directory and cleanup-receipt request for every run.
 
 ```bash
 dotnet tool run appsurface -- coverage run \

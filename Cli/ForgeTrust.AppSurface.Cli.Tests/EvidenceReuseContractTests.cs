@@ -142,6 +142,8 @@ public sealed class EvidenceReuseContractTests
     [Theory]
     [InlineData("1.1")]
     [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ReusedResultClosesCurrentObligationButIsInformationalAndCannotPassGateAdmission(string version)
     {
         var producer = new EvidenceProducerDeclaration("p", "kind", "1", [], ["assert"], [], 30);
@@ -178,6 +180,8 @@ public sealed class EvidenceReuseContractTests
     [Theory]
     [InlineData("1.1")]
     [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ReusedResultRequiresProvenanceAndCannotSkipResourceNeededByFreshProducer(string version)
     {
         var reused = new EvidenceProducerResult("p", EvidenceProducerOutcome.Reused, ["assert"]);
@@ -583,6 +587,8 @@ public sealed class EvidenceReuseContractTests
     [Theory]
     [InlineData("1.1")]
     [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ExtendedManifestSortsArtifactInventoryAndRejectsCaseCollidingDestinations(string version)
     {
         var profile = ReusePlan().Profile;
@@ -602,6 +608,8 @@ public sealed class EvidenceReuseContractTests
     [Theory]
     [InlineData("1.1")]
     [InlineData("1.2")]
+    [InlineData("1.3")]
+    [InlineData("1.4")]
     public void IncompleteProducerMayOmitRequiredArtifactsInExtendedManifest(string version)
     {
         var profile = ReusePlan().Profile;
@@ -662,9 +670,30 @@ public sealed class EvidenceReuseContractTests
     private static EvidencePlan CreatePlan(EvidenceProfile profile, string version)
     {
         var policy = new EvidencePolicy("policy", "1", profile.Id, [profile], []);
-        if (version == "1.2")
+        if (version == "1.3")
         {
-            return new EvidencePlanner().ResolveProfile(policy, profile.Id);
+            // An unselected scoped producer exercises the 1.3 reader without changing the selected reuse workload.
+            var scoped = EvidenceScopedCoveragePlannerTests.CreateProducer();
+            scoped = scoped with
+            {
+                CoverageExecution = new EvidenceCoverageExecutionOptions { ExclusiveTestProjects = scoped.CoverageScope!.Projects },
+            };
+            var other = Assert.Single(EvidenceScopedCoveragePlannerTests.CreatePolicy(scoped).Profiles);
+            policy = policy with { Profiles = [profile, other] };
+        }
+
+        if (version == "1.4")
+        {
+            var producer = TestProducerPolicyFixtures.CreateProducer(new EvidenceTestProject(TestProducerPolicyFixtures.ProjectPath) { Prebuilt = true });
+            var tests = Assert.Single(TestProducerPolicyFixtures.CreatePolicy(producer).Profiles);
+            policy = policy with { Profiles = [profile, tests] };
+        }
+
+        if (version is "1.2" or "1.3" or "1.4")
+        {
+            var named = new EvidencePlanner().ResolveProfile(policy, profile.Id);
+            Assert.Equal(version, named.ContractVersion);
+            return named;
         }
 
         var policyDigest = EvidenceDigest.CanonicalSha256(policy);

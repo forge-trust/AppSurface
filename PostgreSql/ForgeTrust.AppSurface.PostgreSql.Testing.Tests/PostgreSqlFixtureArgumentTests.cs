@@ -143,6 +143,39 @@ public sealed class PostgreSqlFixtureArgumentTests
     }
 
     [Fact]
+    public void CatalogLock_RejectsReservedClusterKey()
+    {
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => new PostgreSqlFixture(PostgreSqlCatalog.ClusterInitializationLockKey));
+        Assert.Equal("databaseCatalogLockKey", error.ParamName);
+    }
+
+    [Fact]
+    public async Task ClusterLocks_RejectMultipleServersBeforeOpeningASession()
+    {
+        const string connection = "Host=server1,server2";
+        var read = await Assert.ThrowsAsync<ArgumentException>(() =>
+            PostgreSqlFixture.WithClusterReadLockAsync(connection, _ => Task.CompletedTask));
+        var write = await Assert.ThrowsAsync<ArgumentException>(() =>
+            PostgreSqlFixture.WithClusterInitializationLockAsync(connection, _ => Task.CompletedTask));
+
+        Assert.Equal("connectionString", read.ParamName);
+        Assert.Equal("connectionString", write.ParamName);
+    }
+
+    [Fact]
+    public void WithClusterReadLockAsync_RejectsInvalidArguments()
+    {
+        Assert.ThrowsAny<ArgumentException>(() =>
+        {
+            _ = PostgreSqlFixture.WithClusterReadLockAsync(" ", static _ => Task.CompletedTask);
+        });
+        Assert.Throws<ArgumentNullException>(() =>
+        {
+            _ = PostgreSqlFixture.WithClusterReadLockAsync("Host=localhost", null!);
+        });
+    }
+
+    [Fact]
     public void WithClusterInitializationLockAsync_RejectsInvalidArguments()
     {
         Assert.ThrowsAny<ArgumentException>(() =>

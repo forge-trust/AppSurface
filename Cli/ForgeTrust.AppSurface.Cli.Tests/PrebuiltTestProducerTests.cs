@@ -633,7 +633,7 @@ public sealed class PrebuiltTestProducerTests
                 MinimumTests = scenario == "minimum" ? 3 : 2,
             };
             Declaration = TestProducerPolicyFixtures.CreateProducer(project);
-            Plan = new EvidencePlan("1.3", "sample", "", "",
+            Plan = new EvidencePlan("1.4", "sample", "", "",
                 new EvidenceProfile("tests", EvidenceProfileScope.Targeted, [], [Declaration], []), [], [], "")
             {
                 TestBuild = Binding,

@@ -56,7 +56,7 @@ internal sealed record TestBuildRecord(
 /// <summary>One reader shared by explain, run and verification. The caller must still check the preserved files.</summary>
 internal static class TestBuildRecordReader
 {
-    /// <summary>Identifies selected declarations, independently of unselected version-1.3 profiles.</summary>
+    /// <summary>Identifies selected declarations, independently of unselected prebuilt declarations.</summary>
     internal static bool Selected(EvidencePlan plan) => plan.SelectsPrebuiltTests();
 
     /// <summary>Rejects unsupported selections before any project or Docker process is launched.</summary>

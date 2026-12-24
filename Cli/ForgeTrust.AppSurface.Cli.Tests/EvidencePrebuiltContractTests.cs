@@ -81,7 +81,7 @@ public sealed class EvidencePrebuiltContractTests
             ? planner.ResolveProfile(policy, "tests")
             : planner.Resolve(policy, [new NormalizedDiffPath("scripts/build.sh")]);
 
-        Assert.Equal("1.3", draft.ContractVersion);
+        Assert.Equal("1.4", draft.ContractVersion);
         Assert.Null(draft.TestBuild);
         Assert.False(EvidenceManifestBuilder.VerifyPlanIntegrity(draft));
         Assert.False(TestBuildRecordReader.MatchesRecordedSelection(planner, draft));
@@ -115,6 +115,41 @@ public sealed class EvidencePrebuiltContractTests
         Assert.False(TestBuildRecordReader.MatchesRecordedSelection(planner, edited));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrebuiltContractIncludesStructuredCoverageInEitherProfileOrder(bool coverageFirst)
+    {
+        var producer = CreateProducer(new EvidenceTestProject(ProjectPath) { Prebuilt = true });
+        var tests = Assert.Single(CreatePolicy(producer).Profiles);
+        var scoped = EvidenceScopedCoveragePlannerTests.CreateProducer();
+        scoped = scoped with
+        {
+            CoverageExecution = new EvidenceCoverageExecutionOptions { ExclusiveTestProjects = scoped.CoverageScope!.Projects },
+        };
+        var policy = EvidenceScopedCoveragePlannerTests.CreatePolicy(scoped);
+        var coverage = Assert.Single(policy.Profiles);
+        policy = policy with { Profiles = coverageFirst ? [coverage, tests] : [tests, coverage] };
+
+        var planner = new EvidencePlanner();
+        var coverageOnly = planner.Resolve(policy, [new NormalizedDiffPath("src/a.cs")]);
+        Assert.Equal(coverage.Id, coverageOnly.Profile.Id);
+        var draft = planner.ResolveProfile(policy, tests.Id);
+        Assert.False(EvidenceManifestBuilder.VerifyPlanIntegrity(draft));
+        var bound = TestBuildRecordReader.BindTestBuild(draft, Binding);
+        Assert.Null(coverageOnly.TestBuild);
+        Assert.Equal(Binding, bound.TestBuild);
+        foreach (var plan in new[] { coverageOnly, bound })
+        {
+            Assert.Equal("1.4", plan.ContractVersion);
+            var read = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
+            Assert.True(EvidenceManifestBuilder.VerifyPlanIntegrity(read));
+            Assert.True(TestBuildRecordReader.MatchesRecordedSelection(planner, read));
+            var downgraded = plan with { ContractVersion = "1.3", TestBuild = null };
+            Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(downgraded)));
+        }
+    }
+
     [Fact]
     public void UnselectedPrebuiltDeclarationRaisesVersionWithoutRequiringBinding()
     {
@@ -130,7 +165,7 @@ public sealed class EvidencePrebuiltContractTests
         var namedPlan = planner.ResolveProfile(policy, "tests");
         foreach (var plan in new[] { pathPlan, namedPlan })
         {
-            Assert.Equal("1.3", plan.ContractVersion);
+            Assert.Equal("1.4", plan.ContractVersion);
             Assert.Null(plan.TestBuild);
             Assert.True(EvidenceManifestBuilder.VerifyPlanIntegrity(plan));
             Assert.True(TestBuildRecordReader.MatchesRecordedSelection(planner, plan));
@@ -142,6 +177,7 @@ public sealed class EvidencePrebuiltContractTests
     [InlineData("1.0")]
     [InlineData("1.1")]
     [InlineData("1.2")]
+    [InlineData("1.3")]
     public void PrebuiltPlansCannotBeDowngradedEvenWhenRehashed(string version)
     {
         var draft = Resolve(CreateProducer(new EvidenceTestProject(ProjectPath) { Prebuilt = true }));
@@ -188,7 +224,7 @@ public sealed class EvidencePrebuiltContractTests
         unexpected = unexpected with { PlanDigest = EvidenceDigest.CanonicalSha256(unexpected) };
         Assert.False(EvidenceManifestBuilder.VerifyPlanIntegrity(unexpected));
         Assert.False(TestBuildRecordReader.MatchesRecordedSelection(new EvidencePlanner(), unexpected));
-        var relabelled = plain with { ContractVersion = "1.3", PlanDigest = string.Empty };
+        var relabelled = plain with { ContractVersion = "1.4", PlanDigest = string.Empty };
         relabelled = relabelled with { PlanDigest = EvidenceDigest.CanonicalSha256(relabelled) };
         Assert.False(EvidenceManifestBuilder.VerifyPlanIntegrity(relabelled));
         Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(relabelled)));
@@ -221,7 +257,7 @@ public sealed class EvidencePrebuiltContractTests
     {
         var root = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
         var path = TestPathUtils.PathUnder(root, "Evidence", "ForgeTrust.AppSurface.Evidence.Contracts", "schemas",
-            "evidence-contracts-1.3.schema.json");
+            "evidence-contracts-1.4.schema.json");
         using var schema = JsonDocument.Parse(File.ReadAllText(path));
         var definitions = schema.RootElement.GetProperty("$defs");
         var alternatives = definitions.GetProperty("TestProject").GetProperty("properties").GetProperty("Path").GetProperty("oneOf");
@@ -235,7 +271,7 @@ public sealed class EvidencePrebuiltContractTests
         Assert.False(binding.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal("^[0-9a-f]{64}$", binding.GetProperty("properties").GetProperty("RecordSha256").GetProperty("pattern").GetString());
         Assert.Equal("^[0-9a-f]{64}$", binding.GetProperty("properties").GetProperty("InventorySha256").GetProperty("pattern").GetString());
-        Assert.Equal("1.3", definitions.GetProperty("Manifest").GetProperty("properties").GetProperty("ContractVersion").GetProperty("const").GetString());
+        Assert.Equal("1.4", definitions.GetProperty("Manifest").GetProperty("properties").GetProperty("ContractVersion").GetProperty("const").GetString());
     }
 
     private sealed record ReleasedProject(string Path);

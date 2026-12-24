@@ -1,0 +1,84 @@
+[
+  {
+    "op": "replace",
+    "path": "/$id",
+    "value": "urn:forgetrust:appsurface:evidence-contracts:1.4"
+  },
+  {
+    "op": "replace",
+    "path": "/title",
+    "value": "AppSurface Evidence canonical plan or manifest 1.4"
+  },
+  {
+    "op": "replace",
+    "path": "/description",
+    "value": "Canonical emitted JSON for plans and manifests whose policy declares prebuilt test projects. A selected prebuilt project requires a verified build binding before integrity or gate verification. Runtime validation checks selection, digests and policy replay."
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Plan/properties/ContractVersion/const",
+    "value": "1.4"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/Manifest/properties/ContractVersion/const",
+    "value": "1.4"
+  },
+  {
+    "op": "replace",
+    "path": "/$defs/TestProject/properties/Path",
+    "value": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Project": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "Build": {
+              "const": "prebuilt"
+            },
+            "Configuration": {
+              "const": "Release"
+            }
+          },
+          "required": [
+            "Project",
+            "Build",
+            "Configuration"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/$defs/Plan/properties/TestBuild",
+    "value": {
+      "type": "object",
+      "properties": {
+        "RecordSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "InventorySha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "RecordSha256",
+        "InventorySha256"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

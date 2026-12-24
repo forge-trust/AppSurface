@@ -14,17 +14,23 @@ internal static class EvidenceContractVersions
     /// <summary>The contract that introduced producer reuse.</summary>
     internal const string V11 = "1.1";
 
-    /// <summary>The contract for plans selected by exact policy profile ID and for plans whose policy selects a test group.</summary>
+    /// <summary>The contract that introduced named plans and test group selection.</summary>
     internal const string V12 = "1.2";
 
-    /// <summary>The contract for policies that declare prebuilt test projects.</summary>
+    /// <summary>The contract that introduced structured parallelism for scoped coverage.</summary>
     internal const string V13 = "1.3";
 
+    /// <summary>The contract that introduced protected prebuilt test projects.</summary>
+    internal const string V14 = "1.4";
+
     /// <summary>Checks whether a wire version is recognized. Missing versions are unsupported.</summary>
-    internal static bool IsSupported(string? version) => version is V10 or V11 or V12 or V13;
+    internal static bool IsSupported(string? version) => version == V10 || SupportsExtendedResults(version);
 
     /// <summary>Checks whether a recognized version uses the result, artifact, and reuse rules introduced in 1.1.</summary>
-    internal static bool SupportsExtendedResults(string? version) => version is V11 or V12 or V13;
+    internal static bool SupportsExtendedResults(string? version) => version == V11 || SupportsNamedSelection(version);
+
+    /// <summary>Checks whether the version supports selecting a policy profile by name.</summary>
+    internal static bool SupportsNamedSelection(string? version) => version is V12 or V13 or V14;
 
     /// <summary>Checks the policy snapshot and resolved profile for declarations that require version 1.1.</summary>
     /// <param name="policy">The policy snapshot, including unselected profiles, when present.</param>
@@ -34,18 +40,31 @@ internal static class EvidenceContractVersions
         (policy?.Profiles ?? []).Append(resolvedProfile).Any(static profile =>
             profile.Producers.Any(static producer => producer.RequiresContractVersion11()));
 
-    /// <summary>Checks the policy snapshot and resolved profile for declarations that require version 1.2.</summary>
+    /// <summary>Determines which contract the plan's selection and full set of declarations require.</summary>
     /// <param name="policy">The policy snapshot, including unselected profiles, when present.</param>
-    /// <param name="resolvedProfile">The resolved plan profile, which can combine multiple policy profiles.</param>
-    /// <returns>Whether any producer, selected or not, declares a test project with <see cref="EvidenceTestProject.Group"/>.</returns>
-    internal static bool RequiresVersion12(EvidencePolicy? policy, EvidenceProfile resolvedProfile) =>
-        (policy?.Profiles ?? []).Append(resolvedProfile).Any(static profile =>
-            profile.Producers.Any(static producer => producer.RequiresContractVersion12()));
+    /// <param name="resolvedProfile">The resolved profile, which can combine multiple policy profiles.</param>
+    /// <param name="requestedProfileId">The exact named selection, or null for changed paths.</param>
+    /// <returns>1.4 for prebuilt tests, 1.3 for structured parallelism, 1.2 for names or groups, or null for the 1.0 and 1.1 selection rules.</returns>
+    internal static string? RequiredSelectionVersion(EvidencePolicy? policy, EvidenceProfile resolvedProfile, string? requestedProfileId)
+    {
+        var namedOrGrouped = requestedProfileId is not null;
+        var structuredCoverage = false;
+        foreach (var profile in (policy?.Profiles ?? []).Append(resolvedProfile))
+        {
+            foreach (var producer in profile.Producers)
+            {
+                if (producer.DeclaresPrebuiltTests())
+                {
+                    return V14;
+                }
 
-    /// <summary>Checks the full policy and resolved profile for prebuilt test declarations.</summary>
-    internal static bool RequiresVersion13(EvidencePolicy? policy, EvidenceProfile resolvedProfile) =>
-        (policy?.Profiles ?? []).Append(resolvedProfile).Any(static profile =>
-            profile.Producers.Any(static producer => producer.Test?.Projects?.Any(static project => project?.Prebuilt == true) == true));
+                structuredCoverage |= producer.CoverageExecution?.ExclusiveTestProjects is not null;
+                namedOrGrouped |= producer.Test?.Projects?.Any(static project => project?.Group is not null) == true;
+            }
+        }
+
+        return structuredCoverage ? V13 : namedOrGrouped ? V12 : null;
+    }
 }
 
 /// <summary>
@@ -346,10 +365,8 @@ public sealed record EvidenceProducerDeclaration(
         Inputs is not null || CoverageExecution is { CooperativeChildLifetime: true }
         || ArtifactSlots.Any(static slot => slot.MaximumFiles is not null);
 
-    /// <summary>Determines whether this declaration uses a feature that requires an Evidence contract 1.2 plan.</summary>
-    /// <returns>True when a declared test project selects a test group.</returns>
-    internal bool RequiresContractVersion12() =>
-        Test is { Projects: { } projects } && projects.Any(static project => project?.Group is not null);
+    /// <summary>Checks for any project whose Release build must be verified before running tests.</summary>
+    internal bool DeclaresPrebuiltTests() => Test?.Projects?.Any(static project => project?.Prebuilt == true) == true;
 
     /// <summary>Creates a read-only copy of this declaration's collections, including nested producer inputs.</summary>
     internal EvidenceProducerDeclaration SnapshotCollections() => this with
@@ -367,6 +384,9 @@ public sealed record EvidenceProducerDeclaration(
         Test = Test is { } test
             ? test with { Projects = Array.AsReadOnly(test.Projects.ToArray()) }
             : null,
+        CoverageExecution = CoverageExecution is { ExclusiveTestProjects: { } exclusive } execution
+            ? execution with { ExclusiveTestProjects = Array.AsReadOnly(exclusive.ToArray()) }
+            : CoverageExecution,
         CoverageScope = CoverageScope is { } scope
             ? scope with
             {
@@ -413,7 +433,7 @@ public sealed record EvidenceTestDeclaration(IReadOnlyList<EvidenceTestProject> 
 /// <para>
 /// Set <see cref="Prebuilt"/> to use a separately prepared Release build. The JSON <c>Path</c> then becomes
 /// an object containing <c>Project</c>, <c>Build</c> and <c>Configuration</c>. A policy with any prebuilt
-/// declaration requires contract 1.3, including when that declaration is unselected.
+/// declaration requires contract 1.4, including when that declaration is unselected.
 /// </para>
 /// <para>
 /// <see cref="EvidenceTestProjectJsonConverter"/> owns the JSON shape and leaves out properties that are
@@ -438,7 +458,7 @@ public sealed record EvidenceTestProject(string Path)
     /// <c>.</c>, <c>_</c> and <c>-</c>. The producer runs the group as the filter
     /// <see cref="EvidenceTestProducerContract.GetGroupFilter"/> returns. Membership is decided by the traits in the
     /// test code at run time, so a class joins a group only by carrying the trait. A policy that uses a group
-    /// plans as Evidence contract 1.2.
+    /// requires Evidence contract 1.2 or later.
     /// </remarks>
     public string? Group { get; init; }
 
@@ -892,9 +912,10 @@ public sealed record EvidencePlan(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PatchSha256 { get; init; }
 
-    /// <summary>Exact, case-sensitive policy profile ID requested by the caller for a named version 1.2 plan.</summary>
+    /// <summary>Exact, case-sensitive policy profile ID requested by the caller for a named plan.</summary>
     /// <remarks>
-    /// Changed-path plans omit this member, including a version 1.2 changed-path plan whose policy selects a test group. Named plans contain no changed paths, matched rules, or patch digest.
+    /// Changed-path plans omit this member even when the policy includes groups or structured parallelism.
+    /// Named plans contain no changed paths, matched rules, or patch digest.
     /// The manifest binds the request through the plan digest.
     /// </remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -909,24 +930,29 @@ public sealed record EvidencePlan(
     public EvidenceTestBuildBinding? TestBuild { get; init; }
 
     /// <summary>Checks whether the resolved profile selects any prebuilt test projects.</summary>
-    internal bool SelectsPrebuiltTests() => EvidenceContractVersions.RequiresVersion13(null, Profile);
+    internal bool SelectsPrebuiltTests() => Profile.Producers.Any(static producer => producer.DeclaresPrebuiltTests());
 
     /// <summary>Checks that a selected prebuilt project has a canonical binding and other plans have none.</summary>
     internal bool HasValidTestBuildBinding() => SelectsPrebuiltTests() ? TestBuild?.IsValid() == true : TestBuild is null;
 
     /// <summary>Checks version-specific selection metadata independently of binding and replay.</summary>
-    internal bool HasSupportedSelection() => ContractVersion switch
+    internal bool HasSupportedSelection()
     {
-        EvidenceContractVersions.V10 or EvidenceContractVersions.V11 => RequestedProfileId is null && !UsesTestGroup()
-            && !EvidenceContractVersions.RequiresVersion13(PolicySnapshot, Profile) && TestBuild is null,
-        EvidenceContractVersions.V12 => !EvidenceContractVersions.RequiresVersion13(PolicySnapshot, Profile) && TestBuild is null
-            && (RequestedProfileId is null ? UsesTestGroup() : HasNamedSelection()),
-        EvidenceContractVersions.V13 => EvidenceContractVersions.RequiresVersion13(PolicySnapshot, Profile)
-            && (RequestedProfileId is null ? ChangedPaths.Count != 0 : HasNamedSelection()),
-        _ => false,
-    };
+        var required = EvidenceContractVersions.RequiredSelectionVersion(PolicySnapshot, Profile, RequestedProfileId);
+        if (required == EvidenceContractVersions.V14)
+        {
+            return ContractVersion == required && (RequestedProfileId is null ? ChangedPaths.Count != 0 : HasNamedSelection());
+        }
 
-    private bool UsesTestGroup() => EvidenceContractVersions.RequiresVersion12(PolicySnapshot, Profile);
+        if (TestBuild is not null)
+        {
+            return false;
+        }
+
+        return required is null
+            ? ContractVersion is EvidenceContractVersions.V10 or EvidenceContractVersions.V11
+            : ContractVersion == required && (RequestedProfileId is null || HasNamedSelection());
+    }
 
     private bool HasNamedSelection()
     {
@@ -1649,7 +1675,7 @@ public static class EvidenceArtifactValidation
     /// <summary>Validates all supplied artifacts and optionally requires every required slot to be filled.</summary>
     /// <param name="producer">Producer declaration that owns the slots.</param>
     /// <param name="artifacts">Producer-returned artifact metadata.</param>
-    /// <param name="requireAllRequiredSlots">Use <see langword="false"/> for incomplete 1.1 and 1.2 results that may omit required artifacts.</param>
+    /// <param name="requireAllRequiredSlots">Use <see langword="false"/> for incomplete results from 1.1 onward that may omit required artifacts.</param>
     /// <returns><see langword="true"/> when all supplied artifacts and the requested slot completeness are valid.</returns>
     internal static bool AreValid(
         EvidenceProducerDeclaration producer,
