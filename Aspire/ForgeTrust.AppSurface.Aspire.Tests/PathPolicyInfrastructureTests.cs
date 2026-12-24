@@ -19,6 +19,77 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private const int LockViolation = unchecked((int)0x80070021);
 
     [Fact]
+    public void SolutionBuild_RejectsMismatchedRootsAndUnknownModes()
+    {
+        var checkout = TestPathUtils.PathUnder(_root, "checkout");
+        var snapshot = TestPathUtils.PathUnder(_root, "snapshot");
+        var shared = new PathPolicySolutionBuild(SolutionBuildMode.SharedCheckout, checkout);
+        var baseline = new PathPolicySolutionBuild(SolutionBuildMode.FilteredBaseline, snapshot);
+
+        shared.Validate(snapshot);
+        baseline.Validate(snapshot);
+        Assert.Throws<ArgumentException>(() => shared.Validate(checkout));
+        Assert.Throws<ArgumentException>(() => baseline.Validate(checkout));
+        Assert.Throws<ArgumentException>(() => (shared with { Root = "relative" }).Validate(snapshot));
+        Assert.Throws<ArgumentException>(() => (shared with { Mode = (SolutionBuildMode)99 }).Validate(snapshot));
+    }
+
+    [Fact]
+    public void FixturePlan_RetainsOnlySelectedFrameworksAndIncludesUnrequestedSiblingsForBinding()
+    {
+        var project = TestPathUtils.PathUnder(_root, "Owner.csproj");
+        var selected = TestPathUtils.PathUnder(_root, "Program.cs");
+        var sibling = TestPathUtils.PathUnder(_root, "Types.cs");
+        File.WriteAllText(selected, "class Program {}");
+        File.WriteAllText(sibling, "class Types {}");
+        var first = new ProjectEvaluationContext("net10.0", [], [])
+        {
+            StagedSources = [new(selected, "Example"), new(sibling, "Example")],
+        };
+        var second = new ProjectEvaluationContext("net9.0", [], []) { StagedSources = [new(sibling, "Example")] };
+        var projects = new Dictionary<string, ProjectInventory> { [project] = new(project, false, [first, second]) };
+        bool IsRequested(string path) => path == selected;
+        var mapped = new Dictionary<string, string>();
+
+        var plan = new PathPolicyFixturePlan(_root, mapped, IsRequested, projects, new HashSet<string>());
+
+        var group = Assert.Single(plan.Groups);
+        Assert.Equal(new ProjectCaptureKey(project, "net10.0"), Assert.Single(plan.Owners));
+        Assert.Equal([selected, sibling], group.Paths);
+        Assert.Equal("Example", group.AssemblyName);
+        Assert.False(group.Expanded);
+
+        var expanded = new PathPolicyFixturePlan(_root, mapped, IsRequested, projects, new HashSet<string> { project });
+        Assert.Equal(2, expanded.Owners.Count);
+        Assert.All(expanded.Groups, item => Assert.True(item.Expanded));
+    }
+
+    [Fact]
+    public void FixturePlan_RejectsMissingNonSourceDuplicateAndInconsistentStagedInputs()
+    {
+        var project = TestPathUtils.PathUnder(_root, "Owner.csproj");
+        var first = TestPathUtils.PathUnder(_root, "First.cs");
+        var second = TestPathUtils.PathUnder(_root, "Second.cs");
+        File.WriteAllText(project, "<Project />");
+        File.WriteAllText(first, "");
+        File.WriteAllText(second, "");
+
+        AssertInvalid("not a C# file", new StagedFixtureSource(TestPathUtils.PathUnder(_root, "Missing.cs"), null));
+        AssertInvalid("not a C# file", new StagedFixtureSource(project, null));
+        AssertInvalid("distinct source paths", new(first, null), new(first, null));
+        AssertInvalid("one assembly name", new(first, "A"), new(second, "B"));
+
+        void AssertInvalid(string diagnostic, params StagedFixtureSource[] sources)
+        {
+            var context = new ProjectEvaluationContext("net10.0", [], []) { StagedSources = sources };
+            var projects = new Dictionary<string, ProjectInventory> { [project] = new(project, false, [context]) };
+            var error = Assert.Throws<InvalidOperationException>(() => new PathPolicyFixturePlan(_root,
+                new Dictionary<string, string>(), _ => false, projects, new HashSet<string> { project }));
+            Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void ReadAnalyzerResult_RequiresOneMatchingCompletionAndRetainsCleanInputs()
     {
         var request = new PathPolicyAnalyzerRequest(_root, new("src/Lib.csproj", "net10.0", "Release"), "attempt");

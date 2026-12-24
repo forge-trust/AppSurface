@@ -59,7 +59,7 @@ public sealed class PathPolicyAnalyzer : DiagnosticAnalyzer
             if (!selected.Contains(relative))
                 return;
 
-            var input = new PathPolicySourceContext(relative, request.Owner, isTest, model.SemanticModel);
+            var input = new BoundSourceContext(relative, request.Owner, isTest, model.SemanticModel);
             if (!sources.TryAdd(relative, PathPolicyVerifier.AnalyzeSource(input, model.CancellationToken)))
                 throw new InvalidOperationException($"Duplicate compiler input '{relative}'.");
         });
@@ -96,5 +96,5 @@ internal sealed record AnalyzedProject(PathPolicyAnalyzerReport Report, IReadOnl
 
     /// <inheritdoc />
     internal override PathPolicySourceContext Source(string fullPath, string relativePath, bool expanded) =>
-        new(relativePath, Owner, IsTest, null, expanded) { HostedFindings = Report.Sources[relativePath] };
+        new AnalyzedSourceContext(relativePath, Owner, IsTest, Report.Sources[relativePath], expanded);
 }

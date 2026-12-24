@@ -275,6 +275,6 @@ internal sealed record LoadedProjectContext(PathPolicyOwner Owner, bool IsTest,
     {
         if (!SyntaxTrees.TryGetValue(fullPath, out var tree))
             throw new InvalidOperationException($"The SDK compiler inputs for '{Owner}' omitted selected source '{fullPath}'.");
-        return new(relativePath, Owner, IsTest, Compilation.GetSemanticModel(tree), expanded);
+        return new BoundSourceContext(relativePath, Owner, IsTest, Compilation.GetSemanticModel(tree), expanded);
     }
 }

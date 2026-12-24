@@ -12,13 +12,12 @@ internal static partial class PathPolicyCompilation
 {
     /// <summary>Collects compiler inputs for one Release solution build and maps them back to inventory owners.</summary>
     /// <param name="workspace">Isolated inventory and supplemental builds for this snapshot.</param>
-    /// <param name="root">The coverage checkout for the head, or the isolated snapshot for the merge base.</param>
+    /// <param name="build">Selects the shared checkout or filtered baseline and its working directory.</param>
     /// <param name="requested">Absolute inventory paths mapped to their committed Git spelling.</param>
-    private sealed class SolutionCapture(CompilerWorkspace workspace, string root, IReadOnlyDictionary<string, string> requested)
+    private sealed class SolutionCapture(CompilerWorkspace workspace, PathPolicySolutionBuild build, IReadOnlyDictionary<string, string> requested)
     {
         private readonly string _directory = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N"));
         private readonly ResponseFileLookup _responses = new(workspace.SnapshotRoot);
-        private bool Shared => !PathComparer.Equals(root, workspace.SnapshotRoot);
         private string Import => PathPolicyBatchRequest.CaptureTargets(_directory);
 
         // Coverage reads these paths from the shared PDB after scratch cleanup. Keep them under
@@ -30,12 +29,12 @@ internal static partial class PathPolicyCompilation
         /// <summary>Captures selected owners, leaving missing responses for supplemental builds.</summary>
         /// <remarks>Fixture owners also need the original compilation to bind their separately staged sources.</remarks>
         internal async Task RunAsync(PathPolicyProjectGraph graph, IReadOnlySet<ProjectCaptureKey> selected,
-            IReadOnlySet<string> fixtureOwners, CancellationToken cancellationToken)
+            IReadOnlySet<ProjectCaptureKey> fixtureOwners, CancellationToken cancellationToken)
         {
             Directory.CreateDirectory(_directory);
             var owners = await WriteTargetsAsync(graph, selected, cancellationToken);
-            var solution = RepositorySolution.PathIn(root);
-            if (!Shared)
+            var solution = RepositorySolution.PathIn(build.Root);
+            if (!build.IsShared)
             {
                 var filter = await WriteBaselineFilterAsync(solution, owners.Values, cancellationToken);
                 if (filter is null)
@@ -45,7 +44,7 @@ internal static partial class PathPolicyCompilation
 
             // Docs packs write to the committed snapshot. Only the live checkout builds elsewhere.
             // Join before supplemental restores, including when either operation fails.
-            var prepareDocs = Shared && selected.Any(key => workspace.ProjectSettings.RequiresDocsFeed(
+            var prepareDocs = build.IsShared && selected.Any(key => workspace.ProjectSettings.RequiresDocsFeed(
                 PathPolicyFixtureFeed.GetPackageFamily(workspace.OwnerFor(key).EntryPath)));
             await Task.WhenAll(BuildAsync(solution, cancellationToken),
                 prepareDocs ? workspace.GetDocsFeedAsync(cancellationToken) : Task.CompletedTask);
@@ -71,19 +70,19 @@ internal static partial class PathPolicyCompilation
                     if (!selected.Contains(key))
                         continue;
                     var owner = workspace.OwnerFor(key);
-                    var buildKey = new ProjectCaptureKey(PathUtils.PathUnder(root, owner.EntryPath.Split('/')), key.TargetFramework);
+                    var buildKey = new ProjectCaptureKey(PathUtils.PathUnder(build.Root, owner.EntryPath.Split('/')), key.TargetFramework);
                     // Keep owners with only target-added inputs eligible for reconstruction.
                     owners.Add(buildKey, key);
                     var match = $"'$(MSBuildProjectFullPath)' == '{PathPolicyMsBuild.EscapePath(buildKey.ProjectPath)}' " +
                         $"and '$(TargetFramework)' == '{PathPolicyMsBuild.EscapePath(key.TargetFramework)}'";
-                    if (Shared)
+                    if (build.IsShared)
                         targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match),
                             new XElement(CaptureFields.Generated, PathPolicyMsBuild.EscapePath(GeneratorOutput(buildKey)))));
 
                     var paths = context.CompilePaths.Where(requested.ContainsKey).Select(path => requested[path]).ToArray();
                     if (paths.Length == 0)
                         continue;
-                    var inputs = new PathPolicyAnalyzerInputs(new(root, owner, _directory), paths);
+                    var inputs = new PathPolicyAnalyzerInputs(new(build.Root, owner, _directory), paths);
                     var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
                     targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match + " and '$(ErrorLog)' == ''"),
                         new XElement(PathPolicyAnalyzer.RequestProperty, encoded),
@@ -128,13 +127,13 @@ internal static partial class PathPolicyCompilation
         /// <summary>Builds the restored checkout or performs a locked restore of the filtered baseline.</summary>
         private async Task BuildAsync(string solution, CancellationToken cancellationToken)
         {
-            var label = Shared ? "shared solution build" : "merge-base solution build";
+            var label = build.IsShared ? "shared solution build" : "merge-base solution build";
             var stage = new SdkStage(PathPolicyStageKind.Batch, "solution", TimeSpan.FromMinutes(10), label, RepositorySolution.FileName);
             var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
                 ["build", solution, "--configuration", workspace.Configuration, "-v:minimal",
-                    Shared ? "--no-restore" : "-p:RestoreLockedMode=true",
+                    build.IsShared ? "--no-restore" : "-p:RestoreLockedMode=true",
                     "-p:ProvideCommandLineArgs=true", "-p:EmitCompilerGeneratedFiles=true",
-                    $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(Import)}"], root);
+                    $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(Import)}"], build.Root);
             start.Environment[PathPolicyMsBuild.ValidatorProperty] = typeof(PathPolicyCompilation).Assembly.Location;
             workspace.ReportProgress?.Invoke(label);
             var elapsed = Stopwatch.StartNew();
@@ -146,11 +145,11 @@ internal static partial class PathPolicyCompilation
 
         /// <summary>Accepts only captures with compiler arguments and reports distinct inventory paths across all owners.</summary>
         private async Task RecordCapturesAsync(IReadOnlyDictionary<ProjectCaptureKey, ProjectCaptureKey> owners,
-            IReadOnlySet<string> fixtureOwners, CancellationToken cancellationToken)
+            IReadOnlySet<ProjectCaptureKey> fixtureOwners, CancellationToken cancellationToken)
         {
-            var committed = requested.ToDictionary(pair => PathUtils.PathUnder(root, pair.Value.Split('/')), pair => pair.Key, PathComparer);
+            var committed = requested.ToDictionary(pair => PathUtils.PathUnder(build.Root, pair.Value.Split('/')), pair => pair.Key, PathComparer);
             // Only the live head has a complete inventory. A filtered baseline already builds from committed files.
-            var builder = new PathPolicyModelBuilder(root, workspace.ScratchRoot, Shared ? committed : null);
+            var builder = new PathPolicyModelBuilder(build.Root, workspace.ScratchRoot, build.IsShared ? committed : null);
             var candidates = committed.Keys.ToHashSet(PathComparer);
             var references = new Dictionary<(string, MetadataReferenceProperties), MetadataReference>();
             var solutionSources = new HashSet<string>(PathComparer);
@@ -165,11 +164,11 @@ internal static partial class PathPolicyCompilation
                     continue;
 
                 var owner = workspace.OwnerFor(key);
-                if (Shared && !PathComparer.Equals(capture.CompilerGeneratedFilesOutputPath, GeneratorOutput(buildKey)))
+                if (build.IsShared && !PathComparer.Equals(capture.CompilerGeneratedFilesOutputPath, GeneratorOutput(buildKey)))
                     throw new InvalidOperationException($"Compiler generator output for '{owner}' must use its isolated capture directory.");
-                var analysis = await ReadAnalysisAsync(new(root, owner, _directory), buildKey, cancellationToken);
+                var analysis = await ReadAnalysisAsync(new(build.Root, owner, _directory), buildKey, cancellationToken);
                 var result = await builder.BuildAsync(owner, capture, buildKey.ProjectPath, cancellationToken, references,
-                    analysis is null ? null : (analysis, candidates, fixtureOwners.Contains(key.ProjectPath)));
+                    analysis is null ? null : (analysis, candidates, fixtureOwners.Contains(key)));
                 if (result is AnalyzedProject hosted)
                 {
                     accepted++;
@@ -177,7 +176,7 @@ internal static partial class PathPolicyCompilation
                 }
 
                 var sources = result.CompilerSourcePaths.Where(candidates.Contains).Select(path => committed[path]).ToHashSet(PathComparer);
-                workspace.RecordCapture(key, new SolutionProject(result, root, sources));
+                workspace.RecordCapture(key, new SolutionProject(result, build.Root, sources));
                 solutionSources.UnionWith(sources);
             }
             workspace.ReportProgress?.Invoke($"accepted {accepted} compiler-hosted analyzer reports");

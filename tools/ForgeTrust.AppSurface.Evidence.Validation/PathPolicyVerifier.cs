@@ -127,10 +127,21 @@ internal static partial class PathPolicyVerifier
                     partialTypes, pathsToCompare, cancellationToken);
             var matcher = new OccurrenceMatcher(repository, scratch, range, baseTree, headTree);
             var (head, expandedHeadPaths) = await ScanAsync(
-                new PathPolicyScanSnapshot(repository, headTree.Commit, compatibilityRunnerRoot, headRoot,
-                    pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray(),
-                    requiredPaths, headOwners, headArtifacts, "head", requiredPaths),
-                request.BuildSolution ? repository : null, dotnet, ReportProgress, cancellationToken);
+                snapshot: new PathPolicyScanSnapshot(
+                    Repository: repository,
+                    Commit: headTree.Commit,
+                    CompatibilityRunnerRoot: compatibilityRunnerRoot,
+                    Root: headRoot,
+                    Paths: pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray(),
+                    RequiredPaths: requiredPaths,
+                    ExpandOwners: headOwners,
+                    Scratch: headArtifacts,
+                    Label: "head",
+                    LateSourceCandidates: requiredPaths),
+                solutionBuild: request.BuildSolution ? new(SolutionBuildMode.SharedCheckout, repository) : null,
+                dotnet: dotnet,
+                reportProgress: ReportProgress,
+                cancellationToken: cancellationToken);
 
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
@@ -153,9 +164,20 @@ internal static partial class PathPolicyVerifier
                 // Older snapshots without the solution retain per-owner SDK capture.
                 var buildBase = request.BuildSolution && File.Exists(RepositorySolution.PathIn(baseRoot));
                 (before, _) = await ScanAsync(
-                    new PathPolicyScanSnapshot(repository, baseTree.Commit, compatibilityRunnerRoot, baseRoot,
-                        beforePaths, [], [], baseArtifacts, "base"),
-                    buildBase ? baseRoot : null, dotnet, ReportProgress, cancellationToken);
+                    snapshot: new PathPolicyScanSnapshot(
+                        Repository: repository,
+                        Commit: baseTree.Commit,
+                        CompatibilityRunnerRoot: compatibilityRunnerRoot,
+                        Root: baseRoot,
+                        Paths: beforePaths,
+                        RequiredPaths: [],
+                        ExpandOwners: [],
+                        Scratch: baseArtifacts,
+                        Label: "base"),
+                    solutionBuild: buildBase ? new(SolutionBuildMode.FilteredBaseline, baseRoot) : null,
+                    dotnet: dotnet,
+                    reportProgress: ReportProgress,
+                    cancellationToken: cancellationToken);
             }
 
             ReportProgress("verifying head, exceptions and occurrence matching");
@@ -509,7 +531,7 @@ internal static partial class PathPolicyVerifier
     }
 
     private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(
-        PathPolicyScanSnapshot snapshot, string? solutionRoot, string dotnet,
+        PathPolicyScanSnapshot snapshot, PathPolicySolutionBuild? solutionBuild, string dotnet,
         Action<string> reportProgress, CancellationToken cancellationToken)
     {
         void Report(string message) => reportProgress($"{snapshot.Label} {ReleaseConfiguration}: {message}");
@@ -521,13 +543,13 @@ internal static partial class PathPolicyVerifier
         var contexts = await PathPolicyCompilation.LoadAsync(snapshot.Root, snapshot.Paths, dotnet, snapshot.Scratch,
             cancellationToken, new PathPolicyCompilationOptions(snapshot.ExpandOwners, snapshot.LateSourceCandidates,
                 ReleaseConfiguration, projectSettings, Report)
-            { SolutionRoot = solutionRoot });
+            { SolutionBuild = solutionBuild });
         var covered = contexts.Select(context => context.Path).ToHashSet(StringComparer.Ordinal);
         var missing = snapshot.RequiredPaths.Except(covered, StringComparer.Ordinal).Order(StringComparer.Ordinal).FirstOrDefault();
         if (missing is not null)
             throw new InvalidOperationException($"Path policy could not obtain a C# context for '{missing}'. Verify its project, file-based entry point or fixture ownership.");
 
-        var hosted = contexts.Where(source => source.HostedFindings is not null).Select(source => source.Path)
+        var hosted = contexts.OfType<AnalyzedSourceContext>().Select(source => source.Path)
             .ToHashSet(StringComparer.Ordinal);
         Report($"scanning {contexts.Count} compiler contexts, {covered.Count} distinct files " +
             $"({hosted.Count} in the analyzer, {covered.Count - hosted.Count} additional files)");
@@ -537,14 +559,14 @@ internal static partial class PathPolicyVerifier
         {
             if (context.ExpandedOwner || snapshot.ExpandOwners.Contains(context.Owner.EntryPath, StringComparer.Ordinal))
                 expanded.Add(context.Path);
-            findings.AddRange(context.HostedFindings ?? AnalyzeSource(context, cancellationToken));
+            findings.AddRange(context.GetFindings(cancellationToken));
         }
         Report("scan complete");
         return (findings, expanded);
     }
 
     /// <summary>Applies identical binding, control flow, helper selection and identities inside and outside the compiler.</summary>
-    internal static List<Occurrence> AnalyzeSource(PathPolicySourceContext context, CancellationToken cancellationToken)
+    internal static List<Occurrence> AnalyzeSource(BoundSourceContext context, CancellationToken cancellationToken)
     {
         var result = new List<Occurrence>();
         // MSBuild decides whether this owner can use test helpers. The source role
@@ -773,7 +795,7 @@ internal static partial class PathPolicyVerifier
         internal BoundPosition BoundPosition => new(Position, PairingKey.ApiBinding);
 
         /// <summary>Projects a bound finding into its diagnostic, exception, and merge-base comparison identities.</summary>
-        internal static Occurrence Create(PathPolicySourceContext context, PathPolicyFinding finding, PathHelper helper,
+        internal static Occurrence Create(BoundSourceContext context, PathPolicyFinding finding, PathHelper helper,
             CancellationToken cancellationToken)
         {
             var sourceNode = finding.Source;

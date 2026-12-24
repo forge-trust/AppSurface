@@ -1086,9 +1086,9 @@ public sealed class PathPolicyCompilerContextTests
         var first = Assert.Single(contexts, context => context.Path == source);
         Assert.Equal(new PathPolicyOwner("First/Owner.csproj", "net10.0", "Release"), first.Owner);
         Assert.True(first.IsTest);
-        Assert.NotNull(first.Model.Compilation.GetTypeByMetadataName("Shared"));
-        Assert.NotNull(first.Model.Compilation.GetTypeByMetadataName("Generated"));
-        var finding = Assert.Single(PathPolicyRules.Scan(first.Model, CancellationToken.None));
+        Assert.NotNull(BoundModel(first).Compilation.GetTypeByMetadataName("Shared"));
+        Assert.NotNull(BoundModel(first).Compilation.GetTypeByMetadataName("Generated"));
+        var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(first), CancellationToken.None));
         Assert.Equal("Path.Combine", finding.Rule);
         var stages = scratch.Stages;
         Assert.Equal(batch ? 1 : 0, stages.Batches);
@@ -1137,7 +1137,7 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync(["Library/Source.cs", "Consumer/Source.cs", "Unrelated/Source.cs"]);
 
         var library = Assert.Single(contexts, context => context.Path == "Library/Source.cs");
-        var finding = Assert.Single(PathPolicyRules.Scan(library.Model, CancellationToken.None));
+        var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(library), CancellationToken.None));
         Assert.Equal("Path.Combine", finding.Rule);
         Assert.Equal(["Consumer", "Library", "Unrelated"], contexts.Select(GetDeclaredTypeName));
         var stages = scratch.Stages;
@@ -1253,7 +1253,7 @@ public sealed class PathPolicyCompilerContextTests
         var messages = new List<string>();
         var options = new PathPolicyCompilationOptions(ReportProgress: observeProgress ? messages.Add : null)
         {
-            SolutionRoot = root,
+            SolutionBuild = new(SolutionBuildMode.FilteredBaseline, root),
         };
 
         var sources = await PathPolicyCompilation.LoadAsync(root,
@@ -1261,8 +1261,7 @@ public sealed class PathPolicyCompilerContextTests
             scratch.CompilerScratch, CancellationToken.None, options);
 
         Assert.Equal(3, sources.Count);
-        Assert.NotNull(sources[0].HostedFindings);
-        Assert.Empty(sources[0].HostedFindings!);
+        Assert.Empty(Assert.IsType<AnalyzedSourceContext>(sources[0]).Findings);
         Assert.Equal("ProjectInput", GetDeclaredTypeName(sources[1]));
         Assert.Equal("SubtreeInput", GetDeclaredTypeName(sources[2]));
         if (observeProgress)
@@ -1304,7 +1303,7 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync([source, "Second/Source.cs", "Third/Source.cs"]);
 
         Assert.Equal(["First", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
-        var finding = Assert.Single(PathPolicyRules.Scan(contexts[0].Model, CancellationToken.None));
+        var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(contexts[0]), CancellationToken.None));
         Assert.Equal("Path.Combine", finding.Rule);
         var stages = scratch.Stages;
         Assert.Equal(3, stages.Inventory);
@@ -1538,7 +1537,7 @@ public sealed class PathPolicyCompilerContextTests
         foreach (var context in contexts)
         {
             var expected = consumers[GetDeclaredTypeName(context)].Length == 0 ? "NegotiatedFramework" : "ExplicitFramework";
-            Assert.NotNull(context.Model.Compilation.GetTypeByMetadataName(expected));
+            Assert.NotNull(BoundModel(context).Compilation.GetTypeByMetadataName(expected));
         }
     }
 
@@ -1613,7 +1612,7 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync(selected.Select(name => $"{name}/Source.cs").ToArray());
 
         Assert.Equal(selected, contexts.Select(GetDeclaredTypeName));
-        Assert.All(contexts, context => Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
+        Assert.All(contexts, context => Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
         var batchOwners = Directory.EnumerateFiles(snapshot, "batch-owner.txt", SearchOption.AllDirectories)
             .SelectMany(File.ReadAllLines).Order(StringComparer.Ordinal);
@@ -1694,7 +1693,7 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync(["Caller/Source.cs", "Library/Source.cs"]);
 
         Assert.Equal(["Caller", "Library"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(contexts[0].Model.Compilation.GetTypeByMetadataName("Library"));
+        Assert.NotNull(BoundModel(contexts[0]).Compilation.GetTypeByMetadataName("Library"));
         // Building Caller can leave Library up to date, so the SDK may need to recapture its arguments.
         var stages = scratch.Stages;
         Assert.Equal(1, stages.Batches);
@@ -1764,7 +1763,7 @@ public sealed class PathPolicyCompilerContextTests
             ["First/Library.cs", "FirstClient/Client.cs", "Second/Library.cs", "SecondClient/Client.cs"]);
 
         Assert.Equal(["First", "FirstClient", "Second", "SecondClient"], contexts.Select(GetDeclaredTypeName));
-        Assert.All(contexts, context => Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
+        Assert.All(contexts, context => Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
         Assert.Equal(new PathPolicyStageSummary(Inventory: orderingRestore ? 2 : 1, Batches: 2, Individual: 0,
             ForcedCaptures: 0, Restores: orderingRestore ? 1 : 0), scratch.Stages);
@@ -1884,7 +1883,7 @@ public sealed class PathPolicyCompilerContextTests
             expandOwners: ["src/nested/Child.csproj"]);
 
         Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(contexts[^1].Model.Compilation.GetTypeByMetadataName("Parent"));
+        Assert.NotNull(BoundModel(contexts[^1]).Compilation.GetTypeByMetadataName("Parent"));
         // The first traversal stops after restore. The child and Other can still build together.
         Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0),
             scratch.Stages);
@@ -1920,7 +1919,7 @@ public sealed class PathPolicyCompilerContextTests
             expandOwners: ["src/nested/Child.csproj"]);
 
         Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(contexts[^1].Model.Compilation.GetTypeByMetadataName("Parent"));
+        Assert.NotNull(BoundModel(contexts[^1]).Compilation.GetTypeByMetadataName("Parent"));
         var stages = scratch.Stages;
         Assert.Equal(1, stages.Individual);
         Assert.Equal(restoredImport ? 2 : 1, stages.Batches);
@@ -1960,7 +1959,7 @@ public sealed class PathPolicyCompilerContextTests
             expandOwners: ["src/nested/Child.csproj"]);
 
         Assert.Equal(["First", "Child", "Caller", "Peer"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(contexts[2].Model.Compilation.GetTypeByMetadataName("Parent"));
+        Assert.NotNull(BoundModel(contexts[2]).Compilation.GetTypeByMetadataName("Parent"));
         var stages = scratch.Stages;
         Assert.Equal(individualCaller ? 3 : 2, stages.Restores);
         Assert.Equal(1, stages.Batches);
@@ -2103,7 +2102,7 @@ public sealed class PathPolicyCompilerContextTests
 
         Assert.Equal(["Anchor", "Late", "Other"], contexts.Select(GetDeclaredTypeName));
         Assert.All(contexts, context => Assert.False(context.ExpandedOwner));
-        Assert.Same(contexts[0].Model.Compilation, contexts[1].Model.Compilation);
+        Assert.Same(BoundModel(contexts[0]).Compilation, BoundModel(contexts[1]).Compilation);
         Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 0, ForcedCaptures: 0),
             scratch.Stages);
     }
@@ -2144,7 +2143,7 @@ public sealed class PathPolicyCompilerContextTests
         var context = Assert.Single(await scratch.LoadAsync(["src/Parent.cs"]));
 
         Assert.Equal("Parent", GetDeclaredTypeName(context));
-        Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
+        Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
     }
 
@@ -2205,7 +2204,7 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(1, stages.Individual);
         Assert.Equal(["ProductionOwner", "TestOwner", "Shared"], contexts.Select(GetDeclaredTypeName));
         Assert.Equal([false, true, false], contexts.Select(context => context.IsTest));
-        Assert.All(contexts, context => Assert.DoesNotContain(context.Model.Compilation.GetDiagnostics(),
+        Assert.All(contexts, context => Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
 
         // Incremental builds can omit compiler arguments. A second pass must still bind every owner.
@@ -2498,7 +2497,7 @@ public sealed class PathPolicyCompilerContextTests
 
         Assert.Equal(2, contexts.Count);
         Assert.All(contexts, context => Assert.Equal(new PathPolicyOwner("Scripts/App.cs", "net10.0", "Release"), context.Owner));
-        Assert.NotNull(contexts[0].Model.Compilation.GetTypeByMetadataName(
+        Assert.NotNull(BoundModel(contexts[0]).Compilation.GetTypeByMetadataName(
             "PathPolicyFixture.Reference.ReferenceValue"));
         Assert.Equal("ExplicitSource", GetDeclaredTypeName(
             Assert.Single(contexts, context => context.Path == "Scripts/Included/ExplicitSource.cs")));
@@ -2621,13 +2620,13 @@ public sealed class PathPolicyCompilerContextTests
         var renamedProbeDirectory = replay + "/renamed-probe";
         Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", lifecycleDirectory), lifecycleContext.Owner);
         Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", renamedProbeDirectory), renamedProbeContext.Owner);
-        Assert.Equal("PathPolicyReplayFixtures", lifecycleContext.Model.Compilation.AssemblyName);
-        Assert.Equal("NonFriendProbe", renamedProbeContext.Model.Compilation.AssemblyName);
+        Assert.Equal("PathPolicyReplayFixtures", BoundModel(lifecycleContext).Compilation.AssemblyName);
+        Assert.Equal("NonFriendProbe", BoundModel(renamedProbeContext).Compilation.AssemblyName);
 
         var seedReceiptFullPath = TestPathUtils.PathUnder(snapshot, replay.Split('/').Append("SeedReceipt.cs").ToArray());
         var lifecycleSourceFullPath = TestPathUtils.PathUnder(snapshot, lifecycleSource.Split('/'));
         var renamedProbeFullPath = TestPathUtils.PathUnder(snapshot, renamedProbeSource.Split('/'));
-        string[] AuthoredFixtureInputs(PathPolicySourceContext context) => context.Model.Compilation.SyntaxTrees
+        string[] AuthoredFixtureInputs(PathPolicySourceContext context) => BoundModel(context).Compilation.SyntaxTrees
             .Select(tree => tree.FilePath)
             .Where(path => path == seedReceiptFullPath || path == lifecycleSourceFullPath || path == renamedProbeFullPath)
             .Select(path => Path.GetRelativePath(snapshot, path).Replace(Path.DirectorySeparatorChar, '/'))
@@ -2639,7 +2638,7 @@ public sealed class PathPolicyCompilerContextTests
 
         foreach (var context in contexts)
         {
-            var finding = Assert.Single(PathPolicyRules.Scan(context.Model, CancellationToken.None));
+            var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(context), CancellationToken.None));
             Assert.Equal("Path.Combine", finding.Rule);
             Assert.Contains("System.IO.Path.Combine", finding.Binding, StringComparison.Ordinal);
         }
@@ -2811,17 +2810,20 @@ public sealed class PathPolicyCompilerContextTests
         </Project>
         """;
 
+    private static Microsoft.CodeAnalysis.SemanticModel BoundModel(PathPolicySourceContext context) =>
+        Assert.IsType<BoundSourceContext>(context).Model;
+
     private static void AssertTypeFromAssembly(PathPolicySourceContext context, string typeName, string expectedAssembly)
     {
-        var type = context.Model.Compilation.GetTypeByMetadataName(typeName);
+        var type = BoundModel(context).Compilation.GetTypeByMetadataName(typeName);
         Assert.NotNull(type);
         Assert.Equal(expectedAssembly, type.ContainingAssembly.Name);
     }
 
     private static string GetDeclaredTypeName(PathPolicySourceContext context)
     {
-        var declaration = Assert.Single(context.Model.SyntaxTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>());
-        return context.Model.GetDeclaredSymbol(declaration)?.Name
+        var declaration = Assert.Single(BoundModel(context).SyntaxTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>());
+        return BoundModel(context).GetDeclaredSymbol(declaration)?.Name
             ?? throw new InvalidOperationException($"No declared class symbol was available for '{context.Path}'.");
     }
 

@@ -61,9 +61,8 @@ public sealed class PathPolicySemanticRuleTests
         var captured = new AnalyzedProject(report, new HashSet<string> { tree.FilePath });
         var hosted = captured.Source(tree.FilePath, relative, expanded: true);
         Assert.True(hosted.ExpandedOwner);
-        Assert.Throws<InvalidOperationException>(() => hosted.Model);
-        var findings = hosted.HostedFindings;
-        Assert.NotNull(findings);
+        var findings = Assert.IsType<AnalyzedSourceContext>(hosted).Findings;
+        Assert.Same(findings, hosted.GetFindings(CancellationToken.None));
         Assert.Contains(findings, finding => finding.Rule == "Path.Combine");
         Assert.Contains(findings, finding => finding.SinkStart is not null);
         Assert.All(findings, finding => Assert.Equal(
@@ -73,7 +72,7 @@ public sealed class PathPolicySemanticRuleTests
             JsonSerializer.Serialize(findings, PathPolicyVerifier.ReportOptions));
 
         // A completion for another file or a different owner must not authorize even valid findings.
-        var altered = new PathPolicyAnalyzerReport(request, isTest, new() { [clean] = findings });
+        var altered = new PathPolicyAnalyzerReport(request, isTest, new() { [clean] = [.. findings] });
         Assert.Throws<InvalidDataException>(() => ReadReport(altered));
         altered.Sources.Clear();
         altered.Sources[relative] = [findings[0] with { Owner = request.Owner with { Configuration = "Release" } }];
