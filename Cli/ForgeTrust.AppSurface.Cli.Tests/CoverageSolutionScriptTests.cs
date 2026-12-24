@@ -8,6 +8,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageSolutionScriptTests
 {
     private const string ExclusiveProjectListName = "coverage-exclusive-projects.txt";
+    private const string PriorityProjectListName = "coverage-priority-projects.txt";
 
     [Fact]
     public void Script_ShouldDelegateDefaultLaneToSourceCliWithManagedEvidence()
@@ -788,6 +789,16 @@ public sealed class CoverageSolutionScriptTests
         Assert.True(policyArgumentIndex >= 0);
         Assert.EndsWith($"/scripts/{ExclusiveProjectListName}", arguments[policyArgumentIndex + 1], StringComparison.Ordinal);
         Assert.DoesNotContain("--exclusive-test-project", arguments);
+        Assert.Contains("--parallelism\n2\n--test-host-parallelism\n2\n", result.DotnetInvocations, StringComparison.Ordinal);
+        Assert.Contains("--schedule\nlongest-first\n--priority-test-project\nForgeTrust.AppSurface.Cli.Tests.csproj\n",
+            result.DotnetInvocations, StringComparison.Ordinal);
+        var priorities = ReadRepositoryFile("scripts", PriorityProjectListName)
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(priorities, arguments.Select((arg, index) => (arg, index))
+            .Where(pair => pair.arg == "--priority-test-project").Select(pair => arguments[pair.index + 1]));
+        var capacity = Array.IndexOf(arguments, "--resource-capacity");
+        Assert.True(capacity >= 0);
+        Assert.Equal("postgres=1", arguments[capacity + 1]);
         Assert.True(result.DotnetInvoked);
     }
 
@@ -866,6 +877,9 @@ public sealed class CoverageSolutionScriptTests
         await File.WriteAllTextAsync(
             TestPathUtils.PathUnder(workspace.Path, "scripts", ExclusiveProjectListName),
             exclusiveProjectList ?? ReadRepositoryFile("scripts", ExclusiveProjectListName));
+        await File.WriteAllTextAsync(
+            TestPathUtils.PathUnder(workspace.Path, "scripts", PriorityProjectListName),
+            ReadRepositoryFile("scripts", PriorityProjectListName));
         var gateScriptPath = Path.Join(workspace.Path, "scripts", "coverage-gate-fanin.sh");
         await File.WriteAllTextAsync(gateScriptPath, ReadRepositoryFile("scripts", "coverage-gate-fanin.sh"));
         if (!OperatingSystem.IsWindows())
@@ -906,6 +920,7 @@ public sealed class CoverageSolutionScriptTests
         startInfo.Environment.Remove("COVERAGE_FANIN_NATIVE");
         startInfo.Environment.Remove("COVERAGE_DIRECTORY");
         startInfo.Environment.Remove("COVERAGE_CLI_PATH");
+        startInfo.Environment.Remove("COVERAGE_PARALLELISM");
 
         startInfo.Environment["DOTNET_INVOCATION_MARKER"] = dotnetInvocationMarker;
         startInfo.Environment["DOTNET_STUB_EXIT_CODE"] = dotnetExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture);

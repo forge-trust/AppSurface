@@ -92,7 +92,7 @@ public sealed class ScopedCoverageProducerTests : IDisposable
     }
 
     [Fact]
-    public void NestedPolicy_UsesTheCheckedInExclusiveListForDurableTesting()
+    public void NestedPolicy_IsolatesDurablePostgreSqlWithoutSerializingItsPeers()
     {
         var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var outer = ReadCheckedInRoute(root, "scoped-durable-testing");

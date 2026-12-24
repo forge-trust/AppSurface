@@ -24,7 +24,7 @@ public sealed class EvidencePlanner
     /// <summary>Resolves one declared policy profile without examining changed paths.</summary>
     /// <param name="policy">Consumer policy. All profiles and rules are validated before selecting the named profile.</param>
     /// <param name="profileId">Exact, case-sensitive ID of a profile in the policy.</param>
-    /// <returns>A plan bound to the requested ID and the policy, using 1.3 for structured scoped coverage and 1.2 otherwise.</returns>
+    /// <returns>A plan bound to the requested ID and the policy, using 1.4 for prebuilt tests, 1.3 for structured scoped coverage and 1.2 otherwise.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> is <see langword="null"/>.</exception>
     /// <exception cref="EvidencePlanningException">
     /// The policy or ID is invalid, the profile is unknown, a built-in coverage producer lacks a coverage gate or scope,
@@ -90,7 +90,48 @@ public sealed class EvidencePlanner
         var replayedPlan = plan.RequestedProfileId is { } profileId
             ? ResolveProfile(plan.PolicySnapshot!, profileId)
             : ResolveCore(plan.PolicySnapshot!, plan.ChangedPaths, plan.PatchSha256);
+        if (plan.TestBuild is { } binding)
+        {
+            if (!replayedPlan.SelectsPrebuiltTests() || !binding.IsValid())
+            {
+                return false;
+            }
+
+            replayedPlan = BindTestBuild(replayedPlan, binding);
+        }
+
+        if (replayedPlan.SelectsPrebuiltTests() && plan.TestBuild is null)
+        {
+            return false;
+        }
+
         return string.Equals(replayedPlan.PlanDigest, plan.PlanDigest, StringComparison.Ordinal);
+    }
+
+    /// <summary>Binds a freshly resolved prebuilt draft to independently verified build identities.</summary>
+    /// <param name="plan">The unbound result of resolving a policy that selects prebuilt tests.</param>
+    /// <param name="binding">Canonical digests of the verified record and output inventory.</param>
+    /// <returns>A new plan with its canonical digest recomputed.</returns>
+    /// <exception cref="ArgumentNullException">The plan or binding is null.</exception>
+    /// <exception cref="ArgumentException">The draft or binding is invalid, or the plan is already bound.</exception>
+    internal static EvidencePlan BindTestBuild(EvidencePlan plan, EvidenceTestBuildBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentNullException.ThrowIfNull(binding);
+        if (!plan.SelectsPrebuiltTests() || plan.TestBuild is not null || !binding.IsValid()
+            || !string.Equals(plan.PlanDigest, EvidenceDigest.CanonicalSha256(plan with { PlanDigest = string.Empty }), StringComparison.Ordinal))
+        {
+            throw new ArgumentException("A valid unbound prebuilt draft and canonical build digests are required.");
+        }
+
+        var bound = plan with { TestBuild = binding, PlanDigest = string.Empty };
+        bound = bound with { PlanDigest = EvidenceDigest.CanonicalSha256(bound) };
+        if (!EvidenceManifestBuilder.VerifyPlanIntegrity(bound))
+        {
+            throw new ArgumentException("The prebuilt draft is invalid.", nameof(plan));
+        }
+
+        return bound;
     }
 
     private static EvidencePlan ResolveCore(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> changedPaths,

@@ -408,6 +408,7 @@ public sealed class EvidenceNamedPlanTests
 
     [Theory]
     [InlineData("unsupported")]
+    [InlineData("missing-prebuilt")]
     [InlineData("missing-schedule")]
     [InlineData("legacy1.0")]
     [InlineData("legacy1.1")]
@@ -429,7 +430,8 @@ public sealed class EvidenceNamedPlanTests
         var changedPaths = new[] { new NormalizedDiffPath("src/a.cs") };
         var changed = change switch
         {
-            "unsupported" => named with { ContractVersion = "1.4" },
+            "unsupported" => named with { ContractVersion = "1.5" },
+            "missing-prebuilt" => named with { ContractVersion = "1.4" },
             "missing-schedule" => named with { ContractVersion = "1.3" },
             "legacy1.0" => named with { ContractVersion = "1.0" },
             "legacy1.1" => named with { ContractVersion = "1.1" },
@@ -503,7 +505,7 @@ public sealed class EvidenceNamedPlanTests
         Assert.True(EvidenceManifestBuilder.VerifyForGate(read.Plan, readManifest));
         Assert.False(EvidenceManifestBuilder.Verify(read.Plan, readManifest with { ContractVersion = "1.1" }));
         Assert.Throws<JsonException>(() => EvidenceCanonicalJson.Deserialize<EvidenceManifest[]>(EvidenceCanonicalJson.Serialize(
-            new[] { readManifest with { ContractVersion = "1.4" } })));
+            new[] { readManifest with { ContractVersion = "1.5" } })));
     }
 
     [Theory]
@@ -740,6 +742,7 @@ public sealed class EvidenceNamedPlanTests
     [Theory]
     [InlineData("1.2")]
     [InlineData("1.3")]
+    [InlineData("1.4")]
     public void ExtendedManifestSchemaMatchesVersion11ExceptContractVersionConstant(string version)
     {
         using var baseline = ReadSchema("1.1");

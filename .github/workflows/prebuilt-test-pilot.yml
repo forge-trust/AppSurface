@@ -1,0 +1,70 @@
+name: Prebuilt test pilot smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/prebuilt-test-pilot.yml'
+      - 'scripts/ci/prebuilt-tests/**'
+      - 'Cli/ForgeTrust.AppSurface.Cli/**'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Cli/**'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Contracts/**'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Coverage/**'
+      - 'ForgeTrust.AppSurface.Core/**'
+      - 'tests/ForgeTrust.AppSurface.Testing/TestPathUtils.cs'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Planner/**'
+      - 'Directory.Build.*'
+      - 'Directory.Packages.props'
+      - 'global.json'
+
+permissions:
+  contents: read
+
+# PR authors control the PR smoke and cannot supply protected proof. The separate
+# manual rehearsal runs only from the reviewed, protected main branch.
+jobs:
+  smoke:
+    if: github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.ref_protected)
+    name: ${{ github.event_name == 'pull_request' && 'ARM64 pilot smoke (untrusted PR)' || 'ARM64 protected pilot rehearsal' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: 10.0.405
+      - name: Check pilot scripts
+        run: |
+          for script in scripts/ci/prebuilt-tests/*.sh; do bash -n "$script"; done
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci/prebuilt-tests -p 'test_*.py'
+      - name: Pack and install candidate CLI separately
+        run: |
+          set -euo pipefail
+          feed="$RUNNER_TEMP/pilot-cli-feed"
+          mkdir "$feed"
+          dotnet pack Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj \
+            --configuration Release --output "$feed" -p:Version=0.0.0-pilot -p:PackageVersion=0.0.0-pilot
+          test -f "$feed/ForgeTrust.AppSurface.Cli.0.0.0-pilot.nupkg"
+          printf '%s\n' "<configuration><packageSources><clear/><add key=\"pilot\" value=\"$feed\"/></packageSources></configuration>" > "$RUNNER_TEMP/candidate-nuget.config"
+          NUGET_PACKAGES="$RUNNER_TEMP/pilot-tool-packages" dotnet tool install ForgeTrust.AppSurface.Cli \
+            --version 0.0.0-pilot --tool-path "$RUNNER_TEMP/pilot-cli" --configfile "$RUNNER_TEMP/candidate-nuget.config"
+      - name: Install pinned previous CLI for compatibility check
+        run: |
+          printf '%s\n' '<configuration><packageSources><clear/><add key="nuget.org" value="https://api.nuget.org/v3/index.json"/></packageSources></configuration>' > "$RUNNER_TEMP/pilot-nuget.config"
+          NUGET_PACKAGES="$RUNNER_TEMP/old-tool-packages" dotnet tool install ForgeTrust.AppSurface.Cli --version 0.2.0-preview.15 --tool-path "$RUNNER_TEMP/old-cli" --configfile "$RUNNER_TEMP/pilot-nuget.config"
+      - name: Pull pinned ARM64 SDK
+        run: docker pull --platform linux/arm64 mcr.microsoft.com/dotnet/sdk@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e
+      - name: Run standalone fixture smoke
+        run: |
+          scripts/ci/prebuilt-tests/run.sh "$RUNNER_TEMP/pilot-fixture" \
+            "$RUNNER_TEMP/pilot-cli/appsurface" "$RUNNER_TEMP/old-cli/appsurface"
+      - name: Describe PR scope
+        if: always() && github.event_name == 'pull_request'
+        run: |
+          echo 'PR smoke only. Trusted proof requires a reviewed controller, protected revision, independent pins and the protected ARM64 worker.' >> "$GITHUB_STEP_SUMMARY"

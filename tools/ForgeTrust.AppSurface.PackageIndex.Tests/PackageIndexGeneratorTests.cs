@@ -3350,6 +3350,17 @@ public sealed class PackageIndexGeneratorTests : IDisposable
     }
 
     [Fact]
+    public void ParseMetadataJson_IdentifiesTheProjectWhenSdkOutputIsTruncated()
+    {
+        const string project = "src/Candidate/Candidate.csproj";
+        var error = Assert.Throws<PackageIndexException>(() =>
+            DotNetProjectMetadataProvider.ParseMetadataJson(project, "{"));
+
+        Assert.Contains("malformed JSON", error.Message, StringComparison.Ordinal);
+        Assert.Contains(project, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ParseMetadataJson_ThrowsWhenRequiredPropertyIsMissing()
     {
         const string standardOutput = """

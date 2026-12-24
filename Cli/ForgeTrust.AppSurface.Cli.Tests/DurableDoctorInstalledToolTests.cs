@@ -96,7 +96,6 @@ public sealed class DurableDoctorInstalledToolTests
             AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects));
 
             VerifyInstalledPackageIdentityAndDependencyBytes(
-                temporaryRoot,
                 feedPath,
                 toolPath,
                 packagesPath,
@@ -367,11 +366,11 @@ public sealed class DurableDoctorInstalledToolTests
             await RunProcessAsync(pack, PackTimeout, cancellationToken));
 
         var packagePath = FindPackage(feedPath, CliPackageId, candidateVersion);
-        VerifyNupkgIdentity(packagePath, CliPackageId, candidateVersion);
+        var manifest = VerifyNupkgIdentity(packagePath, CliPackageId, candidateVersion);
         await PackRequiredSourcePackagesAsync(
             repositoryRoot,
             sourceProjects,
-            packagePath,
+            manifest,
             artifactsPath,
             feedPath,
             baseEnvironment,
@@ -507,7 +506,7 @@ public sealed class DurableDoctorInstalledToolTests
     private static async Task PackRequiredSourcePackagesAsync(
         string repositoryRoot,
         IReadOnlyList<string> sourceProjects,
-        string cliPackage,
+        XDocument cliManifest,
         string artifactsPath,
         string feedPath,
         IReadOnlyDictionary<string, string> environment,
@@ -517,19 +516,14 @@ public sealed class DurableDoctorInstalledToolTests
         var packageProjects = sourceProjects
             .Where(project => IsPackableSourceProject(project, repositoryRoot))
             .ToDictionary(GetProjectPackageId, PathComparer);
-        var pending = new Queue<string>(ReadPackageDependencyIds(cliPackage));
-        pending.Enqueue(PostgreSqlPackageId);
-        var packed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await PackInstallGraphAsync(cliManifest, PackAsync, cancellationToken);
 
-        while (pending.TryDequeue(out var packageId))
+        async Task<XDocument> PackAsync(string packageId)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!packageId.StartsWith("ForgeTrust.", StringComparison.OrdinalIgnoreCase)
-                || !packed.Add(packageId)
-                || File.Exists(TestPathUtils.PathUnder(feedPath, $"{packageId}.{candidateVersion}.nupkg")))
-            {
-                continue;
-            }
+            var existing = TestPathUtils.PathUnder(feedPath, $"{packageId}.{candidateVersion}.nupkg");
+            if (File.Exists(existing))
+                return VerifyNupkgIdentity(existing, packageId, candidateVersion);
 
             if (!packageProjects.TryGetValue(packageId, out var project))
             {
@@ -555,12 +549,63 @@ public sealed class DurableDoctorInstalledToolTests
                 await RunProcessAsync(pack, PackTimeout, cancellationToken));
 
             var dependencyPackage = FindPackage(feedPath, packageId, candidateVersion);
-            VerifyNupkgIdentity(dependencyPackage, packageId, candidateVersion);
-            foreach (var dependencyId in ReadPackageDependencyIds(dependencyPackage))
-            {
-                pending.Enqueue(dependencyId);
-            }
+            return VerifyNupkgIdentity(dependencyPackage, packageId, candidateVersion);
         }
+    }
+
+    private static async Task PackInstallGraphAsync(
+        XDocument cliManifest, Func<string, Task<XDocument>> pack, CancellationToken cancellationToken)
+    {
+        var pending = new Queue<string>(ReadPackageDependencyIds(cliManifest));
+        var packed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        while (pending.TryDequeue(out var packageId))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!packageId.StartsWith("ForgeTrust.", StringComparison.OrdinalIgnoreCase)
+                || !packed.Add(packageId))
+                continue;
+
+            var manifest = await pack(packageId);
+            foreach (var dependencyId in ReadPackageDependencyIds(manifest))
+                pending.Enqueue(dependencyId);
+        }
+
+        // The tool normally bundles its provider DLL. In that case the provider package is a
+        // byte reference only. Traverse its dependencies only if the CLI actually installs it.
+        if (!packed.Contains(PostgreSqlPackageId))
+            await pack(PostgreSqlPackageId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProviderDependenciesArePackedOnlyWhenNeededForInstallation(bool installsProvider)
+    {
+        const string dependency = "ForgeTrust.Dependency";
+        const string transitive = "ForgeTrust.Transitive";
+        var calls = new List<string>();
+        var cli = installsProvider ? Manifest(dependency, dependency) : Manifest("ThirdParty");
+
+        await PackInstallGraphAsync(cli, PackAsync, CancellationToken.None);
+
+        string[] expected = installsProvider ? [dependency, PostgreSqlPackageId, transitive] : [PostgreSqlPackageId];
+        Assert.Equal(expected, calls);
+
+        Task<XDocument> PackAsync(string id)
+        {
+            calls.Add(id);
+            return Task.FromResult(id switch
+            {
+                dependency => Manifest(PostgreSqlPackageId),
+                PostgreSqlPackageId => Manifest(transitive, "ThirdParty"),
+                transitive => Manifest(dependency),
+                _ => throw new InvalidOperationException(id),
+            });
+        }
+
+        static XDocument Manifest(params string[] ids) => new(new XElement("dependencies",
+            ids.Select(id => new XElement("dependency", new XAttribute("id", id)))));
     }
 
     private static string GetProjectPackageId(string project)
@@ -572,9 +617,8 @@ public sealed class DurableDoctorInstalledToolTests
         return string.IsNullOrWhiteSpace(packageId) ? Path.GetFileNameWithoutExtension(project) : packageId;
     }
 
-    private static IReadOnlyList<string> ReadPackageDependencyIds(string packagePath)
+    private static IReadOnlyList<string> ReadPackageDependencyIds(XDocument nuspec)
     {
-        var nuspec = ReadNuspec(packagePath);
         return nuspec.Descendants()
             .Where(static element => element.Name.LocalName == "dependency")
             .Select(static element => (string?)element.Attribute("id"))
@@ -585,7 +629,6 @@ public sealed class DurableDoctorInstalledToolTests
     }
 
     private static void VerifyInstalledPackageIdentityAndDependencyBytes(
-        string temporaryRoot,
         string feedPath,
         string toolPath,
         string packagesPath,
@@ -598,15 +641,6 @@ public sealed class DurableDoctorInstalledToolTests
         var providerPackage = FindPackage(feedPath, PostgreSqlPackageId, candidateVersion);
         VerifyNupkgIdentity(providerPackage, PostgreSqlPackageId, candidateVersion);
 
-        var cliEntries = ReadNupkgEntries(cliPackage);
-        var providerEntries = ReadNupkgEntries(providerPackage);
-        var bundledProvider = Assert.Single(cliEntries, static entry =>
-            entry.Key.StartsWith("tools/", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(Path.GetFileName(entry.Key), ProviderAssemblyName, StringComparison.Ordinal));
-        var providerLibrary = Assert.Single(providerEntries, static entry =>
-            entry.Key.StartsWith("lib/", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(Path.GetFileName(entry.Key), ProviderAssemblyName, StringComparison.Ordinal));
-
         // Match the SDK's lowercase artifact pivot exactly, even on a case-insensitive host filesystem.
         var providerBuildRoot = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Durable.PostgreSql");
         var providerReleaseDirectory = Assert.Single(Directory.EnumerateDirectories(providerBuildRoot),
@@ -614,14 +648,11 @@ public sealed class DurableDoctorInstalledToolTests
         var builtProviderAssembly = Directory.GetFiles(providerReleaseDirectory, ProviderAssemblyName, SearchOption.AllDirectories)
             .Single();
         var builtProviderHash = HashFile(builtProviderAssembly);
-        Assert.Equal(builtProviderHash, HashBytes(bundledProvider.Value));
-        Assert.Equal(builtProviderHash, HashBytes(providerLibrary.Value));
+        Assert.Equal(builtProviderHash, HashProviderAssembly(cliPackage, "tools/"));
+        Assert.Equal(builtProviderHash, HashProviderAssembly(providerPackage, "lib/"));
 
         var installedProviderAssembly = Directory.GetFiles(toolPath, ProviderAssemblyName, SearchOption.AllDirectories).Single();
-        Assert.Equal(HashBytes(bundledProvider.Value), HashFile(installedProviderAssembly));
-
-        var installedCliPackage = FindCachedPackage(temporaryRoot, packagesPath, CliPackageId, candidateVersion);
-        Assert.Equal(HashFile(cliPackage), HashFile(installedCliPackage));
+        Assert.Equal(builtProviderHash, HashFile(installedProviderAssembly));
     }
 
     private static async Task AssertInstalledCoverageStorageLifecycleAsync(
@@ -830,11 +861,8 @@ public sealed class DurableDoctorInstalledToolTests
     {
         var cachedPackage = FindCachedPackage(Path.GetDirectoryName(packagesPath)!, packagesPath, packageId, version);
         VerifyNupkgIdentity(cachedPackage, packageId, version);
-        var sourceHash = HashFile(sourcePackage);
-        var installedHash = HashFile(cachedPackage);
-        Assert.Equal(sourceHash, installedHash);
-
         // Compare the archives themselves instead of treating NuGet cache metadata as candidate bytes.
+        Assert.Equal(HashFile(sourcePackage), HashFile(cachedPackage));
     }
 
     private static string FindCachedPackage(string temporaryRoot, string packagesPath, string packageId, string version)
@@ -857,27 +885,26 @@ public sealed class DurableDoctorInstalledToolTests
         return Assert.Single(candidates);
     }
 
-    private static void VerifyNupkgIdentity(string packagePath, string expectedId, string expectedVersion)
+    private static XDocument VerifyNupkgIdentity(string packagePath, string expectedId, string expectedVersion)
     {
         var nuspec = ReadNuspec(packagePath);
         XNamespace namespaceName = nuspec.Root?.Name.Namespace ?? XNamespace.None;
         var metadata = Assert.IsType<XElement>(nuspec.Root?.Element(namespaceName + "metadata"));
         Assert.Equal(expectedId, (string?)metadata.Element(namespaceName + "id"));
         Assert.Equal(expectedVersion, (string?)metadata.Element(namespaceName + "version"));
+        return nuspec;
     }
 
-    private static IReadOnlyDictionary<string, byte[]> ReadNupkgEntries(string packagePath)
+    private static string HashProviderAssembly(string packagePath, string prefix)
     {
         using var archive = ZipFile.OpenRead(packagePath);
-        var entries = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-        foreach (var entry in archive.Entries)
-        {
-            using var stream = entry.Open();
-            using var contents = new MemoryStream();
-            stream.CopyTo(contents);
-            entries.Add(entry.FullName, contents.ToArray());
-        }
-        return entries;
+        // Keep the duplicate-entry check without expanding the rest of the bundled CLI.
+        var entries = archive.Entries.ToDictionary(entry => entry.FullName, StringComparer.Ordinal);
+        var assembly = Assert.Single(entries.Values, entry =>
+            entry.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(entry.Name, ProviderAssemblyName, StringComparison.Ordinal));
+        using var stream = assembly.Open();
+        return Convert.ToHexString(SHA512.HashData(stream));
     }
 
     private static XDocument ReadNuspec(string packagePath)
@@ -1811,9 +1838,11 @@ public sealed class DurableDoctorInstalledToolTests
         }
     }
 
-    private static string HashFile(string path) => HashBytes(File.ReadAllBytes(path));
-
-    private static string HashBytes(byte[] bytes) => Convert.ToHexString(SHA512.HashData(bytes));
+    private static string HashFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexString(SHA512.HashData(stream));
+    }
 
     private static string FormatSeconds(TimeSpan value) =>
         value.Ticks % TimeSpan.TicksPerSecond == 0
