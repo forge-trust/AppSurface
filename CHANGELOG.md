@@ -15,6 +15,14 @@ This changelog is the compact release ledger for AppSurface. The monorepo ships 
 - Upgrade policy: [Pre-1.0 upgrade policy](./releases/upgrade-policy.md)
 - Authoring workflow: [Release authoring checklist](./releases/release-authoring-checklist.md)
 
+## 0.2.0-preview.16 - 2026-12-23
+
+- Narrative release note: [v0.2.0-preview.16](./releases/v0.2.0-preview.16.md)
+- Release manifest: `releases/v0.2.0-preview.16.release.json`
+- Release evidence bundle: `releases/v0.2.0-preview.16.evidence.json`
+- [CVE-2026-142212](https://github.com/advisories/GHSA-r5w3-c3gf-w53h) affects the CLI bundled in earlier images. [Update the tool and rebuild those images](./releases/v0.2.0-preview.16.md#replace-the-bundled-cli) to pick up YamlDotNet 18.1.2.
+- [Migration guidance](./releases/v0.2.0-preview.16.md#migration-guidance) covers the new defaults of two coverage test processes and Release builds for Evidence tests. Use `--parallelism 1` and `--configuration Debug`, respectively, to retain the earlier behavior.
+
 ## 0.2.0-preview.15 - 2026-11-24
 
 - Narrative release note: [v0.2.0-preview.15](./releases/v0.2.0-preview.15.md)

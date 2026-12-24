@@ -2,7 +2,7 @@
   "name": "@forge-trust/web-assets",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@11.1.3",
+  "packageManager": "pnpm@11.29.1",
   "scripts": {
     "assets:typecheck": "pnpm --filter @forge-trust/appsurface-docs-assets run typecheck && pnpm --filter @forge-trust/razorwire-assets run typecheck",
     "assets:test": "pnpm --filter @forge-trust/appsurface-docs-assets run test && pnpm --filter @forge-trust/appsurface-web-pwa-assets run test && node --test ../examples/web-pwa-install/test/*.test.mjs && pnpm --filter @forge-trust/razorwire-assets run test",

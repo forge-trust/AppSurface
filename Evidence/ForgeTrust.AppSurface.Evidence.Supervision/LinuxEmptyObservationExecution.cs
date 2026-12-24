@@ -37,6 +37,9 @@ internal static partial class LinuxEmptyObservationExecution
         var failed = false;
         var resourceCloser = new ResourceCloser(currentPhase => phase = currentPhase, Record);
         string? workerFailureMarker = null;
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+        byte[]? slotSetup = null;
+#endif
         try
         {
             phase = EvidenceNativeObservationPhase.CallerCancellation;
@@ -56,6 +59,9 @@ internal static partial class LinuxEmptyObservationExecution
             accounts = await LinuxRunAccounts.CreateAsync(owner, job.Token).ConfigureAwait(false);
             phase = EvidenceNativeObservationPhase.WorkspaceCreate;
             workspace = LinuxRunWorkspace.Create(owner, accounts, job.Token);
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+            slotSetup = workspace.PrepareSlotNegativeFixture(owner, accounts, job.Token);
+#endif
             phase = EvidenceNativeObservationPhase.ListenerBind;
             listener = LinuxControlListener.Bind(owner, accounts, workspace, job.Token);
             phase = EvidenceNativeObservationPhase.WorkerCreate;
@@ -113,6 +119,26 @@ internal static partial class LinuxEmptyObservationExecution
             if (failed && !resourceCloser.HasFatalServerFault && worker is not null && owner is not null)
                 workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
                     () => worker.Output, cleanupToken);
+#if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
+            // Observe the retained objects only after the original joins, before custody can change them.
+            // The existing bounded writer publishes the records after cleanup. No proof changes the run failure.
+            if (failed && !resourceCloser.HasFatalServerFault && slotSetup is not null && workerFailureMarker is not null
+                && input is not null && owner is not null && accounts is not null && workspace is not null
+                && worker is not null && server is not null)
+            {
+                resourceCloser.Close(EvidenceNativeObservationPhase.WorkerJoin, () =>
+                {
+                    var kernel = worker.CaptureNegativeObservation(input, owner, accounts, workspace, server, cleanupToken);
+                    var inspection = workspace.CloseAndCaptureSlotNegativeFixture(cleanupToken);
+                    var streams = LinuxSlotNegativeObservation.EncodeJoinedOutput(
+                        LinuxRunWorkspace.SlotCollisionCase, worker.Output ?? throw Rejected());
+                    owner.RequireControlIdentity(cleanupToken);
+                    workerFailureMarker = string.Join('\n', System.Text.Encoding.UTF8.GetString(slotSetup),
+                        System.Text.Encoding.UTF8.GetString(inspection), System.Text.Encoding.UTF8.GetString(kernel.Bytes),
+                        System.Text.Encoding.UTF8.GetString(streams), workerFailureMarker);
+                });
+            }
+#endif
             var clock = TimeProvider.System;
             async Task<(long StartedAt, TimeSpan Remaining)> CloseResourcesAsync()
             {

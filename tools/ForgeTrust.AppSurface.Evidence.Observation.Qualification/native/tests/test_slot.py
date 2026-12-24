@@ -10,7 +10,7 @@ from unittest.mock import call, patch
 
 from procedures.slot import bridge
 
-from .fixture_test_support import COMMAND_RECEIPTS, command_receipt_capture
+from .fixture_test_support import COMMAND_RECEIPTS, command_receipt_capture, write_command_receipts
 
 
 class SlotArchiveOutputControls(unittest.TestCase):
@@ -170,19 +170,7 @@ class SlotCommandLogControls(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="c1-slot-commands-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-        (self.root / "commands").mkdir(mode=0o700)
-        self.rows = []
-        for ordinal in range(2):
-            logs = []
-            for stream, raw in (("stdout", b""), ("stderr", b"retained data\n")):
-                name = f"{ordinal:02d}-{stream}.log"
-                (self.root / "commands" / name).write_bytes(raw)
-                logs.append({"name": name, "bytes": len(raw), "sha256": bridge.sha(raw)})
-            row = {"ordinal": ordinal, "exit": 0, "waited": True, "group_absent": True,
-                   "forced_cleanup": False, "timed_out": False, "failure": None,
-                   "root_utility_cgroup_empty": True, "logs": logs}
-            self.rows.append(row)
-            (self.root / "commands" / f"command-{ordinal:02d}.json").write_bytes(bridge.canonical(row))
+        self.rows = write_command_receipts(self.root)
 
     def test_complete_records_reread_both_streams_including_empty_files(self):
         with patch.object(bridge, "read", wraps=bridge.read) as reader:
