@@ -4,9 +4,10 @@ The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blo
 runs the ordinary N01–N03 baseline from the current checkout. N01 runs the
 root supervisor and authenticated nonroot worker to completion. N02 and N03
 exercise rejection at the entry and peer checks. The worker accepts only the
-empty Observation plan and produces informational evidence. Full
-[#779](https://github.com/forge-trust/AppSurface/issues/779) qualification also
-requires N04–N16.
+empty Observation plan and produces informational evidence on success. Two independent
+jobs exercise [occupied and symlinked slots](procedures/slot/README.md#protected-collisions)
+in private N05 and N06 builds. [#779](https://github.com/forge-trust/AppSurface/issues/779)
+also requires N04 and N07–N16.
 
 The workflow checks out the exact source commit with credential persistence
 disabled. The protected fixture requires Linux x64, systemd, root-owned
@@ -41,7 +42,7 @@ test, prepared plan, or coverage report cannot close the native qualification.
    existing deadlines.
 
 The driver uses the following interface. Use `None` for the ordinary
-baseline. Preparation and native output paths must be fresh. The workflow
+baseline and `N05` or `N06` only with the matching private build receipt. Preparation and native output paths must be fresh. The workflow
 owns invocation of the protected driver.
 
 ```text
@@ -62,9 +63,11 @@ digests and sealed trees for both the qualifier and its separately published pee
 
 The adapter executes the procedure and independently reads back the fixed
 retained files under the original deadline. Verified case rows must match the
-original result, in N01, N02, N03 order. Each row binds its procedure and
-evidence hashes and requires a passed, unskipped case. The driver publishes
-a successful `result.json` after all three records verify.
+selected build. The baseline requires N01, N02 and N03 in order. Each private
+build requires exactly its own collision row. Each row binds the procedure and
+evidence hashes and requires a passed, unskipped case. Only then can the driver
+publish `result.json`. Inspect `issue779-checkpoint1-selector-{selector}-{runId}-{runAttempt}`
+for the original logs, archive and receipts from each job.
 
 Only retain the bounded result, receipts, and diagnostic files. Sealed input
 trees and installed images remain outside the artifact output. The
@@ -88,10 +91,11 @@ fresh output after a preparation failure.
 
 ## Native coverage and the Build gate
 
-[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) runs N01–N03 on every pull request.
+[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) runs N01–N03, N05 and N06 on every pull request.
 It passes the plan's solution coverage decision as the required boolean
-`requires_solution_coverage`. A scoped or coverage-free plan still runs the original
-qualification and retains its receipts. Only solution collection consumes a replay.
+`requires_solution_coverage`. A scoped or coverage-free plan still runs all
+three qualification jobs and retains their receipts. Only solution collection consumes a replay.
+The two collision jobs produce no coverage reports and cannot supply a baseline receipt.
 
 When that input is true and qualification succeeds, the [coverage driver](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/observation-coverage.py)
 runs separate supervisor and worker replays of the same N01–N03 procedure.

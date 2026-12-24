@@ -31,7 +31,7 @@ PLAN_SCHEMA = "issue779-checkpoint1-plan-v1"
 PREPARATION_SECONDS = 120
 # Fixed source-owned dispatch. A row is usable only when its complete port is
 # present and hash-bound by the procedure inventory. No input chooses a module.
-ADAPTERS = {"None": "slot/adapter.py"}
+ADAPTERS = {case: "slot/adapter.py" for case in binding.SELECTORS}
 RUN_SECONDS = 900
 WORKFLOW = re.compile(r"github-actions-[1-9][0-9]*-[1-9][0-9]*\Z")
 AUDIT_CATEGORIES = frozenset((

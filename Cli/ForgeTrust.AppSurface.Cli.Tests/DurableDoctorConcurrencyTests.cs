@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Durable.PostgreSql;
+using ForgeTrust.AppSurface.PostgreSql.Testing;
 using Npgsql;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -11,6 +12,29 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class DurableDoctorConcurrencyTests
 {
     private static readonly TimeSpan TestLimit = TimeSpan.FromSeconds(20);
+
+    [Fact]
+    public async Task Doctor_migration_fence_is_independent_of_fixture_cluster_readers_and_writers()
+    {
+        await using var fixture = await DurableDoctorFixture.CreateAsync();
+        var connection = fixture.AdministrativeConnectionString;
+        const string application = "doctor-cluster-lock";
+        var runtime = MarkSession(fixture.RuntimeConnectionString, application);
+        using var deadline = new CancellationTokenSource(TestLimit);
+
+        // The fixture takes its role lock on postgres. Doctor must fence only the cloned store
+        // and release that fence before the cluster callback ends, in either lock mode.
+        async Task InspectAsync(CancellationToken token)
+        {
+            var observation = await new DurableDoctorService().InspectAsync(runtime, fixture.CreateRequest(), token);
+            Assert.Empty(observation.CredentialFailures);
+            Assert.True(observation.Schema!.IsCompatible);
+            await AssertReleasedAsync(fixture, application);
+        }
+
+        await PostgreSqlFixture.WithClusterInitializationLockAsync(connection, InspectAsync);
+        await PostgreSqlFixture.WithClusterReadLockAsync(connection, InspectAsync, deadline.Token);
+    }
 
     [Theory]
     [InlineData(long.MinValue)]

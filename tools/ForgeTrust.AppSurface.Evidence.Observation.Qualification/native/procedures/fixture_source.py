@@ -5,9 +5,8 @@ import json
 import re
 
 
-TEMPLATES = {
-    "None": "procedures/slot/checkpoint-none.sh.in",
-}
+SELECTORS = ("None", "N05", "N06")
+TEMPLATE = "procedures/slot/checkpoint-none.sh.in"
 MANIFEST = "procedures/checkpoint-fixtures.json"
 N03_RUN_BODY = "procedures/fragments/n03-run-body.sh.in"
 N03_RUN_BODY_MARKER = b"@N03_RUN_BODY@\n"
@@ -88,11 +87,22 @@ def materialize(case, read_pinned_source):
     supplies data and the full rendered SHA-256. The paths and markers are fixed
     here, so manifest values cannot choose which source files to load.
     """
-    _need(case in TEMPLATES, "checkpoint-template-selector")
-    template = read_pinned_source(TEMPLATES[case])
+    _need(case in SELECTORS, "checkpoint-template-selector")
+    # The shared launcher never receives a case argument. Pin the case and expected
+    # exit in its rendered bytes and use the corresponding compile-selected image.
+    template = read_pinned_source(TEMPLATE)
+    family = "none" if case == "None" else "collision"
+    for marker, name in ((b"@SLOT_RESULT@\n", "result"), (b"@SLOT_VERIFY@\n", "verify")):
+        template = _replace(template, marker, read_pinned_source(f"procedures/slot/{name}-{family}.sh"))
+    terminal = "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES" if case == "None" else case + "_SLOT_COLLISION_TERMINAL"
+    template = _replace(template, b"@SLOT_TERMINAL@", terminal.encode("ascii"))
+    template = _replace(template, b"@SLOT_SELECTOR@", case.encode("ascii"))
+    if case != "None":
+        template = _replace(template, b"@SLOT_CASE@", case.encode("ascii"))
     template = _expand_fragments(template, FRAGMENTS_BEFORE_MANIFEST, read_pinned_source)
+    template = _replace(template, b"@SLOT_EXIT@", b"0" if case == "None" else b"1")
     cases = json.loads(read_pinned_source(MANIFEST).decode("utf-8"), object_pairs_hook=_unique)
-    _need(type(cases) is dict and set(cases) == set(TEMPLATES), "checkpoint-template-cases")
+    _need(type(cases) is dict and set(cases) == set(SELECTORS), "checkpoint-template-cases")
     data = cases[case]
     _need(type(data) is dict and set(data) == {"scriptSha256"}, "checkpoint-template-fields")
     _need(type(data["scriptSha256"]) is str and re.fullmatch("[0-9a-f]{64}", data["scriptSha256"]),

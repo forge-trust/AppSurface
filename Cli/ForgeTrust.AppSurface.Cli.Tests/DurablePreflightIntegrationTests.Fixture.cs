@@ -39,7 +39,7 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
     {
         private static readonly SemaphoreSlim ServerGate = new(1, 1);
         private static readonly TimeSpan ServerGateTimeout = TimeSpan.FromMinutes(10);
-        private static readonly PostgreSqlFixture TemplateDatabases = new();
+        private static readonly PostgreSqlFixture TemplateDatabases = new(DurableTemplateDatabase.CatalogLockKey);
         private static PostgreSqlContainer? _sharedContainer;
         private readonly PostgreSqlContainer _container;
         private readonly DurableTemplateDatabase _database;

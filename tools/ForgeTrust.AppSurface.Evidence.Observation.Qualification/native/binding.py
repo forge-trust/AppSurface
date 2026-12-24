@@ -22,9 +22,9 @@ from typing import NamedTuple
 
 
 SDK_VERSION = "10.0.405"
-SELECTORS = ("None",)
 CASES = ("N01", "N02", "N03")
-CASE_SETS = {"None": CASES}
+CASE_SETS = {"None": CASES, "N05": ("N05",), "N06": ("N06",)}
+SELECTORS = tuple(CASE_SETS)
 FIXED_ENVIRONMENT = (
     "PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C.UTF-8",
     "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_CLI_HOME=/tmp", "XDG_RUNTIME_DIR=/tmp",

@@ -1,4 +1,4 @@
-"""Read the bounded N01–N03 archive and reconcile its selection with the original member bytes."""
+"""Read the bounded qualification archive and reconcile its selection with the original member bytes."""
 
 import io
 import json

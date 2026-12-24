@@ -115,14 +115,13 @@ def capture():
     inputs, evidence, work = paths()
     source = os.environ["C1_SOURCE"]
     selector = os.environ["C1_SELECTOR"]
-    binding.require(selector in binding.SELECTORS, "coverage-selector")
+    binding.require(selector == "None", "coverage-selector")
     deadline = min(end, time.monotonic() + 90)
     pristine = binding.read(evidence / "source.json", deadline=deadline)
     build_raw = binding.read(evidence / "build.json", deadline=deadline)
     build = binding.decode(build_raw)
     binding.verify_build(build, pristine, source, selector, deadline=deadline)
-    if selector == "None":
-        retain_pristine_fixture(evidence, pristine, build_raw, deadline)
+    retain_pristine_fixture(evidence, pristine, build_raw, deadline)
 
     work.mkdir(mode=0o700)
     supervisor = prepare_supervisor_command(inputs, work)
