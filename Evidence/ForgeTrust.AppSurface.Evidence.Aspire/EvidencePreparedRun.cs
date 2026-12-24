@@ -17,8 +17,9 @@ public sealed partial class EvidenceHostBootstrap
     /// <param name="cancellationToken">Preparation cancellation; actual owned work remains retained until settlement.</param>
     /// <returns>An owned single-use prepared run exposing the exact fresh resource closure.</returns>
     /// <exception cref="EvidenceHostException">
-    /// The plan combines a legacy contract version with a named selector (<c>reuse.plan_invalid</c>), or the
-    /// named plan is supplied with captured patch bytes (<c>reuse.patch_named_profile</c>).
+    /// The plan combines a contract version that does not support named selection with a named selector
+    /// (<c>reuse.plan_invalid</c>), or a named plan using contract 1.2 or 1.3 is supplied with captured patch bytes
+    /// (<c>reuse.patch_named_profile</c>).
     /// </exception>
     /// <remarks>
     /// Register immutable execution and fixture identities without building an Aspire application. Compose only the
@@ -74,8 +75,8 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
     /// <summary>Gets the immutable sorted resource IDs that this prepared run must start.</summary>
     /// <remarks>
     /// Contract 1.0 includes every declared profile resource, including unused resources, to preserve legacy resource
-    /// reporting. Contracts 1.1 and 1.2 include the transitive closure required by fresh producers; verified restored
-    /// producers contribute no startup requirement. The factory is not invoked when the resulting list is empty.
+    /// reporting. Contracts 1.1 through 1.3 include the transitive closure required by fresh producers; verified
+    /// restored producers contribute no startup requirement. The factory is not invoked when the resulting list is empty.
     /// </remarks>
     public IReadOnlyList<string> RequiredResourceIds { get; }
 
@@ -109,7 +110,7 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (options.VerifyReuse && !options.Reuse)
             throw new EvidenceHostException("reuse.verify_requires_reuse", "A reuse audit requires opt-in reuse.", "Enable Reuse or remove VerifyReuse.");
-        if (plan.ContractVersion == EvidenceContractVersions.V12
+        if (EvidenceContractVersions.SupportsNamedSelection(plan.ContractVersion)
             && plan.RequestedProfileId is not null && options.CapturedPatch is not null)
             throw new EvidenceHostException("reuse.patch_named_profile", "A named profile cannot consume captured patch bytes.", "Remove CapturedPatch or prepare a path-based plan with its matching patch.");
         EvidenceProducerReuseOptions.ValidateCapturedPatch(options.CapturedPatch, nameof(options));
@@ -411,7 +412,8 @@ public sealed class EvidencePreparedRun : IAsyncDisposable
         {
             frozen = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(plan));
         }
-        catch (JsonException) when (plan.ContractVersion == EvidenceContractVersions.V12 || plan.RequestedProfileId is not null)
+        catch (JsonException) when (EvidenceContractVersions.SupportsNamedSelection(plan.ContractVersion)
+            || plan.RequestedProfileId is not null)
         {
             throw new EvidenceHostException("reuse.plan_invalid", "The supplied named plan or recorded selection is invalid.",
                 "Resolve the named profile or the changed paths again from a complete policy before preparation.");
