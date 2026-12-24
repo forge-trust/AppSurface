@@ -58,7 +58,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
         DurableTemplateArtifactContract.ValidateArchive(Path.Join(input.Artifacts, template.ArtifactFileName), input.PackageVersion);
         var source = await Command("git", ["rev-parse", "HEAD"], input.RepositoryRoot, null, 5_000, cancellationToken);
         if (source.StandardOutput.Trim() != input.SourceCommit) throw new PackageIndexException("Timing source differs from the producer.");
-        var root = DurableTemplateStaging.TemporaryRoot("appsurface-template-timing-");
+        var root = DurableTemplateStaging.NewTemporaryRoot("appsurface-template-timing-");
         DurableTemplateStaging.RequireRegularPath(root);
         Directory.CreateDirectory(root);
         var samples = new List<DurableTemplateTimingSample>();
@@ -113,7 +113,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
         }
         finally
         {
-            DurableTemplateStaging.RequireCleanupTree(root);
+            DurableTemplateStaging.RequireRegularTree(root);
             Directory.Delete(root, recursive: true);
         }
         var request = new DurableTemplateTimingProofRequest(series, mode, DurableTemplateTimingFeedKind.CandidateLocal,
@@ -222,7 +222,7 @@ internal sealed class DurableTemplateTimingWorkflow(IExternalCommandRunner runne
                 {
                     if (RemainingCleanupMilliseconds() == 0) cleanupDeadline.Cancel();
                     cleanupDeadline.Token.ThrowIfCancellationRequested();
-                    DurableTemplateStaging.RequireCleanupTree(owned);
+                    DurableTemplateStaging.RequireRegularTree(owned);
                     Directory.Delete(owned, recursive: true);
                 }
                 if (RemainingCleanupMilliseconds() == 0) throw new TimeoutException();

@@ -1,0 +1,44 @@
+{
+  "id": "prebuilt-pilot",
+  "version": "1.0.0",
+  "conservativeProfileId": "pilot",
+  "profiles": [
+    {
+      "id": "pilot",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [
+        {
+          "id": "fixture-tests",
+          "kind": "test",
+          "version": "1.0.0",
+          "requiredResources": [],
+          "assertionIds": ["appsurface/test/discovery-complete@1"],
+          "artifactSlots": [
+            { "logicalName": "test-receipt", "relativeRoot": "test", "mediaType": "application/json", "required": true, "maximumBytes": 65536 }
+          ],
+          "timeoutSeconds": 900,
+          "test": {
+            "projects": [
+              {
+                "path": { "project": "tests/Pilot.Tests/Pilot.Tests.csproj", "build": "prebuilt", "configuration": "Release" },
+                "filter": { "group": "pilot" },
+                "minimumTests": 4
+              }
+            ]
+          }
+        }
+      ],
+      "obligations": [
+        {
+          "id": "tests-complete",
+          "riskClass": "tooling",
+          "rationale": "The four selected cases must execute and pass.",
+          "requiredProducerIds": ["fixture-tests"],
+          "requiredAssertionId": "appsurface/test/discovery-complete@1"
+        }
+      ]
+    }
+  ],
+  "rules": []
+}

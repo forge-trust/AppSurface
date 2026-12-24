@@ -523,6 +523,8 @@ internal static partial class PathPolicyCompilation
 
     private static IReadOnlyDictionary<string, string> ExplicitFixtureMappings(string snapshotRoot)
     {
+        var dogfoodProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood",
+            "ForgeTrust.AppSurface.Coverage.Dogfood.csproj");
         var validationProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation",
             "ForgeTrust.AppSurface.Evidence.Validation.csproj");
         var aspireTestsProject = PathUtils.PathUnder(snapshotRoot, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests",
@@ -537,6 +539,9 @@ internal static partial class PathPolicyCompilation
 
         return new Dictionary<string, string>(PathComparer)
         {
+            // InstalledPackageProof creates Fixture.csproj outside the repository from a template.
+            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "fixtures", "headless", "Program.cs")]
+                = dogfoodProject,
             [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-host", "Program.cs")]
                 = validationProject,
             [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-cli", "OwnedChildTests.cs")]

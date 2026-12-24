@@ -321,14 +321,39 @@ internal sealed class EvidenceCliWorkflow
         VerifyWithArtifactsAsync(expectedPlanPath, manifestPath, artifactRoot,
             requireGateAdmission ? VerificationMode.ExpectedPlanGate : VerificationMode.Integrity, cancellationToken);
 
+    /// <summary>
+    /// Verifies a protected publication while holding the job lease. The expected result pin is checked before
+    /// parsing the bundle. The two-input gate cannot grant admission for this contract.
+    /// </summary>
+    internal async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyTestBuildAsync(
+        ProtectedTestJob job, string recordPath, string pin, string planPath, string manifestPath,
+        bool forGate, CancellationToken token)
+    {
+        job.CheckBuildPin(pin);
+        await job.CheckResultAsync(manifestPath, pin, token).ConfigureAwait(false);
+        job.CheckExternal(planPath);
+        if (forGate)
+            TestBuildInventory.RequireDisjoint(planPath, Path.GetDirectoryName(Path.GetFullPath(manifestPath))!);
+        var plan = await ReadJsonInputAsync<EvidencePlan>(planPath, JsonInputKind.Plan, token).ConfigureAwait(false);
+        if (plan.TestBuild is null)
+            throw TestBuildRecordReader.Failure("expected plan");
+        var build = await ProtectedTestBuild.OpenAsync(job, plan, recordPath, pin, token).ConfigureAwait(false);
+        var verified = await VerifyWithArtifactsAsync(planPath, manifestPath, null,
+            forGate ? VerificationMode.ExpectedPlanGate : VerificationMode.Integrity, token, build).ConfigureAwait(false);
+        await job.CheckResultAsync(manifestPath, pin, token).ConfigureAwait(false);
+        return verified;
+    }
+
     private async Task<(EvidencePlan Plan, EvidenceManifest Manifest)> VerifyWithArtifactsAsync(
         string planPath,
         string manifestPath,
         string? artifactRoot,
         VerificationMode mode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProtectedTestBuild? build = null)
     {
-        var verified = await VerifyBindingAsync(planPath, manifestPath, mode, cancellationToken).ConfigureAwait(false);
+        var verified = await VerifyBindingAsync(planPath, manifestPath, mode, cancellationToken, build?.Plan)
+            .ConfigureAwait(false);
         var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(manifestPath))!;
         var useDefaultRoot = string.IsNullOrWhiteSpace(artifactRoot);
         var root = useDefaultRoot ? EvidenceArtifactValidation.GetContainedPath(outputDirectory, "artifacts") : artifactRoot!;
@@ -352,6 +377,17 @@ internal sealed class EvidenceCliWorkflow
             }
         }
 
+        if (build is not null)
+        {
+            if (verified.Manifest.ProducerResults is not [var result] || result.Artifacts is not [var receipt]
+                || receipt.LogicalName != EvidenceTestProducerContract.ReceiptSlotLogicalName
+                || receipt.RelativePath != TestEvidenceProducer.ReceiptRelativePath)
+                throw TestBuildRecordReader.Failure("missing test receipt");
+            var bytes = TestBuildInventory.Read(PathUtils.PathUnder(root, result.ProducerId, receipt.RelativePath));
+            TestBuildReceipt.Verify(bytes, verified.Plan, result, build.Execution.Framework);
+            if (mode != VerificationMode.Integrity && !EvidenceManifestBuilder.VerifyGateEligibility(verified.Plan, verified.Manifest))
+                throw TestBuildRecordReader.Failure("gate eligibility");
+        }
         return verified;
     }
 
@@ -370,10 +406,13 @@ internal sealed class EvidenceCliWorkflow
         string planPath,
         string manifestPath,
         VerificationMode mode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        EvidencePlan? protectedPlan)
     {
-        var plan = await ReadJsonInputAsync<EvidencePlan>(planPath, JsonInputKind.Plan, cancellationToken)
+        var plan = protectedPlan ?? await ReadJsonInputAsync<EvidencePlan>(planPath, JsonInputKind.Plan, cancellationToken)
             .ConfigureAwait(false);
+        if (plan.SelectsPrebuiltTests() != (protectedPlan is not null))
+            throw TestBuildRecordReader.Failure("verification requires the protected record and pin");
         var manifest = await ReadJsonInputAsync<EvidenceManifest>(manifestPath, JsonInputKind.Manifest, cancellationToken)
             .ConfigureAwait(false);
         if (plan.PolicySnapshot is null)
@@ -387,7 +426,7 @@ internal sealed class EvidenceCliWorkflow
         bool planDigestMatchesReplay;
         try
         {
-            planDigestMatchesReplay = _planner.MatchesRecordedSelection(plan);
+            planDigestMatchesReplay = TestBuildRecordReader.MatchesRecordedSelection(_planner, plan);
         }
         catch (EvidencePlanningException exception)
         {
@@ -405,7 +444,7 @@ internal sealed class EvidenceCliWorkflow
 
         var requireGateAdmission = mode != VerificationMode.Integrity;
         if (!planDigestMatchesReplay
-            || !(requireGateAdmission
+            || !(requireGateAdmission && protectedPlan is null
                 ? EvidenceManifestBuilder.VerifyForGate(plan, manifest)
                 : EvidenceManifestBuilder.Verify(plan, manifest)))
         {

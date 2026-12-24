@@ -55,6 +55,12 @@ explicit command and cleanup deadlines, and returns the exit code and untrimmed 
 system and global configuration isolation for fixtures that must ignore machine or user Git settings.
 The fixture owns its repository-local configuration and decides whether to trim command output.
 
+Use [`TestGitCommandRunner.CopyFixtureRepository`](TestGitCommandRunner.cs) for small synthetic
+repositories created once by a class fixture. The [Git inventory tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryGitChangesTests.cs)
+copy an empty configured repository so each case creates its own history. For an existing history,
+the copy includes the index and objects. Give each test an unused destination. The source must be immutable,
+self-contained and free of links or build outputs. Use Git itself for clone and checkout behavior.
+
 ## Resolve dotnet for test subprocesses
 
 Use `Resolve()` when configured SDK hints must remain authoritative. It prefers a fully qualified

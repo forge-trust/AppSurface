@@ -18,6 +18,22 @@ internal static class DurableTemplateStaging
     /// <summary>The maintained standalone source, relative to the repository root.</summary>
     internal const string ContentPath = "Durable/ForgeTrust.AppSurface.Durable.Templates/content/durable-worker";
 
+    /// <summary>Chooses a unique temporary path without creating the proof or replay directory.</summary>
+    /// <param name="prefix">Fixed filename prefix for the owning workflow.</param>
+    /// <returns>An absolute path for the caller to create and clean up.</returns>
+    internal static string NewTemporaryRoot(string prefix) =>
+        NormalizeTemporaryPath(PathUtils.PathUnder(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N")));
+
+    /// <summary>Expands only the two macOS temporary directory aliases before checking for links.</summary>
+    /// <param name="path">Full path to an owned workspace under the system temporary directory.</param>
+    /// <returns>The path under /private for macOS /tmp/ and /var/ paths, otherwise the original path.</returns>
+    /// <remarks>Leave every other link visible to the regular path and tree checks.</remarks>
+    internal static string NormalizeTemporaryPath(string path) =>
+        OperatingSystem.IsMacOS() && (path.StartsWith("/var/", StringComparison.Ordinal)
+            || path.StartsWith("/tmp/", StringComparison.Ordinal))
+            ? PathUtils.PathUnder("/private", path[1..])
+            : path;
+
     /// <summary>Copies reviewed content into a previously absent owned directory and stamps its candidate package graph.</summary>
     /// <param name="source">Maintained content directory; all entries must be regular files/directories.</param>
     /// <param name="destination">Previously absent candidate directory; callers own its lifetime.</param>
@@ -102,50 +118,48 @@ internal static class DurableTemplateStaging
         }
     }
 
-    /// <summary>Names an isolated template workflow directory under the system temporary root.</summary>
-    /// <param name="prefix">Fixed workflow label including the separator before the unique suffix.</param>
-    /// <returns>An absolute path with the macOS /tmp and /var aliases expanded.</returns>
-    /// <remarks>The caller validates ownership, creates the directory and manages its cleanup budget.</remarks>
-    internal static string TemporaryRoot(string prefix)
+    /// <summary>Checks a complete, existing proof directory before its owner removes it.</summary>
+    /// <param name="root">Private directory owned by a settled template proof, replay or timing sample.</param>
+    /// <remarks>
+    /// Recheck the full ancestor chain before descending into each directory. Sibling files share that
+    /// check, but each entry must pass its own reparse-point check, including hidden and generated files.
+    /// Unlike staging, cleanup requires every directory to exist. This check does not delete anything
+    /// or make a tree safe for concurrent writers.
+    /// </remarks>
+    internal static void RequireRegularTree(string root)
     {
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        if (OperatingSystem.IsMacOS() && (temporary.StartsWith("/var/", StringComparison.Ordinal)
-            || temporary.StartsWith("/tmp/", StringComparison.Ordinal)))
-            temporary = "/private" + temporary;
-        return PathUtils.PathUnder(temporary, prefix + Guid.NewGuid().ToString("N"));
-    }
-
-    /// <summary>Checks every entry, including generated output, before a workflow removes an owned tree.</summary>
-    /// <param name="root">Existing directory inside the workflow's private workspace.</param>
-    /// <exception cref="PackageIndexException">A path contains a symbolic link or reparse point.</exception>
-    /// <remarks>Only validates the tree. The caller remains responsible for deletion and failure reporting.</remarks>
-    internal static void RequireCleanupTree(string root)
-    {
-        // Check the full chain before opening each directory. Its immediate entries share that chain,
-        // so inspecting their attributes once avoids walking every ancestor for every restored file.
-        RequireRegularPath(root);
-        foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        while (pending.TryPop(out var directory))
         {
-            RejectLink(entry.Attributes);
-            if (entry is DirectoryInfo) RequireCleanupTree(entry.FullName);
+            CheckPath(directory.FullName, allowMissing: false);
+            foreach (var entry in directory.EnumerateFileSystemInfos())
+            {
+                RequireRegularAttributes(entry.Attributes);
+                if (entry is DirectoryInfo child)
+                    pending.Push(child);
+            }
         }
+        CheckPath(root, allowMissing: false);
     }
 
     /// <summary>Rejects linked/reparse components before proof IO or cleanup.</summary>
     /// <param name="path">Absolute or relative file/directory path; existing ancestors are inspected.</param>
     /// <remarks>Absent final components are permitted; an existing ancestor must never redirect ownership.</remarks>
-    internal static void RequireRegularPath(string path)
+    internal static void RequireRegularPath(string path) => CheckPath(path, allowMissing: true);
+
+    private static void CheckPath(string path, bool allowMissing)
     {
         var current = Path.GetFullPath(path);
         while (!string.IsNullOrEmpty(current))
         {
-            if (File.Exists(current) || Directory.Exists(current))
-                RejectLink(File.GetAttributes(current));
+            if (!allowMissing || File.Exists(current) || Directory.Exists(current))
+                RequireRegularAttributes(File.GetAttributes(current));
             current = Path.GetDirectoryName(current);
         }
     }
 
-    private static void RejectLink(FileAttributes attributes)
+    private static void RequireRegularAttributes(FileAttributes attributes)
     {
         if ((attributes & FileAttributes.ReparsePoint) != 0)
             throw new PackageIndexException("Template proof paths must not contain symbolic links or reparse points.");

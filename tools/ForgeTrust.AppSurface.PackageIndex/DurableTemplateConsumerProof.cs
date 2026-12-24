@@ -110,7 +110,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
         var source = request.SourceCommit ?? string.Empty;
         var sdk = string.Empty;
         var phases = new List<DurableTemplateProofPhase>();
-        var root = DurableTemplateStaging.TemporaryRoot("appsurface-durable-template-");
+        var root = DurableTemplateStaging.NewTemporaryRoot("appsurface-durable-template-");
         Directory.CreateDirectory(root);
         var feed = Path.Join(root, "feed");
         Directory.CreateDirectory(feed);
@@ -432,7 +432,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
         var phase = "cleanup-validation";
         try
         {
-            DurableTemplateStaging.RequireCleanupTree(root);
+            DurableTemplateStaging.RequireRegularTree(root);
             DurableTemplateStaging.RequireRegularPath(root);
             phase = "cleanup-delete";
             Directory.Delete(root, recursive: true);

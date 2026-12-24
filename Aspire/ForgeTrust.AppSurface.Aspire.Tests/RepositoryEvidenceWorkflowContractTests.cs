@@ -1984,7 +1984,9 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         var deploy = jobs["deploy-appsurface-docs"].AsMapping();
         Assert.Equal(["export-appsurface-docs", "build", "coverage-manifest-gate"],
             deploy["needs"].AsSequence().Select(node => node.AsScalar()));
-        Assert.Equal("${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}", deploy["if"].AsScalar());
+        Assert.Contains("!cancelled()", deploy["if"].AsScalar(), StringComparison.Ordinal);
+        Assert.Equal("${{ github.event_name == 'pull_request' }}", jobs["path-policy"].AsMapping()["if"].AsScalar());
+        Assert.Contains("path-policy", jobs["coverage-manifest-gate"].AsMapping()["needs"].AsSequence().Select(node => node.AsScalar()));
     }
 
     /// <summary>

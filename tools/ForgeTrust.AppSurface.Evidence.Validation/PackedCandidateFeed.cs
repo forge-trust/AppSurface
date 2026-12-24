@@ -27,6 +27,13 @@ internal static class PackedCandidateFeed
     internal sealed record Request(string Repository, string Dotnet, string Output, string Version, string SourceCommit,
         Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false)
     {
+        /// <summary>Identifies libraries already built by the first pack in a fresh, source-built reuse feed.</summary>
+        /// <remarks>Only the CLI's verified project graph can reuse those Release binaries. A supplied
+        /// archive, a prior feed or a successful restore alone cannot establish that they were built.</remarks>
+        internal bool ReusesToolBuild(Package package) =>
+            Selection == Mode.Reuse && ToolArchive is null && package != Tool
+            && BundledToolPackageIds.Contains(package.Id, StringComparer.Ordinal);
+
         /// <summary>Rejects invalid option values without reading the checkout or the feed's contents.</summary>
         /// <remarks><see cref="PrepareAsync"/> calls this first for every caller. Checks on existing archives stay in preparation.</remarks>
         /// <exception cref="ValidationUsageException">An option value or combination is invalid.</exception>
@@ -76,6 +83,7 @@ internal static class PackedCandidateFeed
             await PackAsync(package, request, feed, logs, cancellationToken).ConfigureAwait(false);
     }
 
+    // Keep the tool first. Only a successful CLI pack can supply the following dependency packs.
     private static FeedPlan FreshFeed(IReadOnlyList<Package> libraries, string? toolArchive)
         => toolArchive is null ? new([Tool, .. libraries], []) : new(libraries, [], toolArchive);
 
@@ -107,7 +115,8 @@ internal static class PackedCandidateFeed
             "-p:PackageVersion=" + request.Version, "-p:RepositoryCommit=" + request.SourceCommit,
             "-p:SourceRevisionId=" + request.SourceCommit,
         };
-        if (request.NoRestore) arguments.Add("--no-restore");
+        if (request.ReusesToolBuild(package)) arguments.Add("--no-build");
+        else if (request.NoRestore) arguments.Add("--no-restore");
         var start = PackedProofProcess.CreatePackedStartInfo(request.Dotnet, arguments, request.Repository);
         var result = await PackedProofProcess.RunAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
             cancellationToken).ConfigureAwait(false);

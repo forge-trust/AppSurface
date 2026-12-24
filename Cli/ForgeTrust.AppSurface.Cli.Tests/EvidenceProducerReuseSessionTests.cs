@@ -186,10 +186,13 @@ public sealed class EvidenceProducerReuseSessionTests
         Assert.Equal(EvidenceReceiptPublication.Suppressed, refusedDecision.Publication);
         Assert.Equal("reuse.payload-publication-failed", refusedDecision.Reason);
         Assert.Contains("could not be confirmed", refusedDecision.Diagnostic, StringComparison.Ordinal);
-        var publishedState = Assert.IsType<EvidenceReceiptState>(await fixture.ReadStateAsync(publishedDecision.ProducerKey!));
+        var identity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
+        var publishedState = Assert.IsType<EvidenceReceiptState>(
+            fixture.ReadState(identity.RepositoryNamespace, publishedDecision.ProducerKey!));
         Assert.NotNull(publishedState.PayloadDirectoryName);
         Assert.Null(publishedState.InFlightExecutionId);
-        var refusedState = Assert.IsType<EvidenceReceiptState>(await fixture.ReadStateAsync(refusedDecision.ProducerKey!));
+        var refusedState = Assert.IsType<EvidenceReceiptState>(
+            fixture.ReadState(identity.RepositoryNamespace, refusedDecision.ProducerKey!));
         Assert.Null(refusedState.PayloadDirectoryName);
         Assert.Equal(session.ExecutionId, refusedState.InFlightExecutionId);
     }
@@ -617,10 +620,11 @@ public sealed class EvidenceProducerReuseSessionTests
                 using var contender = CoverageArtifactOperationLease.Acquire(keyDirectory, exclusive: true);
             });
             Assert.Equal("ASCOV202", busy.Code);
-            Assert.Equal(session.ExecutionId, (await fixture.ReadStateAsync(Assert.Single(session.Decisions).ProducerKey!))?.InFlightExecutionId);
+            Assert.Equal(session.ExecutionId, fixture.ReadState(identity.RepositoryNamespace,
+                Assert.Single(session.Decisions).ProducerKey!)?.InFlightExecutionId);
             var manifest = EvidenceManifestBuilder.Build(fixture.Plan, [produced], metrics: new EvidenceExecutionMetrics { CleanupCompleted = true });
             await session.CompleteAsync(manifest, CancellationToken.None);
-            var state = await fixture.ReadStateAsync(session.Decisions[0].ProducerKey!);
+            var state = fixture.ReadState(identity.RepositoryNamespace, session.Decisions[0].ProducerKey!);
             Assert.Null(state?.InFlightExecutionId);
             Assert.NotNull(state?.PayloadDirectoryName);
             var stillOwned = Assert.Throws<CoverageExecutionException>(() =>
@@ -664,8 +668,9 @@ public sealed class EvidenceProducerReuseSessionTests
         Assert.Equal(failure == "cancel", session.IsCancelled);
         Assert.Equal(2, writes); // The first durable write completed before the failing admission step.
         Assert.All(fixture.Producers, producer => Assert.Equal(0, producer.ExecutionCount));
+        var identity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
         foreach (var decision in session.Decisions)
-            Assert.Null((await fixture.ReadStateAsync(decision.ProducerKey!))?.InFlightExecutionId);
+            Assert.Null(fixture.ReadState(identity.RepositoryNamespace, decision.ProducerKey!)?.InFlightExecutionId);
 
         await session.DisposeAsync();
         await using var retry = await fixture.PrepareAsync();
@@ -694,8 +699,9 @@ public sealed class EvidenceProducerReuseSessionTests
 
         Assert.False(await audit.BeginExecutionAsync(CancellationToken.None));
         Assert.True(audit.IsUnavailable);
-        var firstState = Assert.IsType<EvidenceReceiptState>(await fixture.ReadStateAsync(firstKey));
-        var secondState = Assert.IsType<EvidenceReceiptState>(await fixture.ReadStateAsync(secondKey));
+        var identity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
+        var firstState = Assert.IsType<EvidenceReceiptState>(fixture.ReadState(identity.RepositoryNamespace, firstKey));
+        var secondState = Assert.IsType<EvidenceReceiptState>(fixture.ReadState(identity.RepositoryNamespace, secondKey));
         Assert.Null(firstState.InFlightExecutionId);
         Assert.Equal(audit.ExecutionId, firstState.AuditIntentExecutionId);
         Assert.False(firstState.AuditMismatch);
@@ -722,8 +728,8 @@ public sealed class EvidenceProducerReuseSessionTests
         Assert.All(completed.ProducerResults, result => Assert.Equal(EvidenceProducerOutcome.Unavailable, result.Outcome));
         Assert.Equal(refused.ProducerResults.Select(result => result.Diagnostic),
             completed.ProducerResults.Select(result => result.Diagnostic));
-        Assert.Equal(firstState, await fixture.ReadStateAsync(firstKey));
-        Assert.Equal(secondState, await fixture.ReadStateAsync(secondKey));
+        Assert.Equal(firstState, fixture.ReadState(identity.RepositoryNamespace, firstKey));
+        Assert.Equal(secondState, fixture.ReadState(identity.RepositoryNamespace, secondKey));
         Assert.All(fixture.Producers, producer => Assert.Equal(1, producer.ExecutionCount));
 
         await audit.DisposeAsync();
@@ -1145,10 +1151,16 @@ public sealed class EvidenceProducerReuseSessionTests
 
         internal async Task<EvidenceReceiptState?> ReadStateAsync(string key)
         {
-            var producer = ProducerDeclarations.Single(declaration => declaration.Id == ProducerDeclarations.First().Id);
-            var identity = await BuildIdentityAsync(producer);
-            return EvidenceReceiptQuota.ReadAuthority(StoreRoot, identity.RepositoryNamespace, key);
+            var identity = await BuildIdentityAsync(ProducerDeclaration);
+            return ReadState(identity.RepositoryNamespace, key);
         }
+
+        /// <summary>Reads current receipt state without preparing the same repository identity again.</summary>
+        /// <param name="repositoryNamespace">Namespace already observed for this fixture's unchanged repository.</param>
+        /// <param name="key">Producer key from the decision under test.</param>
+        /// <returns>The current durable state, or null if no authority exists for the key.</returns>
+        internal EvidenceReceiptState? ReadState(string repositoryNamespace, string key) =>
+            EvidenceReceiptQuota.ReadAuthority(StoreRoot, repositoryNamespace, key);
 
         internal string NextArtifactRoot()
         {

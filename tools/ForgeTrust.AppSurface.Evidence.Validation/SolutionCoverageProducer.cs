@@ -335,14 +335,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.CoverageScheduleTimingsPath is { } timings)
             runArgs.AddRange(["--schedule-timings", timings]);
         runArgs.AddRange(["--exclusive-test-project-file", PathUtils.PathUnder(root, RepositoryCheckSettings.ExclusiveProjectPolicyPath)]);
-        // Keep both slots busy even on a cold run. Only request priorities present in this checkout,
-        // since the CLI rejects unmatched hints. The inventory is sorted by repository path.
-        var priorityProjects = expectedProjects.Where(project => Path.GetFileName(project) is
-            "ForgeTrust.AppSurface.Aspire.Tests.csproj" or "ForgeTrust.AppSurface.Cli.Tests.csproj" or "ForgeTrust.AppSurface.Docs.Tests.csproj");
-        foreach (var project in priorityProjects)
-        {
-            runArgs.AddRange(["--priority-test-project", project]);
-        }
+        runArgs.AddRange(["--resource-capacity", "postgres=1"]);
+        AddPriorityProjects(runArgs, expectedProjects);
 
         runArgs.AddRange(["--logger", "console;verbosity=normal", "--test-results", "junit", "--slow-test-diagnostics", "--require-non-sandbox"]);
         await ExecuteAsync("coverage-run", runArgs, root, proof, cancellationToken,
@@ -350,6 +344,20 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         var currentProjects = RepositorySolution.ReadTestProjects(root);
         if (!currentProjects.SequenceEqual(expectedProjects, StringComparer.Ordinal))
             throw new InvalidDataException("The solution test-project inventory changed during coverage collection.");
+    }
+
+    /// <summary>Applies the shell wrapper's priority order to the projects in this solution.</summary>
+    /// <remarks>Embed the list so reduced checkouts need no policy file. The CLI rejects unmatched hints.</remarks>
+    private static void AddPriorityProjects(List<string> arguments, IReadOnlyList<string> projects)
+    {
+        using var stream = typeof(SolutionCoverageProducer).Assembly.GetManifestResourceStream("coverage-priority-projects.txt")
+            ?? throw new InvalidOperationException("The coverage priority list is missing.");
+        using var priority = new StreamReader(stream);
+        while (priority.ReadLine() is { } name)
+        {
+            foreach (var project in projects.Where(path => Path.GetFileName(path) == name))
+                arguments.AddRange(["--priority-test-project", project]);
+        }
     }
 
     private async Task ExecuteAsync(string name, IReadOnlyList<string> args, string root, List<CommandProof> proof,

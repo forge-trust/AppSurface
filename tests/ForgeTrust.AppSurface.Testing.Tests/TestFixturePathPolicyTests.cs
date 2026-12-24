@@ -1,3 +1,5 @@
+using System.IO.Enumeration;
+using System.Text.RegularExpressions;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.CodeAnalysis;
@@ -390,17 +392,7 @@ public sealed class TestFixturePathPolicyTests
         var repositoryRoot = TestPathUtils.PathUnder(Path.GetTempPath(), "path-policy-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var cachedSource = TestPathUtils.PathUnder(
-                repositoryRoot,
-                ".pnpm-store",
-                "v11",
-                "projects",
-                "cache",
-                "Sample.Tests",
-                "CachedTests.cs");
-            Directory.CreateDirectory(Path.GetDirectoryName(cachedSource)!);
-            File.WriteAllText(
-                cachedSource,
+            const string source =
                 """
                 public sealed class CachedTests
                 {
@@ -409,9 +401,24 @@ public sealed class TestFixturePathPolicyTests
                         var path = Path.Combine(root, relativePath);
                     }
                 }
-                """);
+                """;
+            string[] directories =
+            [
+                ".pnpm-store/v11/projects/cache/Sample.Tests",
+                "Sample.Tests/bin.host-coverage-state-0123abcd/Release/net10.0/fixtures",
+                "Sample.Tests/bin.host-default-bf52554a/Debug/net10.0",
+                "Sample.Tests/bin.host-example-source",
+                "Sample.Tests/src"
+            ];
+            foreach (var folder in directories.Select(directory => TestPathUtils.PathUnder(repositoryRoot, directory)))
+            {
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(TestPathUtils.PathUnder(folder, "Example.cs"), source);
+            }
 
-            Assert.Empty(TestPathPolicyScanner.ScanRepository(repositoryRoot));
+            var violations = TestPathPolicyScanner.ScanRepository(repositoryRoot);
+            Assert.Equal(["Sample.Tests/bin.host-example-source/Example.cs", "Sample.Tests/src/Example.cs"],
+                violations.Select(violation => violation.RelativePath));
         }
         finally
         {
@@ -535,8 +542,13 @@ internal sealed record PathPolicyViolation(
 /// <c>file</c>, <c>child</c>, or <c>segment</c>, or when they access a child <c>Name</c> member. This catches fixture
 /// helpers that should use <c>TestPathUtils.PathUnder</c> because rooted later segments can discard the intended base.
 /// </remarks>
-internal static class TestPathPolicyScanner
+internal static partial class TestPathPolicyScanner
 {
+    // CoverageRunTestHosts.OutputCopyDirectory creates siblings of bin with a random eight-hex suffix.
+    // Never descend into those trees. A concurrent host can delete a copy during enumeration.
+    [GeneratedRegex(@"\Abin\.host-[A-Za-z0-9][A-Za-z0-9._-]{0,63}-[0-9a-f]{8}\z")]
+    private static partial Regex CoverageOutputDirectory();
+
     private static readonly string[] RiskyNameTokens =
     [
         "path",
@@ -547,7 +559,8 @@ internal static class TestPathPolicyScanner
     ];
 
     /// <summary>
-    /// Scans repository test source files and returns policy violations ordered by path, line, and column.
+    /// Scans repository test sources, pruning generated and cache trees before traversal.
+    /// Returns policy violations ordered by path, line, and column.
     /// </summary>
     /// <param name="repositoryRoot">Repository root directory whose test source files should be scanned.</param>
     /// <returns>Detected <see cref="PathPolicyViolation" /> values ordered for stable failure output.</returns>
@@ -557,7 +570,16 @@ internal static class TestPathPolicyScanner
     /// </remarks>
     internal static PathPolicyViolation[] ScanRepository(string repositoryRoot)
     {
-        return Directory.EnumerateFiles(repositoryRoot, "*.cs", SearchOption.AllDirectories)
+        var sources = new FileSystemEnumerable<string>(repositoryRoot, static (ref FileSystemEntry file) => file.ToFullPath(),
+            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false })
+        {
+            ShouldRecursePredicate = static (ref FileSystemEntry entry) =>
+                entry.FileName is not ("bin" or "obj" or ".git" or ".gstack" or ".pnpm-store")
+                && !CoverageOutputDirectory().IsMatch(entry.FileName),
+            ShouldIncludePredicate = static (ref FileSystemEntry entry) => !entry.IsDirectory
+                && entry.FileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+        };
+        return sources
             .Select(path => Path.GetRelativePath(repositoryRoot, path).Replace('\\', '/'))
             .Where(IsTestSourcePath)
             .SelectMany(relativePath => ScanSource(
@@ -633,15 +655,10 @@ internal static class TestPathPolicyScanner
     private static bool IsTestSourcePath(string relativePath)
     {
         var normalized = "/" + relativePath.Replace('\\', '/');
-        return !normalized.Contains("/bin/", StringComparison.Ordinal)
-            && !normalized.Contains("/obj/", StringComparison.Ordinal)
-            && !normalized.Contains("/.git/", StringComparison.Ordinal)
-            && !normalized.Contains("/.gstack/", StringComparison.Ordinal)
-            && !normalized.Contains("/.pnpm-store/", StringComparison.Ordinal)
-            && (normalized.Contains(".Tests/", StringComparison.Ordinal)
-                || normalized.Contains("/IntegrationTests/", StringComparison.Ordinal)
-                || normalized.Contains("/tests/", StringComparison.Ordinal)
-                || Path.GetFileName(relativePath).EndsWith("Tests.cs", StringComparison.Ordinal));
+        return normalized.Contains(".Tests/", StringComparison.Ordinal)
+            || normalized.Contains("/IntegrationTests/", StringComparison.Ordinal)
+            || normalized.Contains("/tests/", StringComparison.Ordinal)
+            || Path.GetFileName(relativePath).EndsWith("Tests.cs", StringComparison.Ordinal);
     }
 
     private static bool IsSystemPathExpression(ExpressionSyntax expression)

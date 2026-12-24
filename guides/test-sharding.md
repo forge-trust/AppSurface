@@ -95,7 +95,56 @@ capacity, so a host that needs both a database and browser waits until both fit.
 can use free capacity. The [resource timing reference](../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-data-in-timingsjson)
 explains how to distinguish resource waits from process or host-slot waits.
 
+## PostgreSQL in solution coverage
+
+The [solution producer](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
+and [shell wrapper](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) use
+`--resource-capacity postgres=1` with two host slots by default. The wrapper honors an explicit
+`COVERAGE_PARALLELISM` for the project limit. A [Durable PostgreSQL](../Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj)
+command can now overlap unrelated work. Keep time-sensitive suites on the
+[exclusive list](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-exclusive-projects.txt)
+when contention outside the database can also break their timing guarantees.
+
+Declare `<TestHostResource Include="postgres" />` in projects that start PostgreSQL containers.
+In [CLI tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj) only
+`default` and `evidence-reuse` use the database. The [discovery rules](../Cli/ForgeTrust.AppSurface.Cli/README.md#resource-capacities-for-shared-test-environments)
+conservatively extend the claim to all CLI hosts while custom facts are present. Give the CLI
+listings first priority so that the database queue starts while other work is available. Check the
+`--dry-run --no-build` plan against current binaries before assuming a host can overlap a database
+command. Filtered native runs keep their own selection and two project slots.
+
 ## When to add or change a host
+
+Check for repeated setup first. Use the [coverage run timings](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts)
+to find the slow host, then group its JUnit durations by class. Time individual tests separately from
+the host because case durations can overlap and host time also includes discovery and collection.
+
+In [CLI fan-in tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeCollectionTests.cs),
+an xUnit class fixture can own an immutable Git history or a healthy capture. Give every mutation a
+private copy, output directory and artifact store. Cases that modify Git state need their own checkout.
+The [applicability tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs)
+share a two-commit checkout for the same source patch. Tests that create a different diff or
+choose a Git object format own their working copies.
+The [screenshot baseline tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
+copy their small committed tree, including its index and objects. Each case creates its own patch
+commit and verifies the resulting Git identity. Stage new paths explicitly for additions and renames.
+Tracked replacements can use a single `git commit --all`. The
+[native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
+commit their two revisions once and [copy the repository](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#run-git-in-repository-fixtures)
+before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
+its own Git and SDK operations against the private tree when the scenario requires them.
+
+In [Aspire compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs),
+consumers of the same source-built packages can share a compiler workspace. Verify each owner's
+assembly binding and keep its restore inputs separate from other versions. Opposite preprocessor
+conditions can share a graph when distinct source files identify each expected diagnostic. Keep
+separate Git snapshots for tests that depend on which input changed.
+The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
+collections on the two existing xUnit threads. The `native-consumer` host runs
+[local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
+that need exclusive access to process state. Keep candidate packaging together because those
+tests share checkout outputs. The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
+shares the archive and committed consumer across cases. Keep the install, proof and mutated files private.
 
 Add a host when a serial collection or one long serial class is the last thing running in a
 project that otherwise finishes much earlier. Check the per-host durations that `dotnet test` prints
@@ -158,6 +207,10 @@ repository's own policy does not do so yet.
 
 ## Pitfalls
 
+- The [fixture source scanner](../tests/ForgeTrust.AppSurface.Testing.Tests/TestFixturePathPolicyTests.cs)
+  prunes live `bin.host-<name>-<eight lowercase hex digits>` copies before walking their contents.
+  These are temporary build outputs that another host can remove during the scan. Keep authored
+  sources outside those reserved directories.
 - Keep `TestHosts` and the trait values in step. A renamed host that is still used in a trait is
   not lost, but it moves to the `default` host and lengthens it. Each sharded project has a
   `TestHostContractTests` class that fails on this drift and on a test with two host names; add
@@ -174,5 +227,5 @@ repository's own policy does not do so yet.
 | Project | Hosts |
 | --- | --- |
 | [`ForgeTrust.AppSurface.Cli.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj) | `coverage-workflow`, `coverage-native`, `coverage-state`, `evidence-reuse` |
-| [`ForgeTrust.AppSurface.Aspire.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj) | `path-policy-a`, `path-policy-b`, `native-consumer`, `packed-reuse`, `candidate-packaging` |
+| [`ForgeTrust.AppSurface.Aspire.Tests`](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj) | `path-policy`, `native-consumer`, `candidate-packaging` |
 | [`ForgeTrust.RazorWire.IntegrationTests`](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire.IntegrationTests/ForgeTrust.RazorWire.IntegrationTests.csproj) | `docs`, `docs-source-routes`, `docs-consumer-layout` |

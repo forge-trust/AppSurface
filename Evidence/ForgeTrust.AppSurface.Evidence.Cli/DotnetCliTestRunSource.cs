@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Xml;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
@@ -113,6 +114,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     private readonly string _dotnetPath;
     private readonly string _configuration;
     private readonly bool _lockedMode;
+    private readonly string? _expectedFramework;
     private readonly (string? DotNet, string? AspNetCore)? _inherited;
     private readonly TestConfigurationReload? _reload;
 
@@ -121,7 +123,8 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     /// <param name="dotnetPath">The <c>dotnet</c> host used for every step.</param>
     /// <param name="configuration">Build configuration.</param>
     /// <param name="lockedMode">Whether to restore packages using NuGet locked mode.</param>
-    public DotnetCliTestRunSource(IChildProcessRunner runner, string dotnetPath, string configuration, bool lockedMode = false)
+    /// <param name="expectedFramework">The bound prebuilt target framework, or null for an ordinary build.</param>
+    public DotnetCliTestRunSource(IChildProcessRunner runner, string dotnetPath, string configuration, bool lockedMode = false, string? expectedFramework = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         ArgumentException.ThrowIfNullOrWhiteSpace(dotnetPath);
@@ -129,6 +132,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         _dotnetPath = dotnetPath;
         _configuration = configuration;
         _lockedMode = lockedMode;
+        _expectedFramework = expectedFramework;
         _inherited = ReadInherited();
         _reload = _inherited is { } inherited
             ? TestConfigurationReload.Resolve(null, inherited.DotNet, inherited.AspNetCore)
@@ -162,7 +166,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.ToolchainUnavailable, Detail = $"dotnet host '{_dotnetPath}'" };
         }
 
-        if (result.ExitCode != 0 || !TryReadProperties(result.StandardOutput, out var properties, out var unsupportedSetting))
+        if (result.ExitCode != 0 || !TryReadProperties(result.StandardOutput, out var properties, out var unsupportedSetting, out var matchesFramework))
         {
             return step with { Failure = TestRunReason.BuildFailed, Detail = "the project could not be evaluated" };
         }
@@ -170,6 +174,11 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         if (properties.DeclaresTargetFrameworks && properties.TargetFrameworks.Count > 1)
         {
             return step with { Failure = TestRunReason.MultiTargetUnsupported, Detail = string.Join(';', properties.TargetFrameworks) };
+        }
+
+        if (!matchesFramework)
+        {
+            return step with { Failure = TestRunReason.MultiTargetUnsupported };
         }
 
         // Either file property selects a settings file. A project inline property would be replaced by the default after --.
@@ -274,7 +283,8 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         Directory.CreateDirectory(resultsDirectory);
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
         var readable = TryReadResults(resultsDirectory, out var results);
-        if (!result.Started || (result.ExitCode != 0 && !(readable && results.Any(static item => item.Outcome == TestCaseOutcome.Failed))))
+        if (!result.Started || (_expectedFramework is not null && result.OutputIncomplete)
+            || (result.ExitCode != 0 && !(readable && results.Any(static item => item.Outcome == TestCaseOutcome.Failed))))
         {
             return new TestRunResults(step with { Failure = TestRunReason.RunAborted }, []);
         }
@@ -328,7 +338,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         try
         {
             var entries = Directory.GetFiles(resultsDirectory);
-            var path = Path.Join(resultsDirectory, ResultsFileName);
+            var path = PathUtils.PathUnder(resultsDirectory, ResultsFileName);
             if (entries.Length != 1 || !string.Equals(Path.GetFileName(entries[0]), ResultsFileName, StringComparison.Ordinal) || !File.Exists(path))
             {
                 return false;
@@ -425,7 +435,9 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     // the temporary result location and logger. Arguments are passed through as individual tokens.
     private string[] TestArguments(TestRunProject project, bool list = false, string? resultsDirectory = null)
     {
-        List<string> arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", .. BuildServerFlags];
+        List<string> arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build"];
+        if (_expectedFramework is not null) arguments.Add("--no-restore");
+        arguments.AddRange(BuildServerFlags);
         if (project.Filter is not null) arguments.AddRange(["--filter", project.Filter]);
         if (list) arguments.Add("--list-tests");
         if (resultsDirectory is not null)
@@ -478,10 +490,11 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         result.StandardOutput.Contains(text, StringComparison.OrdinalIgnoreCase)
         || result.StandardError.Contains(text, StringComparison.OrdinalIgnoreCase);
 
-    private static bool TryReadProperties(string standardOutput, out VsTestEvaluatedProperties properties, out string? unsupportedSetting)
+    private bool TryReadProperties(string standardOutput, out VsTestEvaluatedProperties properties, out string? unsupportedSetting, out bool matchesFramework)
     {
         properties = new VsTestEvaluatedProperties(false, [], false, null);
         unsupportedSetting = null;
+        matchesFramework = false;
         try
         {
             using var document = JsonDocument.Parse(standardOutput);
@@ -497,12 +510,23 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             unsupportedSetting = IsNonBlankStringProperty(element, "VSTestSetting") ? "VSTestSetting"
                 : IsNonBlankStringProperty(element, "VSTestCLIRunSettings") ? "VSTestCLIRunSettings"
                 : null;
+            matchesFramework = _expectedFramework is null || HasExpectedFramework(element, _expectedFramework);
             return true;
         }
         catch (JsonException)
         {
             return false;
         }
+    }
+
+    private static bool HasExpectedFramework(JsonElement properties, string expected)
+    {
+        // A protected run requires the exact single target, including its spelling.
+        return properties.TryGetProperty("TargetFramework", out var framework)
+            && framework.ValueKind == JsonValueKind.String
+            && string.Equals(framework.GetString(), expected, StringComparison.Ordinal)
+            && (!properties.TryGetProperty("TargetFrameworks", out var frameworks)
+                || frameworks.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(frameworks.GetString()));
     }
 
     private static bool IsNonBlankStringProperty(JsonElement element, string name) =>

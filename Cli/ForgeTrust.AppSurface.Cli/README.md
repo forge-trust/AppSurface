@@ -653,7 +653,9 @@ The test producer defaults to `Release`. Use `--configuration Debug` to override
 
 The `run` summary and successful `verify` output remind readers to check manifest provenance and gate requirements separately.
 
-The v1 workflow has no outbound telemetry, no automatic assembly or test-project discovery, no Docker sandbox, no independent artifact attestation, and no semantic classifier that silently labels arbitrary getters or constructors low value. Keep generated-code exclusions and the coverage thresholds in the reviewed Evidence policy explicit. See the [EvidenceHost cookbook](../../guides/evidencehost-cookbook.md) for policy, E2E, release-envelope, and incomplete-profile patterns.
+For a protected Linux ARM64 test job, [`appsurface evidence prepare-tests`](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#protected-prebuilt-tests) runs one Release restore and build in Docker. Pass both `--test-build` and `--expected-test-build-sha256` to `explain`, `run` and `verify`. Each run discovers and executes the selection afresh. Read the [worker requirements and migration steps](../../guides/evidencehost-cookbook.md#protected-release-test-pilot) before enabling the pilot.
+
+Ordinary workflows have no Docker sandbox. Evidence has no outbound telemetry, automatic assembly or test-project discovery, independent artifact attestation or semantic classifier that silently labels arbitrary getters or constructors low value. Keep generated-code exclusions and coverage thresholds explicit in the reviewed Evidence policy. See the [EvidenceHost cookbook](../../guides/evidencehost-cookbook.md) for policy, E2E, release-envelope, and incomplete-profile patterns.
 
 ### `appsurface coverage run`
 
@@ -905,6 +907,10 @@ Manifest and evidence schemas evolve additively and by version. Schema-1 readers
 4. Update the versioned schema/subset documentation and evidence consumers together if the contract changed; do not silently broaden the parser.
 
 #### Coverage Run Watchdog
+
+The [merge adapter](./CoverageRun.cs) releases its process reservation when an in-process merge
+returns, fails or is cancelled. A generator that launches a child must implement the supervised
+merge and give its reservation to the process runner so the watchdog can track that child through exit.
 
 Every discovery, capability preflight, build, test, merge, diagnostics, and artifact phase has its own monotonic progress clock. Positive child-process output bytes and explicit phase transitions count as progress; output from one parallel project never resets another project's clock. `--heartbeat-interval` defaults to `30s` and accepts `0` to disable heartbeats. `--no-progress-timeout` defaults to `10m`. Durations use exactly `0` or a positive lowercase integer followed by `ms`, `s`, `m`, or `h`, with a 30-day maximum; zero is valid only for the heartbeat interval.
 

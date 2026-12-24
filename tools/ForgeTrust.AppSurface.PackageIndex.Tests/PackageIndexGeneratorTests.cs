@@ -2296,6 +2296,7 @@ public sealed class PackageIndexGeneratorTests : IDisposable
         var retainedPaths = Value(retention, "path").Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(path => Path.GetFullPath(Expand(path))).ToArray();
         Assert.Contains(request.ReportPath, retainedPaths);
+        Assert.Contains(TestPathUtils.PathUnder(smokeDirectory, "durable-template-public-replay.json"), retainedPaths);
         Assert.Contains(proof.ReceiptPath, retainedPaths);
         Assert.Contains(proof.ReceiptPath + ".carrier.json", retainedPaths);
 
@@ -3346,6 +3347,17 @@ public sealed class PackageIndexGeneratorTests : IDisposable
         Assert.Equal("Exe", metadata.OutputType);
         Assert.Single(metadata.ProjectReferences);
         Assert.EndsWith("src/Dependency/Dependency.csproj", metadata.ProjectReferences[0].Replace('\\', '/'), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ParseMetadataJson_IdentifiesTheProjectWhenSdkOutputIsTruncated()
+    {
+        const string project = "src/Candidate/Candidate.csproj";
+        var error = Assert.Throws<PackageIndexException>(() =>
+            DotNetProjectMetadataProvider.ParseMetadataJson(project, "{"));
+
+        Assert.Contains("malformed JSON", error.Message, StringComparison.Ordinal);
+        Assert.Contains(project, error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

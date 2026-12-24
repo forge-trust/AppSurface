@@ -129,7 +129,7 @@ internal static class LocalEvidenceInputFingerprint
             if (inputs.Dotnet is { } dotnet)
             {
                 await RequirePlainVisibleInputsAsync(inputs.Repository, cancellationToken);
-                await CaptureIgnoredFilesAsync(inputs.Repository, files, ignoredBuildDirectories, cancellationToken);
+                await CaptureIgnoredFilesAsync(inputs.Repository, files, ignoredBuildDirectories, MaximumIgnoredInputBytes, cancellationToken);
                 CaptureInheritedConfig(inputs.Repository, files, cancellationToken);
                 var run = settlement.Track(probeCommand ?? new EvidenceCommandRunner().RunAsync);
                 var sdkProbe = new EvidenceCommandRequest(dotnet, ["--info"], inputs.Repository, TimeSpan.FromSeconds(15))
@@ -285,12 +285,19 @@ internal static class LocalEvidenceInputFingerprint
         }
     }
 
-    private static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files,
-        IReadOnlySet<string>? ignoredBuildDirectories, CancellationToken token)
+    /// <summary>Records every logical ignored path, charging each physical file once per snapshot.</summary>
+    /// <param name="repository">Absolute worktree root to inventory.</param>
+    /// <param name="files">Receives digests and alias destinations. Discard partial entries on failure.</param>
+    /// <param name="ignoredBuildDirectories">Git-ignored build directories excluded from content hashing.</param>
+    /// <param name="maximumBytes">Byte budget for distinct files. Local validation supplies its fixed 128 MiB limit.</param>
+    /// <param name="token">Cancels inventory and reads.</param>
+    /// <exception cref="IOException">The inputs cannot be read within the budget.</exception>
+    internal static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files,
+        IReadOnlySet<string>? ignoredBuildDirectories, long maximumBytes, CancellationToken token)
     {
         var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(repository, token);
         var inputs = EnumerateIgnoredInputs(repository, paths, ignoredBuildDirectories, token);
-        await HashInputsAsync(inputs, files, MaximumIgnoredInputBytes, includeExecutePermissions: true, token);
+        await HashInputsAsync(inputs, files, maximumBytes, includeExecutePermissions: true, token);
     }
 
     private static IEnumerable<InputEntry> EnumerateIgnoredInputs(string repository, IReadOnlyList<string> paths,

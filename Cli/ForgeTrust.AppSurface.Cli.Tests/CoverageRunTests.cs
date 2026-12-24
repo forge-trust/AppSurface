@@ -1298,6 +1298,35 @@ public sealed partial class CoverageRunTests
     }
 
     [Theory]
+    [InlineData("success")]
+    [InlineData("failure")]
+    [InlineData("cancelled")]
+    public async Task InProcessMerge_ReleasesReservedProcessOnEveryExit(string outcome)
+    {
+        using var repo = TempDirectory.Create("appsurface-coverage-run-");
+        using var console = new FakeInMemoryConsole();
+        await using var supervisor = new CoverageRunWatchdogSupervisor(
+            CoverageRunWatchdogMode.Off, TimeSpan.Zero, TimeSpan.FromSeconds(1),
+            CoverageTextWriters.Create(console.Output, console.Error), TimeProvider.System, CancellationToken.None);
+        Exception? failure = outcome switch
+        {
+            "failure" => new IOException(),
+            "cancelled" => new OperationCanceledException(),
+            _ => null,
+        };
+        ICoverageRunReportGenerator generator = new RecordingReportGenerator
+        {
+            BeforeCompletion = () => Assert.Equal(1, supervisor.RegisteredProcessLeaseCount),
+            Exception = failure,
+        };
+        var exception = await Record.ExceptionAsync(() => generator.MergeSupervisedAsync(
+            [], repo.Path, supervisor.ReserveProcess(), _ => { }, CancellationToken.None));
+
+        Assert.Same(failure, exception);
+        Assert.Equal(0, supervisor.RegisteredProcessLeaseCount);
+    }
+
+    [Theory]
     [InlineData("discovery")]
     [InlineData("solution-build")]
     [InlineData("explicit-build")]

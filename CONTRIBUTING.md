@@ -186,9 +186,10 @@ dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configura
 ```
 
 For full coverage the [evidence validator](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#ci-collection-overlap-and-scheduling)
-builds the solution once and runs exclusive projects first. It then starts Aspire and CLI together
-on the same runner. The runner has two slots for test hosts, including hosts of exclusive projects.
-Project durations can overlap.
+builds the solution once and runs exclusive projects first. It then prioritizes CLI, Durable PostgreSQL, Aspire and Docs in that order.
+Each runner has two slots for test hosts, including hosts of exclusive projects. One
+[PostgreSQL reservation](./guides/test-sharding.md#postgresql-in-solution-coverage) lets database
+tests share the runner with unrelated work. Project durations can overlap.
 Use the total in `coverage/timings.json` for elapsed collection time.
 The [lifecycle selection](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#lifecycle-selection)
 assigns overlapping tests to the coverage jobs. Use the [focused build checks](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#focused-build-checks)
@@ -205,7 +206,13 @@ The C# repository evidence tool uses the shared [evidence policy](https://github
 The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
 exports and validates docs on pull requests. Pushes to `main` and manual runs selecting `main` also
 hydrate release archives, upload the `github-pages` artifact, and publish it. Manual runs on other
-branches validate the export without publishing. Both the build workflow and the
+branches validate the export without publishing. Deployment requires a successful export, build,
+and coverage evidence gate, and stops on cancellation. The gate accounts for intentional skips
+such as the pull-request-only path check. Keep the explicit job results and `!cancelled()` on
+deployment so [GitHub's default status check](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions)
+doesn't skip the entire deployment when an earlier optional check is skipped.
+
+Both the build workflow and the
 [release publisher](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/release-publish.yml)
 share a `github-pages` deployment concurrency group across runs. The release deployment holds this
 lock through verification of the public version catalog, docs root, exact tree, and release-manifest
