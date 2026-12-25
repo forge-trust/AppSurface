@@ -24,52 +24,34 @@ concurrency:
 jobs:
   path-policy:
     name: Pull request filesystem path policy
-    if: ${{ github.event_name == 'pull_request' }}
+    needs: [coverage-collection]
+    if: ${{ always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    # Shared compiler inputs can trigger full-repository scans in Debug and Release at both revisions.
-    # PR #779 took over an hour, and runs 49095265693 and 49131400389 reached 45 minutes in head Debug.
-    timeout-minutes: 90
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - name: Checkout exact event head with full history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch the historical Config fixture baseline
+      - name: Verify pull request path policy verdict
         shell: bash
-        run: |
-          baseline=$(<tests/config-key-compatibility/baseline-commit.txt)
-          baseline=${baseline%$'\r'}
-          if [[ ! "$baseline" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid historical Config fixture baseline commit in tests/config-key-compatibility/baseline-commit.txt." >&2
-            exit 2
-          fi
-          git fetch --no-tags origin "$baseline"
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
-        with:
-          dotnet-version: ${{ env.COVERAGE_SDK_VERSION }}
-      - name: Select exact coverage SDK
-        shell: pwsh
-        run: ./.github/scripts/select-exact-coverage-sdk.ps1 -ExpectedSdkVersion $env:COVERAGE_SDK_VERSION -CheckoutDirectory $env:GITHUB_WORKSPACE -FailureMessage "Path-policy SDK selection failed"
-      # Compiler capture builds the Keycloak tests' AppHost reference, whose Aspire targets fail with ASPIRE009
-      # unless a DCP and dashboard layout is installed. Run 50678944275 failed there when the bundle was left to
-      # the targets' automatic setup.
-      - name: Prepare pinned Aspire CLI bundle
-        shell: bash
-        run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
-      - name: Restore and build validator
-        shell: pwsh
-        run: ./.github/scripts/build-locked-validator.ps1
-      - name: Check pull request path policy
-        shell: bash
+          PATH_POLICY_OUTCOME: ${{ needs.coverage-collection.outputs.path_policy_outcome }}
+          PATH_POLICY_COMMIT: ${{ needs.coverage-collection.outputs.path_policy_commit }}
+          PR_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
-          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request
+          set -euo pipefail
+          if [[ -z "$PATH_POLICY_OUTCOME" || "$PATH_POLICY_OUTCOME" == skipped ]]; then
+            echo "No path-policy result. Check the coverage-collection prerequisites and setup steps." >&2
+            exit 1
+          fi
+          if [[ "$PATH_POLICY_OUTCOME" != success ]]; then
+            echo "Path verification did not succeed. See 'Check pull request path policy' in coverage-collection." >&2
+            exit 1
+          fi
+          if [[ ! "$PR_HEAD_COMMIT" =~ ^[0-9a-f]{40}$ || "$PATH_POLICY_COMMIT" != "$PR_HEAD_COMMIT" ]]; then
+            echo "The verified commit does not match a valid pull request head." >&2
+            exit 1
+          fi
+          echo "The pull request filesystem path policy passed."
 
   config-package-contract:
     needs: coverage-evidence-plan
@@ -998,9 +980,12 @@ jobs:
       needs.observation-worker-qualification.result == 'skipped')) }}
     # Keep the runner within the Linux versions supported by the Microsoft.Playwright pin in Directory.Packages.props.
     runs-on: ubuntu-24.04
-    # Run 50683991798 spent over 10 minutes in setup and reached the Observation merge after 70 minutes.
-    # Allow 15 minutes beyond SolutionCoverageProducer.CollectionCommandTimeout for setup, Linux capture and uploads.
-    timeout-minutes: 105
+    # Allow time for the pull request path-policy solution build, the 90-minute collection deadline,
+    # Linux capture and diagnostics uploads.
+    timeout-minutes: 115
+    outputs:
+      path_policy_outcome: ${{ steps.path-policy-check.outcome }}
+      path_policy_commit: ${{ steps.path-policy-check.outputs.commit }}
     permissions:
       contents: read
       actions: read
@@ -1082,6 +1067,18 @@ jobs:
       - name: Test supervised browser identity feasibility
         run: node --test tests/keycloak-identity-feasibility/supervised-browser.test.mjs
 
+      - name: Fetch the historical Config fixture baseline
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          baseline=$(<tests/config-key-compatibility/baseline-commit.txt)
+          baseline=${baseline%$'\r'}
+          if [[ ! "$baseline" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid historical Config fixture baseline commit in tests/config-key-compatibility/baseline-commit.txt." >&2
+            exit 2
+          fi
+          git fetch --no-tags origin "$baseline"
+
       - name: Prepare pinned Aspire CLI bundle
         run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
 
@@ -1146,6 +1143,18 @@ jobs:
           GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: dotnet run --file .github/scripts/coverage-schedule-history.cs -- restore --output "$RUNNER_TEMP/coverage-schedule/timings.json"
 
+      - name: Check pull request path policy
+        id: path-policy-check
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_seconds=$(date +%s)
+          dotnet "$VALIDATOR_DLL" path-policy --repository "$GITHUB_WORKSPACE" --event-file "$GITHUB_EVENT_PATH" --event-name pull_request --build-solution
+          echo "Path policy and Release solution build wall duration: $(( $(date +%s) - start_seconds ))s"
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
       - name: Download same-attempt Observation native coverage
         if: ${{ needs.coverage-evidence-plan.outputs.requires_solution_coverage == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -1158,12 +1167,17 @@ jobs:
         env:
           APP_SURFACE_TEST_ARTIFACTS_DIR: ${{ runner.temp }}/docs-outline-layout-evidence
           COVERAGE_INCLUDE_KEYCLOAK: ${{ needs.coverage-evidence-plan.outputs.include_keycloak_native_coverage }}
+          BUILT_RELEASE_COMMIT: ${{ steps.path-policy-check.outputs.commit }}
         run: |
           set -euo pipefail
           # Each tamper test installs a private copy of the already verified package.
           export APPSURFACE_TAMPER_TEST_PACKAGE="$RUNNER_TEMP/$COVERAGE_CLI_CANDIDATE_FEED_NAME/ForgeTrust.AppSurface.Cli.$COVERAGE_CLI_CANDIDATE_VERSION.nupkg"
           validation="$VALIDATOR_DLL"
           args=(collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/$COVERAGE_COLLECTION_DIRECTORY_NAME" --evidence-attempt "$COVERAGE_RUN_ATTEMPT" --observation-coverage-directory "$RUNNER_TEMP/observation-coverage")
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            : "${BUILT_RELEASE_COMMIT:?Pull request coverage requires the successful path-policy Release build.}"
+            args+=(--built-release-commit "$BUILT_RELEASE_COMMIT")
+          fi
           if [[ "$COVERAGE_INCLUDE_KEYCLOAK" == "true" ]]; then
             args+=(--include-keycloak-native true)
           fi

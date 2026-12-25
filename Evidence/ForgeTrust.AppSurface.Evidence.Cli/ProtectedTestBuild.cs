@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using static ForgeTrust.AppSurface.Evidence.Cli.TestBuildRecordReader;
 
 namespace ForgeTrust.AppSurface.Evidence.Cli;
@@ -343,6 +344,8 @@ internal sealed class ProtectedTestBuild : IChildProcessRunner
     /// <summary>
     /// The protected runner only admits evaluation and the two expected project commands. It maps the
     /// private TRX path into fresh container scratch. Never pass a host result directory to a test.
+    /// The worker clears the controller environment. Both test phases apply the reload default after
+    /// the observer's MSBuild switches, keeping evaluation, restore and build unchanged.
     /// </summary>
     public async Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
     {
@@ -357,7 +360,7 @@ internal sealed class ProtectedTestBuild : IChildProcessRunner
         var list = args.Contains("--list-tests", StringComparer.Ordinal);
         var phase = list ? "discover" : "run";
         var resultsIndex = Array.IndexOf(args, "--results-directory");
-        if (args[0] != "test" || !args.Contains("--no-build") || !args.Contains("--no-restore")
+        if (args[0] != "test" || !args.Contains("--no-build") || !args.Contains("--no-restore") || args.Contains("--")
             || (!list && (resultsIndex < 0 || resultsIndex != args.Length - 2)))
             throw Failure("test arguments");
         var results = list ? null : args[resultsIndex + 1];
@@ -368,7 +371,8 @@ internal sealed class ProtectedTestBuild : IChildProcessRunner
         await RequireGraphAsync(Record.Graph, cancellationToken).ConfigureAwait(false);
         var result = await ScratchAsync(async scratch =>
         {
-            var response = await _sandbox.RunAsync(phase, _directory, [.. args, .. TestBuildObserver.Arguments(phase)],
+            var response = await _sandbox.RunAsync(phase, _directory,
+                [.. args, .. TestBuildObserver.Arguments(phase), "--", CoverageReloadPlan.InlineDefault],
                 scratch, cancellationToken).ConfigureAwait(false);
             var filter = EvidenceTestProducerContract.GetEffectiveFilter(_project);
             TestBuildObserver.Verify(scratch, phase, PathUtils.PathUnder("/src", Record.Graph[0].Assembly), filter,

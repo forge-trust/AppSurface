@@ -15,6 +15,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceiptInventoryTests.FallbackRepository repository)
     : IClassFixture<CoverageEvidenceReceiptInventoryTests.FallbackRepository>
 {
+    private const string SolutionPath = "Fixture.slnx";
     private const string InputPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCommandTests.cs";
     private const string ProjectPath = "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj";
 
@@ -153,7 +154,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
         var declaration = original with
         {
             Inputs = hasInputs
-                ? new EvidenceProducerInputs([InputPath], [])
+                ? new EvidenceProducerInputs([InputPath, SolutionPath, ProjectPath], [])
                 : null,
             ArtifactSlots = [slot],
             CoverageGate = (original.CoverageGate ?? throw new InvalidOperationException("The starter coverage gate is missing.")) with
@@ -623,9 +624,8 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
     /// worktree, so run it in the nonparallel process-state collection. All report and receipt stores stay per case.</remarks>
     public sealed class FallbackRepository : IDisposable
     {
-        private const string Solution = "Fixture.slnx";
         private readonly Lazy<Task<EvidencePlan>> _plan;
-        private EvidenceIdentityCoverageTests.TestRepository? _repository;
+        private EvidenceTestRepository? _repository;
 
         /// <summary>Defers Git and SDK setup for tests that only examine inventory data.</summary>
         public FallbackRepository()
@@ -638,12 +638,15 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
 
         private async Task<EvidencePlan> PrepareAsync()
         {
-            _repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+            _repository = await EvidenceTestRepository.CreateAsync();
             TestSdkSelection.CopyTo(_repository.Root);
-            await _repository.WriteAsync(Solution, $"<Solution><Project Path=\"{ProjectPath}\" /></Solution>");
-            await _repository.WriteAsync(ProjectPath, "<Project />");
+            await _repository.WriteAsync(SolutionPath, $"<Solution><Project Path=\"{ProjectPath}\" /></Solution>");
+            await _repository.WriteAsync(ProjectPath,
+                "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
             await _repository.WriteAsync(InputPath, "internal class Input { }");
             await _repository.CommitAsync();
+            Assert.True(File.Exists(TestPathUtils.PathUnder(_repository.Root, SolutionPath)));
+            Assert.True(File.Exists(TestPathUtils.PathUnder(_repository.Root, ProjectPath)));
 
             using var starterRoot = TestDirectory.Create();
             var workflow = new EvidenceCliWorkflow(new EvidencePlanner());
@@ -662,7 +665,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
             {
                 Directory.SetCurrentDirectory(root);
                 return await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null,
-                    TestPathUtils.PathUnder(root, Solution), runRoot, verifyReuse: false, observationOnly: false,
+                    TestPathUtils.PathUnder(root, SolutionPath), runRoot, verifyReuse: false, observationOnly: false,
                     storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1), output: TextWriter.Null,
                     error: errors, cancellationToken: CancellationToken.None);
             }
@@ -723,8 +726,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
                 return new(0, $"Project(s)\n----------\n{solutionProjectPath ?? "tests/Sample.Tests/Sample.Tests.csproj"}\n");
             if (request.Arguments[0] == "msbuild")
             {
-                const string capabilities = """{"Properties":{"TestingPlatformDotnetTestSupport":"false","TargetFramework":"net10.0"},"Items":{"PackageReference":[{"Identity":"coverlet.collector"}]}}""";
-                return new(0, capabilities, StandardOutput: capabilities);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
             if (request.OutputFile is not null) await File.WriteAllTextAsync(request.OutputFile, "output", cancellationToken);
             if (request.Arguments[0] == "test")

@@ -30,6 +30,12 @@ internal sealed record RepositoryCheckSettings(string RepositoryRoot, string Dot
     internal string? CoverageCollectionDirectory { get; init; }
 
     /// <summary>
+    /// Optional full lowercase SHA-1 of the verified Release solution build. Only CI collection may use this
+    /// value to skip the collector's build, and it requires an installed coverage CLI and an exact checkout match.
+    /// </summary>
+    internal string? BuiltReleaseCommit { get; init; }
+
+    /// <summary>
     /// Optional workflow attempt that planned this coverage evidence, at most the current <c>GITHUB_RUN_ATTEMPT</c>.
     /// A failed-jobs rerun keeps it, so evidence from jobs that were not rerun still matches. Null uses the current attempt.
     /// </summary>

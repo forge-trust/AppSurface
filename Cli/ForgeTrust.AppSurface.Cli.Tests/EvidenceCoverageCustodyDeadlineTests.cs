@@ -29,10 +29,10 @@ public sealed class EvidenceCoverageCustodyDeadlineTests
         var source = TestPathUtils.PathUnder(directory.Path, "execution");
         var final = TestPathUtils.PathUnder(directory.Path, "delivered");
         var writer = new EvidenceArtifactWriter(declaration, final);
-        var runner = new EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
+        var runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var clock = new CustodyClock();
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System)), clock);
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)), clock);
         using var cancellation = new CancellationTokenSource();
         await using var children = EvidenceChildLifetimeSession.Start("custody-deadline-" + Guid.NewGuid().ToString("N"));
         void ExpireAfterDelivery()

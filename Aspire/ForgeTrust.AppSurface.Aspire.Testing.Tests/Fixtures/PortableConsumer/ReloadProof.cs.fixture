@@ -1,0 +1,101 @@
+using CliFx.Binding;
+using ForgeTrust.AppSurface.Aspire;
+using ForgeTrust.AppSurface.Aspire.Testing;
+using ForgeTrust.AppSurface.Core;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace AppSurface.Issue866.PortableConsumer;
+
+/// <summary>Runs the two installed factories in a separate process for each invocation setting.</summary>
+public sealed partial class ReloadProof : IAppSurfaceHostModule
+{
+    private const string FileKey = "Issue998ReloadProof:FileValue";
+    private const string Variable = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE";
+    private static bool _invocation;
+    private static bool _activationObserved;
+    private static bool _constructed;
+
+    /// <summary>Points the graph and the activation host at the same isolated appsettings.json.</summary>
+    public static string ProjectPath => Environment.CurrentDirectory;
+
+    /// <summary>Runs a graph with inherited settings and another with an opposing profile argument.</summary>
+    internal static async Task<int> RunAsync(string choice)
+    {
+        var expected = choice == "unset" ? null : choice;
+        _invocation = choice == "true";
+        foreach (var configured in new[] { false, true })
+        {
+            foreach (var overrideGraph in new[] { false, true })
+            {
+                _activationObserved = false;
+                _constructed = false;
+                var args = overrideGraph
+                    ? new[] { $"--hostBuilder:reloadConfigOnChange={!_invocation}" }
+                    : Array.Empty<string>();
+                ReloadProfile.Arguments = args.ToArray();
+                await using var builder = configured
+                    ? await AppSurfaceAspireTestingBuilder.CreateConfiguredAsync<ReloadProof, ReloadProof, ReloadProfile>(new())
+                    : await AppSurfaceAspireTestingBuilder.CreateAsync<ReloadProof, ReloadProof, ReloadProfile>();
+
+                VerifyJson(builder.Configuration, overrideGraph ? !_invocation : _invocation, "graph");
+                if (!_constructed || builder.Configuration[FileKey] != "file-value"
+                    || !args.SequenceEqual(ReloadProfile.Arguments) || Environment.GetEnvironmentVariable(Variable) != expected)
+                {
+                    throw new InvalidOperationException("Unexpected graph inputs, profile arguments or invocation state.");
+                }
+            }
+        }
+
+        Console.WriteLine($"ISSUE998_RELOAD_PROOF choice={choice}");
+        return 0;
+    }
+
+    /// <summary>Observes sources before configured activation wraps the providers for disposal.</summary>
+    public void ConfigureHostBeforeServices(StartupContext context, IHostBuilder builder)
+    {
+        if (context.Args.Length != 0) throw new InvalidOperationException("Activation received graph arguments.");
+        builder.ConfigureAppConfiguration((_, configuration) =>
+        {
+            VerifyJson(configuration, _invocation, "activation");
+            _activationObserved = true;
+        });
+    }
+
+    public void ConfigureHostAfterServices(StartupContext context, IHostBuilder builder) { }
+    public void ConfigureServices(StartupContext context, IServiceCollection services) { }
+    public void RegisterDependentModules(ModuleDependencyBuilder builder) { }
+
+    private static void VerifyJson(IConfigurationBuilder configuration, bool enabled, string stage)
+    {
+        var sources = configuration.Sources.OfType<JsonConfigurationSource>().ToArray();
+        if (!sources.Any(source => source.Path == "appsettings.json")
+            || sources.Any(source => source.ReloadOnChange != enabled))
+        {
+            throw new InvalidOperationException($"Unexpected default JSON sources during {stage}.");
+        }
+    }
+
+    /// <summary>Confirms constructor-visible file values before the graph can read profile arguments.</summary>
+    [Command("reload-proof")]
+    public sealed partial class ReloadProfile : AspireProfile
+    {
+        internal static string[] Arguments { get; set; } = [];
+
+        public ReloadProfile(ILogger<ReloadProfile> logger, IConfiguration configuration) : base(logger)
+        {
+            if (!_activationObserved || configuration[FileKey] != "file-value")
+            {
+                throw new InvalidOperationException("Activation did not load the default JSON file.");
+            }
+
+            _constructed = true;
+        }
+
+        public override string[] PassThroughArgs => Arguments;
+        public override IEnumerable<IAspireComponent> GetComponents() => [];
+    }
+}

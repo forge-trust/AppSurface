@@ -73,7 +73,7 @@ public sealed class AppSurfaceDocsHarvestFailurePreflightServiceTests : IDisposa
         A.CallTo(() => harvester.HarvestAsync(A<string>._, A<CancellationToken>._))
             .ReturnsLazily((string _, CancellationToken token) => HoldHarvestAsync(token));
 
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = Path.GetTempPath()

@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -234,7 +235,7 @@ def main():
     package_ids = ["ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Config", "ForgeTrust.AppSurface.Config.Testing"]
     log_stages = [
         "checkout-head", "sdk", "domain-restore", "pack-domain-fixture", "restore", "build",
-        "baseline-run", "file-run", "override-run", *["pack-" + package_id for package_id in package_ids],
+        "baseline-run", "file-run", "override-run", "host-reload", *["pack-" + package_id for package_id in package_ids],
     ]
     owned_names = [
         "consumer", "domain-project", "domain-feed", "nuget-packages", "http-cache", "dotnet-home",
@@ -305,7 +306,7 @@ def main():
         domain_source = fixture_source / "DomainConfigs.cs"
         consumer_sources = [consumer_source / filename for filename in (
             "Program.cs", "ExplicitRegistrationExample.cs", "WorkerRootConfigs.cs", "WorkerStageProof.cs",
-            "EnvironmentCandidateInspectionProof.cs", "appsettings.json",
+            "EnvironmentCandidateInspectionProof.cs", "appsettings.json", "verify_host_reload.py",
         )]
         input_paths = [
             repo / "scripts/verify_config_package_consumer.py",
@@ -464,6 +465,9 @@ def main():
             raise RuntimeError("Override/public-provider coexistence output did not match its contract.")
         evidence["webPhases"]["environmentOverride"] = validate_web_evidence(second, candidate=True)
         evidence["workerStagesEnvironmentOverride"] = validate_worker_evidence(second)
+        reload_matrix = run("host-reload", [sys.executable, "-B", "verify_host_reload.py",
+            str(consumer / "bin" / args.configuration / "net10.0" / "Consumer.dll")], cwd=consumer)
+        evidence["hostReload"] = json_evidence(reload_matrix, "Host reload matrix evidence: ")
         evidence["result"] = "passed"
         evidence["consumerSeconds"] = round(sum(value for name, value in timings.items() if not name.startswith("pack-")), 3)
         evidence["selectionProof"] = {

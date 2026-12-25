@@ -84,9 +84,16 @@ For an `ObservationOnly` claim, the `next` field in `evidence-summary.json` iden
 
 The built-in coverage producer is an in-process adapter over the private [`ForgeTrust.AppSurface.Evidence.Coverage`](../ForgeTrust.AppSurface.Evidence.Coverage/README.md) engine shared with `appsurface coverage run` and `appsurface coverage gate`. Its policy declaration carries the exact overall and optional patch thresholds, tolerance, and patch-line mode; the resolved plan binds those values before collection begins. When a patch gate is selected, `evidence run` captures the bounded `--diff-file` bytes during planning and reuses that immutable snapshot for gate evaluation, so replacing the file mid-run cannot change the measured input. It does not silently convert a partial test selection into a full-profile claim.
 
+[Coverage receipt lookup](../../guides/evidence-reuse.md#coverage-reload-and-reuse) includes the selected
+frameworks, inherited reload setting, per-target choices and declared settings bytes. Both explain and run
+use the same [evaluation probe](CoverageReloadProbe.cs). Use trusted projects because MSBuild can execute
+property functions during evaluation. The existing key deadline covers SDK identification, solution listing
+and all property queries. A timeout or unverifiable selection prevents reuse. Explain leaves the store
+unchanged. Fresh coverage repeats preflight after its explicit solution build when preparing a receipt.
+
 The CLI reuse resolver has an internal per-instance `sdkExecutableForTests` seam for deterministic SDK-version-query tests. A supplied path must be fully qualified; it affects only SDK version queries. Production omits it and resolves `dotnet` normally. It does not replace the coverage engine process runner or add a user-facing executable override. The optional internal `sdkTimeProvider` defaults to `TimeProvider.System` and drives only the 30-second SDK query timer (`SdkQueryTimeout`). [Process tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceSdkIdentityFailureCoverageTests.cs) advance this clock after the process signals readiness or the root exits with a child holding a pipe. Real-time watchdogs and caller cancellation remain independent. The query deadline also covers stdout/stderr draining, including after root exit. Deadline expiry returns `unavailable`; caller cancellation propagates. Actual root termination is joined on cancellation. Releasing the readers does not prove that an unregistered descendant has stopped; the query never admits a receipt from incomplete SDK identity.
 
-Coverage declarations may also set `coverageExecution` with a simple `configuration` identifier, `parallelism` from 1 through 32 (or a [scoped schedule](#isolating-scoped-projects)), and `testResults` of `none` or `junit`. The defaults preserve the legacy Debug, serial, no-managed-results run. These options select the build and test envelope only; the built-in producer keeps its collector, AppSurface test exclusions, coverage gates, and source scope unchanged. See the [`EvidenceCoverageExecutionOptions` contract](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceCoverageExecutionOptions.cs) for the public shape and validation limits.
+Coverage declarations may also set `coverageExecution` with a simple `configuration` identifier, `parallelism` from 1 through 32 (or a [scoped schedule](#isolating-scoped-projects)), and `testResults` of `none` or `junit`. Both full and [scoped coverage](#scoped-patch-coverage) now build and test in `Release` when the whole block or just `configuration` is absent. This matches the repository-wide build. To exercise debug-only code or retain earlier coverage baselines, set `"configuration": "Debug"` inside `coverageExecution`. Keep the existing parallelism and result settings. Defaults are one process and no managed results. Regenerate evidence after upgrading because compiler optimizations can change which lines and branches are measurable. These options select the build and test envelope only; the built-in producer keeps its collector, AppSurface test exclusions, coverage gates, and source scope unchanged. See the [`EvidenceCoverageExecutionOptions` contract](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceCoverageExecutionOptions.cs) for the public shape and validation limits.
 
 Coverage execution uses the same fail-mode [watchdog and no-dump VSTest hang policy](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-hang-diagnostics) as `coverage run`. Its `TimeoutSeconds` producer deadline includes discovery and build time and can further limit the automatic VSTest timer at each test launch. Evidence also fixes the no-progress watchdog at 10 minutes, which caps the automatic VSTest timeout at 9 minutes even when `TimeoutSeconds` is increased. Solution and scoped runs pass `--logger "console;verbosity=normal"`, so each finished test counts as progress and a long project is stopped only when no test finishes for that long. Evidence has no watchdog or test-argument opt-out for disabling automatic blame; use `coverage run` when those controls are needed. An expired producer deadline maps to `TimedOut` without assertions. After a timeout, the Evidence result may point to `coverage/timings.json` when that owned artifact was written; it never copies test names or sequence XML into the result. The [#815 migration guide](../../releases/issue-815-vstest-hang.md#migration-choices) explains the timing limits and actor-specific outcomes.
 
@@ -99,6 +106,12 @@ The built-in `test` producer runs the test projects a policy declares and closes
 **When to use it.** Use it for paths that have no production code to cover, such as workflows, scripts and release tooling, where the truthful evidence is that the tests exercising them ran. Use the `coverage` kind when a coverage threshold is the evidence. For resource-backed or browser tests, register your own producer in an [EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md); the `test` kind is not available through a resource-backed profile.
 
 ### Protected prebuilt tests
+
+The [protected worker](ProtectedTestSandbox.cs) starts with a fixed environment. It clears both reload variables
+from the controller. The [runner](ProtectedTestBuild.cs) puts the reload default after the MSBuild diagnostic
+options for discovery and execution only. To exercise live JSON changes, set
+`--hostBuilder:reloadConfigOnChange=true` on the test host itself or use the
+[ordinary test workflow](#build-configuration-and-locked-restore) with an explicit environment setting.
 
 Use this pilot when the protected job already builds a single C# VSTest project. The observer requires a `Csc` task for that project, so F# and Visual Basic test projects cannot supply this proof. Replace **that** build step with `appsurface evidence prepare-tests`. Keep the candidate solution build separate. An existing directory of binaries has no independent record of how it was produced. Use the [ordinary test workflow](#build-configuration-and-locked-restore) if the worker cannot enforce isolation.
 
@@ -265,8 +278,10 @@ evidence run: test producer 'tooling-tests' is incomplete for tests/Tooling.Test
       test
       Tooling.Tests.csproj
       ...
-  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Release --no-build --nologo --disable-build-servers -nodeReuse:false -tl:off
+  as one POSIX shell line: dotnet test Tooling.Tests.csproj -c Release --no-build --disable-build-servers -nodeReuse:false -tl:off --nologo -- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false
 ```
+
+This example assumes neither reload setting is inherited. When either prefix supplies a choice, the [test source](DotnetCliTestRunSource.cs) omits the separator and inline default. Rerun in the same environment to preserve that choice.
 
 Compiler and test output are not shown and not kept, because they can contain test names. The one-line shell form is printed only when every argument can be quoted safely.
 
@@ -308,10 +323,22 @@ public sealed class CoverageArtifactMetadataDurabilityTests
 For every declared project, in declaration order:
 
 1. **File check, no process.** The project file must exist and stay inside the repository after links are resolved.
-2. **Evaluate** with `dotnet msbuild -getProperty`: toolchain present, one target framework, no run-settings file (`RunSettingsFilePath` or `VSTestSetting`), VSTest runner.
-3. **Restore**, then **build** with `--no-restore`.
+2. **Evaluate** with `dotnet msbuild -getProperty` to check the toolchain, one target framework, no run-settings file or inline property, and the VSTest runner.
+3. **Restore**, then **build** with `--no-restore`. Repeat the evaluation before discovery because restored imports and generated files can change the project settings.
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
+
+For ordinary runs, the [test source](DotnetCliTestRunSource.cs) captures the inherited reload choice once for filtered discovery,
+execution and the rerun hint. With both prefixes absent it appends the [inline default](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload)
+after the VSTest separator. The filter, listing option, logger and results directory precede that separator.
+Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` before starting Evidence to test automatic reload.
+A web-only setting remains intact. Conflicting environment aliases or a change between phases stop the launch.
+For that diagnostic, remove conflicting spellings of each reload variable, keep the environment stable and
+restart the evidence run. Retrying an individual command cannot repair the captured choice.
+The producer refuses nonblank `VSTestSetting`, `RunSettingsFilePath`, and `VSTestCLIRunSettings` values before restore and after a successful build.
+An inline project value would be replaced when the producer appends its default after the VSTest separator,
+which could discard the project's reload choice and other settings. Diagnostics identify the property without
+including its value. Remove the setting or use another evidence approach that supports it.
 
 Steps 1 and 2 finish for every project before the first restore, so a mistake in the last declared project is reported before any build. Every project is attempted even after an earlier one is incomplete. The producer owns a deadline earlier than `timeoutSeconds` (a reserve of one tenth, between 1 and 30 seconds) so it can still write its receipt. Child processes run with standard input closed and English output. Evaluation, restore, build, discovery, and execution use the same `--disable-build-servers`, `-nodeReuse:false`, `-tl:off`, and `--nologo` flags. Disabling build servers and node reuse reduces the chance that a child holds a redirected pipe open after the command exits.
 
@@ -326,10 +353,10 @@ Each project gets exactly one reason: the first in this table that applies. `Una
 | <a id="reason-projectnotfound"></a>`ProjectNotFound` | `Unavailable` | The declared project file does not exist, or resolves outside the repository. | Policy error: correct the declared project path. Rerunning unchanged cannot help. |
 | <a id="reason-toolchainunavailable"></a>`ToolchainUnavailable` | `Unavailable` | The `dotnet` host could not start or reported no compatible SDK. | Install the SDK that global.json requires or put the right dotnet on PATH. Rerunning unchanged cannot help. |
 | <a id="reason-multitargetunsupported"></a>`MultiTargetUnsupported` | `Unavailable` | The project evaluates to more than one target framework. | This preview runs single-target projects only; declare a single-target test project. Rerunning unchanged cannot help. |
-| <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates `RunSettingsFilePath` or `VSTestSetting`. | Remove RunSettingsFilePath and VSTestSetting for this project or use other evidence; a run-settings file can select tests the policy does not name. Rerunning unchanged cannot help. |
+| <a id="reason-runsettingsunsupported"></a>`RunSettingsUnsupported` | `Unavailable` | The project evaluates a nonblank `RunSettingsFilePath`, `VSTestSetting`, or `VSTestCLIRunSettings`. | Clear RunSettingsFilePath, VSTestSetting and VSTestCLIRunSettings for this project or use other evidence. Project settings can change test selection, and inline settings can be overwritten. Rerunning unchanged cannot help. |
 | <a id="reason-unsupportedrunner"></a>`UnsupportedRunner` | `Unavailable` | The nearest `global.json` or `TestingPlatformDotnetTestSupport` selects a runner other than VSTest. | Microsoft.Testing.Platform is not supported in this preview (tracked in TODOS.md); use a VSTest project. Rerunning unchanged cannot help. |
 | <a id="reason-restorefailed"></a>`RestoreFailed` | `Unavailable` | `dotnet restore` failed. | Run the printed dotnet restore command and fix the feed, package, or lockfile error. Rerunning unchanged can help after an outage. |
-| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, or the project could not be evaluated. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
+| <a id="reason-buildfailed"></a>`BuildFailed` | `Failed` | `dotnet build` failed, project evaluation failed, or conflicting reload aliases prevented evaluation. An incomplete evaluation capture includes a sub-reason in the receipt and the CI summary. | Run the printed command to diagnose a build error or incomplete evaluation output. Rerunning unchanged can help after a transient drain timeout. |
 | <a id="reason-discoveryfailed"></a>`DiscoveryFailed` | `Unavailable` | The listing failed to start or exited nonzero (`ExitCode`), had an unrecognized shape (`ListingShapeUnrecognized`), or returned an incomplete capture. | Run the printed listing command and check the reported sub-reason. Rerunning unchanged can help after a transient exit failure or drain timeout. |
 | <a id="reason-runaborted"></a>`RunAborted` | `Failed` | The test host stopped, or the run exited non-zero without reporting a failed test. | The test host stopped without reporting a failed test; run the printed command to see why. Rerunning unchanged can help. |
 | <a id="reason-resultsmissingorstale"></a>`ResultsMissingOrStale` | `Unavailable` | The results file was missing, malformed, too large, or disagreed with its own counters. | The results file was missing, malformed or inconsistent. Rerunning unchanged can help. |
@@ -408,11 +435,13 @@ jq -e '.ClaimKind == "TargetedComplete" and .Eligibility == "PullRequestGate"' T
 
 ### Finding an ambiguous or missing test
 
-`AmbiguousIdentity`, `MissingResult` and `UnexpectedResult` name no test, by design. To find it, run the two printed commands from the project directory and compare:
+`AmbiguousIdentity`, `MissingResult` and `UnexpectedResult` name no test, by design. To find it, compare the listing and results from the project directory. The examples use the default reload policy. If the original run inherited a `DOTNET_` or `ASPNETCORE_` reload choice, keep that environment and omit the trailing `-- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false` from both commands.
 
 ```bash
-dotnet test My.Tests.csproj -c Release --no-build --list-tests --filter "<your filter>" | sort > listed.txt
-dotnet test My.Tests.csproj -c Release --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx"
+dotnet test My.Tests.csproj -c Release --no-build --list-tests --filter "<your filter>" \
+  -- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false | sort > listed.txt
+dotnet test My.Tests.csproj -c Release --no-build --filter "<your filter>" --logger "trx;LogFileName=local.trx" \
+  -- RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false
 ```
 
 A name that appears twice in `listed.txt` is ambiguous. A `testName` in the TRX file that is not in `listed.txt`, or the reverse, is the unexpected or missing one. The usual causes are theory rows with non-serializable data and long string arguments that xunit shortens to the same text.
@@ -501,11 +530,12 @@ The planner enforces the shape with `ASEVD150` to `ASEVD161`, listed in the [pla
 
 ### Isolating scoped projects
 
-To run a test project without overlapping other projects in the same scoped run, put its exact path in the producer's `coverageExecution.parallelism` object. For example, the [`scoped-durable-testing` route](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) selects four projects. This fragment isolates the Durable PostgreSQL tests and lets the remaining three share two process slots.
+To run a test project without overlapping other projects in the same scoped run, put its exact path in the producer's `coverageExecution.parallelism` object. For example, the [`scoped-postgresql-testing` route](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) selects three projects. This fragment isolates the Durable PostgreSQL tests and lets the CLI and PostgreSQL testing suites share two process slots.
 
 ```json
 {
   "coverageExecution": {
+    "configuration": "Release",
     "parallelism": {
       "limit": 2,
       "exclusiveTestProjects": [

@@ -325,30 +325,30 @@ public sealed partial class CoverageEvidenceProducerTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldPreserveLegacyExecutionDefaults()
+    public async Task RunAsync_DefaultsToReleaseWithoutManagedTestResults()
     {
         using var directory = TestDirectory.Create();
-        var solutionPath = Path.Join(directory.Path, "sample.slnx");
+        var solutionPath = TestPathUtils.PathUnder(directory.Path, "sample.slnx");
         await File.WriteAllTextAsync(solutionPath, "{}");
-        var projectPath = Path.Join(directory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
+        var projectPath = TestPathUtils.PathUnder(directory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
         Directory.CreateDirectory(Path.GetDirectoryName(projectPath)!);
         await File.WriteAllTextAsync(projectPath, "<Project />");
         var processRunner = new PassingCoverageRunProcessRunner();
         var producer = CreateProducer(processRunner);
-        using var legacyStandardOutput = new StringWriter();
-        using var legacyStandardError = new StringWriter();
+        using var standardOutput = new StringWriter();
+        using var standardError = new StringWriter();
 
         var result = await producer.RunAsync(
             CreateDeclaration(),
             solutionPath,
-            Path.Join(directory.Path, "output"),
+            TestPathUtils.PathUnder(directory.Path, "output"),
             null,
-            CoverageTextWriters.Create(legacyStandardOutput, legacyStandardError),
+            CoverageTextWriters.Create(standardOutput, standardError),
             CancellationToken.None);
 
         Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
         Assert.Single(processRunner.TestArguments);
-        Assert.Contains("Debug", processRunner.TestArguments[0]);
+        Assert.Contains("Release", processRunner.TestArguments[0]);
         Assert.DoesNotContain(processRunner.TestArguments[0], argument => argument.StartsWith("--logger:junit;", StringComparison.Ordinal));
     }
 
@@ -386,13 +386,6 @@ public sealed partial class CoverageEvidenceProducerTests
 
     private sealed class DeadlineCoverageRunProcessRunner(DeadlineTimeProvider clock, string timeoutOperation) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] }
-            }
-            """;
-
         public Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
         {
             request.Lease.Complete();
@@ -405,7 +398,7 @@ public sealed partial class CoverageEvidenceProducerTests
             return Task.FromResult(request.Arguments.FirstOrDefault() switch
             {
                 "sln" => new CoverageRunProcessResult(0, "Project(s)\n----------\ntests/Sample.Tests/Sample.Tests.csproj\n"),
-                "msbuild" => new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput),
+                "msbuild" => CoverageCapabilityFixture.Evaluate(request),
                 _ => new CoverageRunProcessResult(0, "build output"),
             });
         }
@@ -447,13 +440,6 @@ public sealed partial class CoverageEvidenceProducerTests
 
     private sealed class PassingCoverageRunProcessRunner(int projectCount = 1) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] }
-            }
-            """;
-
         private const string Cobertura = "<coverage lines-covered=\"10\" lines-valid=\"10\" branches-covered=\"10\" branches-valid=\"10\" line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>";
 
         private readonly TaskCompletionSource _allTestsActive = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -478,7 +464,7 @@ public sealed partial class CoverageEvidenceProducerTests
 
             if (string.Equals(operation, "msbuild", StringComparison.Ordinal))
             {
-                return new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
 
             if (string.Equals(operation, "test", StringComparison.Ordinal))

@@ -6,6 +6,16 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <IsTestProject>false</IsTestProject>
+    <DefineConstants>$(DefineConstants);APPSURFACE_TESTING</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="../Shared/TestConfigurationReload.cs" Link="TestConfigurationReload.cs" />
+    <Compile Include="../Shared/TestHostConfiguration.cs" Link="TestHostConfiguration.cs" />
+  </ItemGroup>
 
 </Project>

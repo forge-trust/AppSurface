@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Core.Defaults;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -60,7 +61,8 @@ public class DefaultEnvironmentProviderTests
         var startup = new CaptureIsDevStartup();
         var context = new StartupContext([], root);
 
-        using var host = ((IAppSurfaceStartup)startup).CreateHostBuilder(context).Build();
+        using var host = ((IAppSurfaceStartup)startup).CreateHostBuilder(context)
+            .WithTestConfigurationDefaults().Build();
 
         Assert.Equal(isDev, startup.CapturedIsDevelopment);
         // Ensure the provider resolved from DI matches what the module registered
@@ -82,7 +84,8 @@ public class DefaultEnvironmentProviderTests
             new NoHostModule(),
             EnvironmentProvider: new TestEnvironmentProvider(environment, isDev));
 
-        using var host = ((IAppSurfaceStartup)startup).CreateHostBuilder(context).Build();
+        using var host = ((IAppSurfaceStartup)startup).CreateHostBuilder(context)
+            .WithTestConfigurationDefaults().Build();
 
         Assert.Equal(isDev, startup.CapturedIsDevelopment);
         // Ensure the provider resolved from DI matches what the module registered

@@ -16,7 +16,7 @@ public sealed class EvidenceReuseRunCommandCoverageTests
     [Fact]
     public async Task ReuseRunRejectsAnOccupiedExplicitOutputAndPreservesItsContents()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await WriteEmptyPolicyAsync(repository);
         var occupiedOutput = TestPathUtils.PathUnder(repository.Root, "claimed-output");
         await File.WriteAllTextAsync(occupiedOutput, "owned by the caller");
@@ -53,7 +53,7 @@ public sealed class EvidenceReuseRunCommandCoverageTests
     [InlineData("reserved-component")]
     public async Task ReuseRunMapsInvalidOutputPathsToAsevd217WithoutTouchingCallerFiles(string defect)
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await WriteEmptyPolicyAsync(repository);
         var sentinel = TestPathUtils.PathUnder(repository.Root, "caller-owned.txt");
         await File.WriteAllTextAsync(sentinel, "caller-owned bytes");
@@ -92,7 +92,7 @@ public sealed class EvidenceReuseRunCommandCoverageTests
     [Fact]
     public async Task ReuseRunWithAnEmptyProfileClaimsDefaultFreshChildAndWritesSuccessfulNoEvidenceManifest()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await WriteEmptyPolicyAsync(repository);
         var runsRoot = TestPathUtils.PathUnder(repository.Root, "TestResults", "evidence", "runs");
         Assert.False(Directory.Exists(runsRoot));
@@ -130,15 +130,15 @@ public sealed class EvidenceReuseRunCommandCoverageTests
         }
     }
 
-    private static EvidenceRunCommand CreateRunCommand(out EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner runner)
+    private static EvidenceRunCommand CreateRunCommand(out CoverageEvidenceFixture.ProcessRunner runner)
     {
-        runner = new EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
+        runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var producer = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System)));
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
         return new(new EvidenceCliWorkflow(new EvidencePlanner()), producer);
     }
 
-    private static async Task WriteEmptyPolicyAsync(EvidenceIdentityCoverageTests.TestRepository repository)
+    private static async Task WriteEmptyPolicyAsync(EvidenceTestRepository repository)
     {
         await repository.WriteAsync("src/input.txt", "explicitly selected input");
         var profile = new EvidenceProfile("empty", EvidenceProfileScope.Targeted, [], [], []);

@@ -308,7 +308,7 @@ public sealed record EvidenceProducerDeclaration(
     int TimeoutSeconds,
     EvidenceCoverageGateRequirements? CoverageGate = null)
 {
-    /// <summary>Gets the optional built-in coverage execution envelope, defaulting to Debug, no managed test results, and serial execution.</summary>
+    /// <summary>Gets the optional built-in coverage execution envelope, defaulting to Release, no managed test results, and serial execution.</summary>
     /// <remarks>Only coverage producers interpret this value. It does not change coverage filters, gates, or source scope.</remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public EvidenceCoverageExecutionOptions? CoverageExecution { get; init; }

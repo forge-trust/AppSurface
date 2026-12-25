@@ -1,0 +1,26 @@
+using AuthReloadConsumer;
+using ForgeTrust.AppSurface.Auth.Testing;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+internal static class FactoryProbe
+{
+    public static async Task Main()
+    {
+        Program.FactoryMode = true;
+        Program.FactoryArguments = Environment.GetEnvironmentVariable("ISSUE998_AUTH_CASE") == "override"
+            ? ["--hostBuilder:reloadConfigOnChange=true"]
+            : [];
+
+        using var callerFactory = new WebApplicationFactory<Program>();
+        using var factory = callerFactory.WithAppSurfaceTestAuth(options =>
+        {
+            options.SubjectClaimType = "sub";
+            options.AddPersona("reader", "reader-998", []);
+        });
+        using var client = factory.CreateAppSurfaceClient("reader");
+        var configuration = factory.Services.GetRequiredService<IConfiguration>();
+        await ReloadProbe.VerifyAsync(configuration, client, checkPersona: true);
+    }
+}

@@ -2,9 +2,6 @@ using System.Net;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
@@ -807,7 +804,7 @@ public sealed class PwaEndpointTests
         return document.RootElement.Clone();
     }
 
-    private static async Task<RunningApp> StartHostAsync(
+    private static Task<LoopbackWebApp> StartHostAsync(
         Action<WebOptions> configureOptions,
         string environment = "Development",
         string pathBase = "",
@@ -817,20 +814,7 @@ public sealed class PwaEndpointTests
         var startup = new TestWebStartup(module);
         startup.WithOptions(configureOptions);
         var context = new StartupContext(["--environment", environment], module);
-        var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
-
-        var host = builder.Build();
-        await host.StartAsync();
-
-        var addresses = host.Services
-            .GetRequiredService<IServer>()
-            .Features
-            .Get<IServerAddressesFeature>()
-            ?.Addresses
-            ?? [];
-        var baseUrl = Assert.Single(addresses);
-        return new RunningApp(host, new HttpClient { BaseAddress = new Uri(baseUrl) });
+        return LoopbackWebApp.StartAsync(startup, context);
     }
 
     private sealed class TestWebStartup(TestWebModule module) : WebStartup<TestWebModule>
@@ -893,18 +877,6 @@ public sealed class PwaEndpointTests
 
         public void ConfigureEndpoints(StartupContext context, IEndpointRouteBuilder endpoints)
         {
-        }
-    }
-
-    private sealed class RunningApp(IHost host, HttpClient client) : IAsyncDisposable
-    {
-        public HttpClient Client { get; } = client;
-
-        public async ValueTask DisposeAsync()
-        {
-            Client.Dispose();
-            await host.StopAsync();
-            host.Dispose();
         }
     }
 

@@ -14,7 +14,7 @@ public sealed partial class EvidenceHostBootstrapTests
         var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(EvidenceHostBootstrapTests).Assembly.GetName().Name,
             ProjectDirectory = repoRoot,
             DisableDashboard = true,

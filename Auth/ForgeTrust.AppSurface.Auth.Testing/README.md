@@ -66,6 +66,22 @@ using var response = await client.SendAsync(request);
 is intentionally transport-only, so an unknown request-level persona is detected by the server-side test handler and
 reported as an AppSurface setup failure instead of being treated as anonymous.
 
+### Configuration reload in a factory
+
+[`WithAppSurfaceTestAuth`](./AppSurfaceTestAuthWebApplicationFactoryExtensions.cs) clones your factory,
+selects the `Testing` environment and registers test authentication. Your application still chooses how to
+load configuration. Starting the app independently or using a factory with the standard ASP.NET Core
+defaults keeps live JSON reload enabled. Referencing this package leaves those defaults intact.
+
+During an [AppSurface coverage run](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload)
+or [evidence test run](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview),
+the factory and processes launched by the test can inherit
+`DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false`. Initial values still load. For a test that edits
+`appsettings.json`, set that variable to `true` for the invocation or pass
+`--hostBuilder:reloadConfigOnChange=true` to the application before it creates its builder.
+An explicit host argument wins. Registering test services happens too late to change the default
+file providers' subscriptions.
+
 ## Service Registration API
 
 Use the lower-level registration when the test host is not built with `WebApplicationFactory`:

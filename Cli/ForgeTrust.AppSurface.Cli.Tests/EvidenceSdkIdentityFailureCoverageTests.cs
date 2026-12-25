@@ -37,7 +37,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [InlineData("fail-after-first")]
     public async Task UnavailableSdkIdentityKeepsFreshCoveragePassingWithoutPublishingAReceipt(string mode)
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, mode);
         var clock = mode == "deadline" ? new FakeTimeProvider() : null;
@@ -84,7 +84,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [InlineData(true)]
     public async Task SdkPipeDrainHonorsDeadlineAndCancellationAfterTheRootExits(bool cancelCaller)
     {
-        var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
         var fixture = new SdkProcessFixture(repository.Root, "root-exits-with-pipe-child");
         using var cancellation = new CancellationTokenSource();
@@ -162,7 +162,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task ExplainMapsFailedSdkQueryToSafeUnavailableSummary()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, "nonzero");
         var resolver = Resolver(out var runner, fixture.ExecutablePath);
@@ -184,7 +184,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task ExplainSharesInitialSdkProbeAcrossCoverageProducersAndKeepsLiveQueries()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository, producerCount: 2);
         using var fixture = new SdkProcessFixture(repository.Root, "count");
         var resolver = Resolver(out var runner, fixture.ExecutablePath);
@@ -211,7 +211,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [InlineData(true)]
     public async Task ExplainSkipsSdkProbeForOutsideWorktreeSolution(bool solutionExists)
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, _) = await CreatePlanAsync(repository);
         using var outside = TestDirectory.Create();
         var outsideSolution = TestPathUtils.PathUnder(outside.Path, "outside.slnx");
@@ -234,7 +234,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task SdkChangeDuringPreparationCannotRestoreAReceiptForThePreviousSdkIdentity()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, "stable");
         var resolver = Resolver(out var runner, fixture.ExecutablePath);
@@ -295,7 +295,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
 
     private static async Task AssertContendedReceiptReuseAsync(TextWriter diagnosticWriter, Task<string> waitingProgress)
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         var (plan, solution) = await CreatePlanAsync(repository);
         await repository.CommitAsync();
         using var fixture = new SdkProcessFixture(repository.Root, "stable");
@@ -363,7 +363,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task CancellingSdkDiscoveryKillsAndJoinsTheActualQueryBeforeReturningCancellation()
     {
-        var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        var repository = await EvidenceTestRepository.CreateAsync();
         EvidencePlan plan;
         string solution;
         SdkProcessFixture fixture;
@@ -444,24 +444,23 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         clock.Advance(lastSecond);
     }
 
-    private static EvidenceReuseExecutionResolver Resolver(out EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner runner,
+    private static EvidenceReuseExecutionResolver Resolver(out CoverageEvidenceFixture.ProcessRunner runner,
         string? executable = null, Action? onTestInvocation = null, TimeProvider? sdkClock = null)
     {
         runner = new("tests/Sample.Tests/Sample.Tests.csproj", onTestInvocation);
         return new(new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(), TimeProvider.System))), executable, sdkClock);
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System))), executable, sdkClock);
     }
 
     private static async Task<(EvidencePlan Plan, string Solution)> CreatePlanAsync(
-        EvidenceIdentityCoverageTests.TestRepository repository, int producerCount = 1)
+        EvidenceTestRepository repository, int producerCount = 1)
     {
         await repository.WriteAsync("src/input.txt", "declared input");
-        await repository.WriteAsync("sample.slnx", "solution fixture");
-        await repository.WriteAsync("tests/Sample.Tests/Sample.Tests.csproj", "<Project />");
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
             [CoverageEvidenceInventory.CreateSlot()], 30, new EvidenceCoverageGateRequirements(95, 85))
         {
-            Inputs = new(["src/**"], []),
+            Inputs = new(["src/**", "sample.slnx", "tests/**"], []),
             CoverageExecution = new(TestResults: EvidenceCoverageTestResultFormat.Junit) { CooperativeChildLifetime = true },
         };
         var producers = Enumerable.Range(0, producerCount).Select(index => index == 0 ? producer : producer with

@@ -5513,17 +5513,6 @@ public sealed class ProgramEntryPointTests
 
     private sealed class EvidenceCoverageProcessRunner(bool testFails, bool failProcess, bool cancels) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": {
-                "PackageReference": [
-                  { "Identity": "coverlet.collector" }
-                ]
-              }
-            }
-            """;
-
         private const string Cobertura = "<coverage lines-covered=\"10\" lines-valid=\"10\" branches-covered=\"10\" branches-valid=\"10\" line-rate=\"1\" branch-rate=\"1\"><packages /></coverage>";
 
         public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
@@ -5547,7 +5536,7 @@ public sealed class ProgramEntryPointTests
 
             if (string.Equals(operation, "msbuild", StringComparison.Ordinal))
             {
-                return new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
 
             if (string.Equals(operation, "test", StringComparison.Ordinal))

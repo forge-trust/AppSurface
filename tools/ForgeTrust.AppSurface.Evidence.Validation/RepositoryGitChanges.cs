@@ -37,6 +37,23 @@ internal sealed class RepositoryGitChanges
     private static readonly TimeSpan GitShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
+    /// <summary>Rejects index flags that can hide tracked edits from Git while a build reads the working tree.</summary>
+    /// <param name="root">The checkout used by the build or local evidence collector.</param>
+    /// <param name="ct">Cancels the index query.</param>
+    internal static async Task VerifyIndexFlagsAsync(string root, CancellationToken ct)
+    {
+        foreach (var entry in ParseFields(await GitBytes(root, ct, "ls-files", "-v", "-z")))
+            ValidateIndexEntry(entry);
+    }
+
+    private static void ValidateIndexEntry(string entry)
+    {
+        if (entry.Length < 3 || entry[1] != ' ') throw new FormatException("Malformed Git inventory record.");
+        // These flags can make diff/status omit tracked bytes that a local build still reads.
+        if (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')
+            throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
+    }
+
     /// <summary>
     /// Binds committed, staged, unstaged and nonignored untracked changes to a local source digest.
     /// Git observes executable bits on Unix and uses its configured file-mode behavior on Windows.
@@ -98,10 +115,7 @@ internal sealed class RepositoryGitChanges
         using var names = new MemoryStream();
         foreach (var entry in ParseFields(tagged))
         {
-            if (entry.Length < 3 || entry[1] != ' ') throw new FormatException("Malformed Git inventory record.");
-            // These flags can make diff/status omit tracked bytes that a local build still reads.
-            if (char.IsAsciiLetterLower(entry[0]) || entry[0] == 'S')
-                throw new InvalidOperationException("Local evidence cannot bind tracked source with assume-unchanged or skip-worktree flags. Clear those flags explicitly before collecting evidence.");
+            ValidateIndexEntry(entry);
             if (entry[0] != '?') continue;
             names.Write(StrictUtf8.GetBytes(entry[2..]));
             names.WriteByte(0);

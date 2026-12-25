@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -28,6 +29,10 @@ internal sealed class AppSurfaceDocsVersionSwitchStaticHost : IAsyncDisposable
     /// <summary>Gets the loopback origin that serves the published files.</summary>
     internal string BaseUrl { get; }
 
+    /// <summary>Gets the host configuration so integration tests can inspect its actual providers.</summary>
+    /// <remarks>The configuration belongs to this host and remains available until the host is disposed.</remarks>
+    internal IConfiguration Configuration => _application.Configuration;
+
     /// <summary>Starts a Kestrel static-file host over a completed publication tree.</summary>
     internal static async Task<AppSurfaceDocsVersionSwitchStaticHost> StartAsync(string pagesRoot)
     {
@@ -38,7 +43,7 @@ internal sealed class AppSurfaceDocsVersionSwitchStaticHost : IAsyncDisposable
             throw new DirectoryNotFoundException($"The completed static Docs publication tree was not found: {root}.");
         }
 
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             ContentRootPath = root,
             WebRootPath = root,

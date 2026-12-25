@@ -1,3 +1,5 @@
+using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -30,6 +32,24 @@ internal abstract class CoverageFanInFixture : IDisposable
 
     /// <summary>Platform name expected by the native coverage policy on this host.</summary>
     internal static string CurrentPlatform => OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Darwin" : "Linux";
+
+    /// <summary>Reads mutable copies of a generation's payloads, excluding its marker and private store files.</summary>
+    internal static Dictionary<string, byte[]> ReadPayloads(string directory) =>
+        Directory.EnumerateFiles(directory)
+            .Where(path => !Path.GetFileName(path).StartsWith('.') && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
+            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
+
+    /// <summary>Publishes synthetic evidence with the same contract, digest and limits as the fixture's policy.</summary>
+    /// <remarks>Use a fresh directory for a copied baseline. Replace only an owned generation when
+    /// testing whether independent verification detects changed facts under a valid marker.</remarks>
+    internal Task PublishGenerationAsync(CoverageFanInPolicy policy, string directory, string stage,
+        IReadOnlyDictionary<string, byte[]> files, bool replace)
+    {
+        var expected = CoveragePolicyEncoding.CreateExpected(policy);
+        return CoverageFanInPublication.PublishAsync(directory, Repository, stage,
+            Guid.NewGuid().ToString("N"), expected.Digest, files, replace, expected.Bounds,
+            CancellationToken.None, contractVersion: expected.ContractVersion);
+    }
 
     /// <summary>Transfers the prepared fixture to the caller only when setup succeeds.</summary>
     internal static async Task<T> PrepareAsync<T>(T fixture, Func<T, Task> initialize) where T : CoverageFanInFixture

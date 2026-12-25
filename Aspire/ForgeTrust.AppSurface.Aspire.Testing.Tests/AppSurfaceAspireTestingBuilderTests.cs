@@ -538,13 +538,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task BuildAsync_RealAspireFailureDisposesCapturedPartialHostProvider()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         OwnedBuildProbe? partialHostProbe = null;
         actualBuilder.Services.AddSingleton<OwnedBuildProbe>();
         actualBuilder.Services.AddSingleton<IHostLifetime>(services =>
@@ -564,13 +558,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task BuildAsync_RealAspireFailureDisposesAsyncOnlyPartialHostService()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         AsyncOwnedBuildProbe? partialHostProbe = null;
         actualBuilder.Services.AddSingleton<AsyncOwnedBuildProbe>();
         actualBuilder.Services.AddSingleton<IHostLifetime>(services =>
@@ -592,13 +580,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     {
         var disposalOrder = new List<string>();
         var warnings = new List<string>();
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         OrderedThrowingProviderDisposalProbe? partialHostProbe = null;
         actualBuilder.Services.AddSingleton(_ => new OrderedThrowingProviderDisposalProbe(
             disposalOrder,
@@ -623,13 +605,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task BuildAsync_SuccessTransfersCapturedProviderOwnershipToApplication()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton<OwnedBuildProbe>();
         var activation = new AsyncOnlyDisposalProbe();
         var builder = new AppSurfaceAspireProfileTestingBuilder(actualBuilder, activation);
@@ -659,13 +635,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task BuildAsync_UnexpectedAspireHostRegistrationStillDelegatesBuild()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         var inner = A.Fake<IDistributedApplicationBuilder>();
         A.CallTo(() => inner.Services).Returns(new ServiceCollection());
         A.CallTo(() => inner.Build()).ReturnsLazily(() => actualBuilder.Build());
@@ -1012,13 +982,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task DisposeAsync_ApplicationFailureStillDisposesActivationAndRemainsShared()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton<ThrowingAsyncApplicationDisposalProbe>();
         var activation = new AsyncOnlyDisposalProbe();
         var builder = new AppSurfaceAspireProfileTestingBuilder(actualBuilder, activation);
@@ -1034,13 +998,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task DisposeAsync_ProcessFatalApplicationFailureStillDisposesActivationAndRemainsShared()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton<ThrowingAsyncApplicationDisposalProbe>(_ =>
             new ThrowingAsyncApplicationDisposalProbe(
                 new OutOfMemoryException("fatal application disposal failure")));
@@ -1078,25 +1036,13 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     public async Task BuildAsync_PostBuildCancellationDisposesUnreturnedApplication(bool configured)
     {
         using var cancellation = new CancellationTokenSource();
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         // Value: protects=post-build cancellation preserves application ownership and native disposal policy;
         // fails_when=configured cleanup leaks or double-disposes resources after ownership transfer;
         // why_new=the configured creation branch was absent from the legacy cancellation case;
         // seam=none; no_claim=application startup is not exercised.
         var nativeFileProvider = new SynchronousTrackingFileProvider("native-file-provider", new List<string>());
-        var nativeBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var nativeBuilder = TestAppHost.CreateBuilder();
         nativeBuilder.Environment.ContentRootFileProvider = nativeFileProvider;
         await nativeBuilder.Build().DisposeAsync();
         Assert.True(nativeFileProvider.DisposeCount > 0);
@@ -1145,13 +1091,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     public async Task BuildAsync_ApplicationCleanupFailureDoesNotReplacePostBuildCancellation()
     {
         using var cancellation = new CancellationTokenSource();
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton<ThrowingAsyncApplicationDisposalProbe>();
         var inner = A.Fake<IDistributedApplicationBuilder>();
         A.CallTo(() => inner.Build()).ReturnsLazily(() =>
@@ -1193,13 +1133,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     public async Task DisposeAsync_DisposesApplicationBeforeActivationAsFallback()
     {
         var disposalOrder = new List<string>();
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton(_ => new OrderedApplicationDisposalProbe(disposalOrder));
         var activation = new OrderedActivationDisposalProbe(disposalOrder);
         var builder = new AppSurfaceAspireProfileTestingBuilder(actualBuilder, activation);
@@ -1215,13 +1149,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     public async Task Dispose_SynchronouslyWaitsForApplicationBeforeActivationAsFallback()
     {
         var disposalOrder = new List<string>();
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton(_ => new OrderedAsyncApplicationDisposalProbe(disposalOrder));
         var activation = new OrderedSynchronousActivationDisposalProbe(disposalOrder);
         var builder = new AppSurfaceAspireProfileTestingBuilder(actualBuilder, activation);
@@ -1236,13 +1164,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task Dispose_ApplicationFailureStillDisposesActivation()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton<ThrowingAsyncApplicationDisposalProbe>();
         var activation = new DualDisposalProbe();
         var builder = new AppSurfaceAspireProfileTestingBuilder(actualBuilder, activation);
@@ -1257,13 +1179,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task Dispose_ProcessFatalApplicationFailureStillDisposesActivationAndRemainsShared()
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         actualBuilder.Services.AddSingleton<ThrowingAsyncApplicationDisposalProbe>(_ =>
             new ThrowingAsyncApplicationDisposalProbe(
                 new OutOfMemoryException("fatal application disposal failure")));
@@ -1487,13 +1403,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     [Fact]
     public async Task CompletePreparation_OutsidePreparingRejectsWithoutChangingLifecycleState()
     {
-        var innerBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var innerBuilder = TestAppHost.CreateBuilder();
         var builder = new AppSurfaceAspireProfileTestingBuilder(
             innerBuilder,
             new AsyncOnlyDisposalProbe(),
@@ -1551,13 +1461,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
     private static IDistributedApplicationBuilder CreateProcessFatalAspireBuilder(
         out Func<OwnedBuildProbe> getPartialHostProbe)
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         OwnedBuildProbe? partialHostProbe = null;
         actualBuilder.Services.AddSingleton<OwnedBuildProbe>();
         actualBuilder.Services.AddSingleton<IHostLifetime>(services =>
@@ -1573,13 +1477,7 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
         ICollection<string> disposalOrder,
         out Func<OrderedThrowingProviderDisposalProbe> getPartialHostProbe)
     {
-        var actualBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
-            ProjectDirectory = TestAppHost.ProjectPath,
-            DisableDashboard = true
-        });
+        var actualBuilder = TestAppHost.CreateBuilder();
         OrderedThrowingProviderDisposalProbe? partialHostProbe = null;
         actualBuilder.Services.AddSingleton(_ => new OrderedThrowingProviderDisposalProbe(disposalOrder));
         actualBuilder.Services.AddSingleton<IHostLifetime>(services =>
@@ -1789,6 +1687,17 @@ public sealed class AppSurfaceAspireTestingBuilderTests : IDisposable
 
 public sealed class TestAppHost
 {
+    /// <summary>Creates a fresh dashboard-free builder with the test assembly and directory as its AppHost.</summary>
+    /// <remarks>Use a separate builder per lifecycle test so service registrations and disposal stay isolated.</remarks>
+    internal static IDistributedApplicationBuilder CreateBuilder() =>
+        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
+        {
+            Args = TestHostDefaults.GenericArguments(),
+            AssemblyName = typeof(TestAppHost).Assembly.GetName().Name,
+            ProjectDirectory = ProjectPath,
+            DisableDashboard = true
+        });
+
     private TestAppHost()
     {
     }

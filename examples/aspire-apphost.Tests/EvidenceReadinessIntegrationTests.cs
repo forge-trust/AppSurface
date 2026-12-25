@@ -5,6 +5,7 @@ using ForgeTrust.AppSurface.Aspire.Testing;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Readiness;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace AspireAppHostExample.Tests;
@@ -20,7 +21,7 @@ public sealed class EvidenceReadinessIntegrationTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(ExampleModule).Assembly.GetName().Name,
             ProjectDirectory = Projects.AspireAppHostExample.ProjectPath,
             DisableDashboard = true,

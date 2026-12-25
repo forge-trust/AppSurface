@@ -36,12 +36,25 @@ public sealed partial class CoverageEvidenceProducerTests
         Assert.Equal(ScopedCoverageReceipt.ReceiptRelativePath, artifact.RelativePath);
         var arguments = Assert.Single(fixture.Runner.TestArguments);
         Assert.Contains(TestPathUtils.PathUnder(fixture.Root, ScopedProject), arguments);
+        Assert.Contains("Release", arguments);
         Assert.Contains("--logger:console;verbosity=normal", arguments);
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage-scoped", ScopedProducerId, "coverage-patch-targets.json")));
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Output, "coverage", "coverage-gate.json")));
         using var receipt = fixture.ReadReceipt();
         Assert.Equal("Complete", receipt.RootElement.GetProperty("reason").GetString());
         Assert.True(receipt.RootElement.GetProperty("sources")[0].GetProperty("assemblyReported").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Scoped_HonorsExplicitDebugConfiguration()
+    {
+        using var fixture = await ScopedFixture.CreateAsync(BothAssembliesCovered,
+            execution: new EvidenceCoverageExecutionOptions(Configuration: "Debug"));
+
+        var result = await fixture.RunAsync(Diff("src/Alpha/Feature.cs", 1));
+
+        Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+        Assert.Contains("Debug", Assert.Single(fixture.Runner.TestArguments));
     }
 
     [Fact]
@@ -745,13 +758,6 @@ public sealed partial class CoverageEvidenceProducerTests
 
     private class ScopedTestRunner(int testExitCode) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] }
-            }
-            """;
-
         public List<IReadOnlyList<string>> TestArguments { get; } = [];
 
         public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
@@ -760,7 +766,7 @@ public sealed partial class CoverageEvidenceProducerTests
             {
                 return request.Arguments.FirstOrDefault() switch
                 {
-                    "msbuild" => new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput),
+                    "msbuild" => CoverageCapabilityFixture.Evaluate(request),
                     "test" => await RunTestAsync(request, cancellationToken),
                     _ => new CoverageRunProcessResult(0, "build output"),
                 };

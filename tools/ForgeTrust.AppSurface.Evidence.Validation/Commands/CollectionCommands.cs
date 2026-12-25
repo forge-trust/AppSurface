@@ -76,6 +76,10 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     [CommandOption("coverage-cli", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute installed appsurface executable. Defaults to the source CLI.")]
     public string? CoverageCli { get; set; }
 
+    /// <summary>Gets or sets the commit whose Release solution build was verified before collection.</summary>
+    [CommandOption("built-release-commit", Validators = [typeof(NonblankOptionValidator)], Description = "Full lowercase SHA-1 of the verified Release solution build. Requires --coverage-cli.")]
+    public string? BuiltReleaseCommit { get; set; }
+
     /// <summary>Gets or sets the protected Observation replay directory for this collection attempt.</summary>
     [CommandOption("observation-coverage-directory", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute directory of same-attempt Observation coverage. Requires --coverage-cli.")]
     public string? ObservationCoverageDirectory { get; set; }
@@ -97,6 +101,13 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
         var cli = ValidationInputs.InstalledCoverageCli(CoverageCli);
+        if (BuiltReleaseCommit is { } builtCommit)
+        {
+            if (!SolutionCoverageProducer.IsRepositoryCommit(builtCommit))
+                throw new ValidationUsageException("--built-release-commit must be a full lowercase SHA-1 commit.");
+            if (cli is null)
+                throw new ValidationUsageException("--built-release-commit requires --coverage-cli with the installed candidate executable.");
+        }
         if (ObservationCoverageDirectory is { } directory)
         {
             if (!Path.IsPathFullyQualified(directory) || !Directory.Exists(directory))
@@ -109,6 +120,7 @@ internal sealed partial class CollectCoverageCommand(EvidenceValidationInvocatio
             ValidationInputs.FreshOutput(Output))
         {
             CoverageCliPath = cli,
+            BuiltReleaseCommit = BuiltReleaseCommit,
             IncludeKeycloakNativeCoverage = IncludeKeycloakNative,
             ObservationCoverageDirectory = ValidationInputs.OptionalPath(ObservationCoverageDirectory, "--observation-coverage-directory"),
             EvidenceAttempt = EvidenceAttempt,

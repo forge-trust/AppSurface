@@ -3,6 +3,7 @@ using System.Threading;
 using ForgeTrust.AppSurface.Console;
 using ForgeTrust.AppSurface.Console.Tests;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -170,6 +171,7 @@ public class ConsoleAppTests
 
         public void ConfigureHostBeforeServices(StartupContext context, IHostBuilder builder)
         {
+            builder.WithTestConfigurationDefaults();
         }
 
         public void ConfigureHostAfterServices(StartupContext context, IHostBuilder builder)

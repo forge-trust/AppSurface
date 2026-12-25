@@ -5,9 +5,17 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+    <StartupObject>ForgeTrust.AppSurface.Testing.Tests.ReloadTestProcess</StartupObject>
+    <DefineConstants>$(DefineConstants);TESTING_RELOAD_CONTRACT</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CliWrap" />
     <PackageReference Include="coverlet.collector">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -32,6 +40,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/TestConfigurationReloadTests.cs" Link="TestConfigurationReloadTests.cs" />
     <Compile Include="..\..\tools\ForgeTrust.AppSurface.Evidence.Validation\PathPolicyExceptions.cs" Link="PathPolicyExceptions.cs" />
     <Compile Include="..\..\tools\ForgeTrust.AppSurface.Evidence.Validation\PathPolicySyntaxIdentity.cs" Link="PathPolicySyntaxIdentity.cs" />
   </ItemGroup>

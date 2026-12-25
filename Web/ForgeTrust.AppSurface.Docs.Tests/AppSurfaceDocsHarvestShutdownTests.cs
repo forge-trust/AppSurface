@@ -38,7 +38,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         var harvesterDisposedAfterExit = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var harvesterDisposalCount = 0;
         var repositoryRoot = CreateTemporaryRepositoryRoot();
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             [$"{AppSurfaceDocsOptions.SectionName}:Source:RepositoryRoot"] = repositoryRoot
@@ -185,7 +185,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
     [InlineData(true)]
     public async Task LegacyHost_ReleasesMountedProvidersOnceWithDefaultOrCustomAggregator(bool useCustomAggregator)
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -382,7 +382,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
         var harvester = staleRefresh.Harvester;
         using var cache = new MemoryCache(new MemoryCacheOptions { Clock = clock });
         var memoResolutions = 0;
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = Environments.Development
         });
@@ -1089,7 +1089,7 @@ public sealed class AppSurfaceDocsHarvestShutdownTests
                         : StaleRefreshFreshWindowMinutes
                 })
                 .Build();
-            var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+            var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
             {
                 EnvironmentName = Environments.Development
             });

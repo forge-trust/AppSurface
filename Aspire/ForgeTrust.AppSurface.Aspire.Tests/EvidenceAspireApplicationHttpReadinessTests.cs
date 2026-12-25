@@ -1,6 +1,7 @@
 using Aspire.Hosting;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -58,7 +59,7 @@ public sealed class EvidenceAspireApplicationHttpReadinessTests
     {
         var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(EvidenceAspireApplicationHttpReadinessTests).Assembly.GetName().Name,
             ProjectDirectory = Directory.GetCurrentDirectory(),
             DisableDashboard = true,

@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <DefineConstants>$(DefineConstants);ASPIRE_RELOAD_CONTRACT</DefineConstants>
+
     <!-- One test host per name; see guides/test-sharding.md. Names match [Trait("TestHost", ...)]. -->
     <TestHosts>path-policy;native-consumer;candidate-packaging</TestHosts>
   </PropertyGroup>
@@ -28,6 +30,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../../tests/Shared/TestConfigurationReloadTests.cs" Link="TestConfigurationReloadTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

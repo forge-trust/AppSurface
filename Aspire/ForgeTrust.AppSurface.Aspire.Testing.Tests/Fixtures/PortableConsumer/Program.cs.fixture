@@ -26,8 +26,18 @@ public static class Program
     private const string SeededHouseholdKey = "Skoolit__Inbox__MonitoringReceipt__SeededInternalHouseholdIds__0";
     private const string SkoolitSourceCommit = "a589f164ef3346d4ecf8bf39b8a73ec71ea1cb1e";
 
-    public static async Task<int> Main()
+    public static async Task<int> Main(string[] args)
     {
+        if (args is ["--reload-proof", var choice])
+        {
+            return await ReloadProof.RunAsync(choice);
+        }
+
+        if (args.Length != 0)
+        {
+            throw new InvalidOperationException("Unexpected portable consumer arguments.");
+        }
+
         CompileLegacyCallForms(CancellationToken.None);
         var originalScenarioEnvironment = CaptureScenarioEnvironment();
 

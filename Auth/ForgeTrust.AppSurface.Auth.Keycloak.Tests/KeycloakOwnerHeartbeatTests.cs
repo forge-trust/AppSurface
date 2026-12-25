@@ -421,8 +421,10 @@ public sealed class KeycloakOwnerHeartbeatTests
             Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
             var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
 
+            // Close the socket before TcpClient can shut down its stream gracefully.
+            // The separate EOF test covers an orderly close.
             client.Client.LingerState = new LingerOption(true, 0);
-            client.Dispose();
+            client.Client.Close(0);
 
             await monitoring.WaitAsync(TimeSpan.FromSeconds(1));
         }

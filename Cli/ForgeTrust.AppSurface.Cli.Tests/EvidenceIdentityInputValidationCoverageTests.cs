@@ -143,7 +143,7 @@ public sealed class EvidenceIdentityInputValidationCoverageTests
     [Fact]
     public async Task OmittedExcludeListHasTheSameIdentityAsAnEmptyList()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("input.txt", "input bytes");
         var producer = Producer();
         var empty = await EvidenceProducerIdentityBuilder.BuildAsync(Request(repository.Root, producer), CancellationToken.None);
@@ -158,7 +158,7 @@ public sealed class EvidenceIdentityInputValidationCoverageTests
     [Fact]
     public async Task MissingTrackedInputAncestorIsExcludedFromInventoryAndCannotProduceIdentity()
     {
-        using var repository = await EvidenceIdentityCoverageTests.TestRepository.CreateAsync();
+        using var repository = await EvidenceTestRepository.CreateAsync();
         await repository.WriteAsync("src/nested/input.txt", "tracked input");
         await repository.CommitAsync();
         Directory.Delete(TestPathUtils.PathUnder(repository.Root, "src"), recursive: true);

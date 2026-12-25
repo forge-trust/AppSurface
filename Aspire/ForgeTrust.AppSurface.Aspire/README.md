@@ -218,6 +218,10 @@ Override it only when a profile intentionally passes known AppHost arguments int
 
 For example, `aspire run --apphost examples/aspire-apphost/AspireAppHostExample.csproj -- local` selects the `local` AppSurface profile. It is not a deployment command and does not make arbitrary Aspire deployment arguments pass through the profile.
 
+The [typed testing factories](../ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests)
+disable automatic JSON reload by default in both the activation host and the Aspire graph. A reload
+setting in `PassThroughArgs` controls the graph alone. Ordinary AppHost startup retains the framework defaults.
+
 ## Native Deployment Pipeline
 
 Deployment AppHosts must preserve Aspire's original arguments. Call `DistributedApplication.CreateBuilder(args)` directly; do not route `aspire publish` or `aspire do` through the local `AspireProfile`/CliFx command path.

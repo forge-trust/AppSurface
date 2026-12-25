@@ -1,5 +1,10 @@
 # Packed typed readiness consumer
 
+The [health server](Program.cs.fixture) runs from the isolated consumer without repository helpers.
+It serves a fixed response and disables automatic JSON reload at builder creation when neither
+`DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE` nor `ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE` is set.
+An explicit invocation choice reaches the web builder unchanged. This fallback applies only to the health server.
+
 This prepared .NET 10 Aspire AppHost project restores the locally packed `ForgeTrust.AppSurface.Aspire.Testing` package with Aspire 13.6.5, builds a public AppHost marker/module/profile, and runs the complete `AppSurfaceAspireTestFixture.StartAsync` call from that package. The profile adds a local executable resource that serves `/healthz`; Aspire's native DCP starts and health-checks that process before the fixture returns the named HTTP endpoint.
 
 Aspire versions before 13.6.5 are affected by [GHSA-f7vh-h5g3-7jrh](https://github.com/advisories/GHSA-f7vh-h5g3-7jrh), so this consumer uses the coordinated patched minimum. No later stable runtime is covered by a separate proof. The fixture remains bound to the Skoolit source snapshot `a589f164ef3346d4ecf8bf39b8a73ec71ea1cb1e`; this README describes the prepared consumer contract, while an actual run is evidenced by the script's transactional completion sentinel below.

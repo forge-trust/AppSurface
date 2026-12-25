@@ -66,7 +66,7 @@ public sealed class DurableExternalActivationDocumentationTests
                     ["AppSurfaceDocs:Harvest:InitialRequestWaitBudgetMilliseconds"] = "0",
                 }));
             builder.ConfigureWebHost(web => web.UseUrls("http://127.0.0.1:0"));
-            using var host = builder.Build();
+            using var host = builder.WithTestWebConfigurationDefaults().Build();
             using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             await host.StartAsync(startup.Token);
             try

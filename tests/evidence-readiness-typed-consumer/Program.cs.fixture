@@ -8,6 +8,7 @@ using ForgeTrust.AppSurface.Evidence.Readiness;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -111,7 +112,13 @@ public static class Program
 
     private static async Task<int> RunHealthServerAsync()
     {
-        var builder = WebApplication.CreateBuilder();
+        // The health server has no host arguments and must run without a checkout-only helper.
+        var environment = new EnvironmentVariablesConfigurationProvider();
+        environment.Load();
+        string[] hostArgs = environment.TryGet("DOTNET_hostBuilder:reloadConfigOnChange", out _)
+            || environment.TryGet("ASPNETCORE_hostBuilder:reloadConfigOnChange", out _)
+            ? [] : ["--hostBuilder:reloadConfigOnChange=false"];
+        var builder = WebApplication.CreateBuilder(hostArgs);
         var port = Environment.GetEnvironmentVariable("PORT")
             ?? throw new InvalidOperationException("Aspire did not supply the health-server PORT.");
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");

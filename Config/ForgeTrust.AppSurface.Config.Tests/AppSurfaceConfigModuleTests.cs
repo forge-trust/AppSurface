@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text.Json;
 using FakeItEasy;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -142,6 +143,7 @@ public class AppSurfaceConfigModuleTests
     {
         var probe = new WrapperConstructionProbe();
         using var host = Host.CreateDefaultBuilder()
+            .WithTestConfigurationDefaults()
             .ConfigureServices(services =>
             {
                 var context = new StartupContext([], new TestHostModule())
@@ -208,6 +210,7 @@ public class AppSurfaceConfigModuleTests
     {
         var traversed = false;
         using var host = Host.CreateDefaultBuilder()
+            .WithTestConfigurationDefaults()
             .ConfigureServices(services =>
             {
                 var context = new StartupContext([], new TestHostModule());
@@ -242,6 +245,7 @@ public class AppSurfaceConfigModuleTests
     public async Task Startup_AcceptsLateOptionsWithOneRegistryAndNoCircularDependencies()
     {
         using var host = Host.CreateDefaultBuilder()
+            .WithTestConfigurationDefaults()
             .ConfigureServices(services =>
             {
                 services.AddConfigAuditKey<string>("Manual.Value");

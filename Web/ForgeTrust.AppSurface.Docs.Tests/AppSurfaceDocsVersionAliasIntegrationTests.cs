@@ -565,7 +565,7 @@ public sealed class AppSurfaceDocsVersionAliasIntegrationTests : IDisposable
         Action<AuthorizationOptions>? authorization = null, string? staticRoot = null, string? secondCatalog = null,
         bool hookOnOtherBuilder = false, AliasDiagnosticLoggerProvider? diagnostics = null)
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = "Development",
             ApplicationName = typeof(AppSurfaceDocsWebModule).Assembly.FullName,

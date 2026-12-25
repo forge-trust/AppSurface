@@ -137,7 +137,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             ["Broken:Routing:DocsRootPath"] = "/broken/docs"
         }).Build();
 
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             ContentRootPath = _root,
             EnvironmentName = Environments.Development
@@ -261,7 +261,7 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
         Directory.CreateDirectory(HandoffDirectory);
         var destination = TestPathUtils.PathUnder(HandoffDirectory, "handoff.json");
         var configuration = CreateConfiguration(mode, destination);
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateSlimBuilder(new WebApplicationOptions
         {
             ContentRootPath = _root,
             EnvironmentName = Environments.Development

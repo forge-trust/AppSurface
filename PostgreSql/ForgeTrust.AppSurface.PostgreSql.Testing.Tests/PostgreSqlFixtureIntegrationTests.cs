@@ -457,7 +457,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
                         templateConnectionString,
                         "SELECT current_database();");
                     templateDatabaseNames.Add(databaseName);
-                    await SetDatabaseTemplateFlagAsync(connectionString, databaseName, true);
+                    await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connectionString, databaseName, true);
                     throw initializationError;
                 },
                 static (_, _) => Task.CompletedTask));
@@ -477,7 +477,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
             Assert.NotNull(failedOutcome.Failure);
             Assert.True(await PostgreSqlTestServer.DatabaseExistsAsync(connectionString, databaseName));
 
-            await SetDatabaseTemplateFlagAsync(connectionString, databaseName, false);
+            await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connectionString, databaseName, false);
             var retry = await fixture.CleanupAllAsync();
 
             Assert.Equal(1, retry.RegisteredTemplateCount);
@@ -513,7 +513,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
             {
                 if (await PostgreSqlTestServer.DatabaseExistsAsync(connectionString, databaseName))
                 {
-                    await SetDatabaseTemplateFlagAsync(connectionString, databaseName, false);
+                    await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connectionString, databaseName, false);
                 }
             }
 
@@ -792,7 +792,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
         async Task BlockDropAsync(string database, CancellationToken token)
         {
             caseName = new NpgsqlConnectionStringBuilder(database).Database!;
-            await SetDatabaseTemplateFlagAsync(connection, caseName, true);
+            await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, caseName, true);
             throw actionError;
         }
 
@@ -823,7 +823,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
                 Assert.Equal(caseName, Assert.Single(blocked.Result.FreshDatabaseOutcomes).DatabaseName);
             }
 
-            await SetDatabaseTemplateFlagAsync(connection, caseName!, false);
+            await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, caseName!, false);
             var retry = await fixture.CleanupAllAsync();
             Assert.Equal(useTemplate ? 1 : 0, retry.RemovedTemplateCount);
             Assert.False(await PostgreSqlTestServer.DatabaseExistsAsync(connection, caseName!));
@@ -839,41 +839,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
         {
             if (caseName != null && await PostgreSqlTestServer.DatabaseExistsAsync(connection, caseName))
             {
-                await SetDatabaseTemplateFlagAsync(connection, caseName, false);
-            }
-
-            await fixture.CleanupAllAsync();
-        }
-    }
-
-    [SkippableFact]
-    public async Task ProcessExit_PreservesFailedFreshDropForTheNextCleanupAttempt()
-    {
-        var connection = await PostgreSqlTestServer.GetRequiredConnectionStringAsync();
-        var fixture = new PostgreSqlFixture();
-        string? protectedDatabase = null;
-        try
-        {
-            var failure = await Assert.ThrowsAsync<PostgreSqlDatabaseCleanupException>(() =>
-                fixture.RunFreshAsync(connection, "exit_retry", async (database, _) =>
-                {
-                    protectedDatabase = new NpgsqlConnectionStringBuilder(database).Database!;
-                    await SetDatabaseTemplateFlagAsync(connection, protectedDatabase, true);
-                }));
-            Assert.Equal(protectedDatabase, failure.Database.Name);
-            fixture.OnProcessExit(null, EventArgs.Empty);
-            Assert.True(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
-
-            await SetDatabaseTemplateFlagAsync(connection, failure.Database.Name, false);
-            fixture.OnProcessExit(null, EventArgs.Empty);
-            Assert.False(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
-            Assert.Empty((await fixture.CleanupAllAsync()).FreshDatabaseOutcomes);
-        }
-        finally
-        {
-            if (protectedDatabase is not null && await PostgreSqlTestServer.DatabaseExistsAsync(connection, protectedDatabase))
-            {
-                await SetDatabaseTemplateFlagAsync(connection, protectedDatabase, false);
+                await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, caseName, false);
             }
 
             await fixture.CleanupAllAsync();
@@ -888,7 +854,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
         var error = await Assert.ThrowsAsync<PostgreSqlDatabaseCleanupException>(() => PostgreSqlDatabaseLease.CreateAsync(
             connection, "rollback", async (name, _) =>
             {
-                await SetDatabaseTemplateFlagAsync(connection, name, true);
+                await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, name, true);
                 cancel.Cancel();
             }, cancel.Token));
 
@@ -902,7 +868,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
         }
         finally
         {
-            await SetDatabaseTemplateFlagAsync(connection, error.Database.Name, false);
+            await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, error.Database.Name, false);
             await error.Database.DisposeAsync();
         }
 
@@ -957,9 +923,9 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
                 fixture.RunFreshAsync(connection, "fresh_retry", async (database, _) =>
                 {
                     fresh = new NpgsqlConnectionStringBuilder(database).Database!;
-                    await SetDatabaseTemplateFlagAsync(connection, fresh, true);
+                    await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, fresh, true);
                 }));
-            await SetDatabaseTemplateFlagAsync(connection, protectedDrop.Database.Name, false);
+            await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, protectedDrop.Database.Name, false);
 
             template = fixture.RunFromTemplateAsync(connection, "busy_case", "busy_template", async (_, token) =>
             {
@@ -981,7 +947,7 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
             release.TrySetResult();
             if (fresh is not null && await PostgreSqlTestServer.DatabaseExistsAsync(connection, fresh))
             {
-                await SetDatabaseTemplateFlagAsync(connection, fresh, false);
+                await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, fresh, false);
             }
 
             try
@@ -999,20 +965,6 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
                 await fixture.CleanupAllAsync();
             }
         }
-    }
-
-    private static async Task SetDatabaseTemplateFlagAsync(string connectionString, string databaseName, bool isTemplate)
-    {
-        var maintenanceConnectionString = PostgreSqlTestServer.NonPooledSettings(connectionString, "postgres").ConnectionString;
-
-        await using var connection = new NpgsqlConnection(maintenanceConnectionString);
-        await connection.OpenAsync();
-        using var builder = new NpgsqlCommandBuilder();
-        var quotedDatabaseName = builder.QuoteIdentifier(databaseName);
-        await using var command = new NpgsqlCommand(
-            $"ALTER DATABASE {quotedDatabaseName} WITH IS_TEMPLATE {isTemplate};",
-            connection);
-        await command.ExecuteNonQueryAsync();
     }
 
     private static async Task<int> WaitForBlockedCreateAsync(

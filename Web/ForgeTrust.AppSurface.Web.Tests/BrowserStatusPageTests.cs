@@ -4,9 +4,6 @@ using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Web.Tests.SharedErrorPagesFixture;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Abstractions;
@@ -586,7 +583,7 @@ public sealed class BrowserStatusPageTests
         return httpContext;
     }
 
-    private static async Task<RunningAppHandle> StartHostAsync<TModule>(
+    private static Task<LoopbackWebApp> StartHostAsync<TModule>(
         TModule module,
         Action<WebOptions> configureOptions,
         System.Reflection.Assembly? entryPointAssembly = null)
@@ -601,21 +598,7 @@ public sealed class BrowserStatusPageTests
             context.OverrideEntryPointAssembly = entryPointAssembly;
         }
 
-        var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
-
-        var host = builder.Build();
-        await host.StartAsync();
-
-        var addresses = host.Services
-            .GetRequiredService<IServer>()
-            .Features
-            .Get<IServerAddressesFeature>()
-            ?.Addresses
-            ?? [];
-
-        var baseUrl = Assert.Single(addresses);
-        return new RunningAppHandle(host, baseUrl);
+        return LoopbackWebApp.StartAsync(startup, context);
     }
 
     private static BrowserStatusPageRenderer CreateRenderer(
@@ -752,32 +735,6 @@ public sealed class BrowserStatusPageTests
         public override void RegisterDependentModules(ModuleDependencyBuilder builder)
         {
             builder.AddModule<SharedErrorPagesFixtureModule>();
-        }
-    }
-
-    private sealed class RunningAppHandle : IAsyncDisposable
-    {
-        public RunningAppHandle(IHost host, string baseUrl)
-        {
-            Host = host;
-            BaseUrl = baseUrl;
-            Client = new HttpClient
-            {
-                BaseAddress = new Uri(baseUrl)
-            };
-        }
-
-        public IHost Host { get; }
-
-        public string BaseUrl { get; }
-
-        public HttpClient Client { get; }
-
-        public async ValueTask DisposeAsync()
-        {
-            Client.Dispose();
-            await Host.StopAsync();
-            Host.Dispose();
         }
     }
 

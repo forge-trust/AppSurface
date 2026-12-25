@@ -311,7 +311,7 @@ public sealed class AppSurfaceDocsStandaloneStatusPageTests
             builder.ConfigureServices(services => services.AddSingleton<IStartupFilter>(new PathBaseStartupFilter(pathBase)));
         }
 
-        var host = builder.Build();
+        var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         var server = host.Services.GetRequiredService<IServer>();

@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Core;
 using static ForgeTrust.AppSurface.Evidence.Validation.PathPolicyCompilerPaths;
 using static ForgeTrust.AppSurface.Evidence.Validation.PathPolicyProjectGraph;
 
@@ -8,6 +9,12 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <param name="TargetFramework">SDK inner build, compared ordinally.</param>
 internal readonly record struct ProjectCaptureKey(string ProjectPath, string TargetFramework)
 {
+    /// <summary>Shared filename stem for the compiler response, analyzer log and generator output in one capture.</summary>
+    internal string ArtifactStem => Hash(ProjectPath + "|" + TargetFramework);
+
+    /// <summary>Locates this build's compiler response in the run-owned solution or batch directory.</summary>
+    internal string CaptureFile(string directory) => PathUtils.PathUnder(directory, ArtifactStem + ".json");
+
     public bool Equals(ProjectCaptureKey other) =>
         PathComparer.Equals(ProjectPath, other.ProjectPath) && TargetFramework == other.TargetFramework;
 

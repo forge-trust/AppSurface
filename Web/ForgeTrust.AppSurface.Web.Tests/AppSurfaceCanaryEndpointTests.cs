@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.AppSurface.Web.Tests.CanaryConsumerFixture;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
@@ -176,7 +177,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public void MapAppSurfaceCanaries_FallbackResolvesAuthorizationInsideScope()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Host.UseDefaultServiceProvider(options => options.ValidateScopes = true);
         ConfigureAuthorization(builder.Services);
         builder.Services.AddScoped<IAuthorizationHandler, ScopedAuthorizationHandler>();
@@ -704,7 +705,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public void MapAppSurfaceCanaries_RejectsDuplicateNamesWhenRegistryIsBuilt()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         ConfigureAuthorization(builder.Services);
         builder.Services.AddSingleton(new EvaluationState(AppSurfaceCanaryStatus.Pass));
         builder.Services.AddAppSurfaceCanary<TestEvaluator>(Name);
@@ -822,7 +823,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public async Task Endpoint_PreservesDynamicAuthorizationPolicyProviders()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureAuthorization(builder.Services, registerPolicy: false);
         builder.Services.AddSingleton<IAuthorizationPolicyProvider, DynamicPolicyProvider>();
@@ -1077,7 +1078,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     public async Task Endpoint_MissingHostEnvironmentNormalizesToUnknownAtMapping()
     {
         using var loggerProvider = new RecordingLoggerProvider();
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Logging.ClearProviders();
         builder.Logging.AddProvider(loggerProvider);
         ConfigureAuthorization(builder.Services);
@@ -1132,7 +1133,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     public async Task Endpoint_SnapshotsResponseAndSnapshotOptionsAfterMappingCallback()
     {
         AppSurfaceCanaryEndpointOptions? captured = null;
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureAuthorization(builder.Services);
         var state = new EvaluationState(AppSurfaceCanaryStatus.Pending);
@@ -1429,7 +1430,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     public async Task Endpoint_DoesNotMisclassifyResponseWriteFailureAsEvaluationFailure()
     {
         using var loggerProvider = new RecordingLoggerProvider();
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Logging.ClearProviders();
         builder.Logging.AddProvider(loggerProvider);
         ConfigureAuthorization(builder.Services);
@@ -1458,7 +1459,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public async Task Endpoint_FailsClosedWithoutSelectedEndpointOrRouteName()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         ConfigureAuthorization(builder.Services);
         var state = new EvaluationState(AppSurfaceCanaryStatus.Pass);
         builder.Services.AddSingleton(state);
@@ -1485,7 +1486,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public async Task SnapshotEndpoint_FailsClosedWhenEndpointProtectionMetadataIsTampered()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         ConfigureAuthorization(builder.Services);
         var state = new EvaluationState(AppSurfaceCanaryStatus.Pass);
         builder.Services.AddSingleton(state);
@@ -1903,7 +1904,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [InlineData("/_appsurface/canaries/{other:int}")]
     public async Task StartupValidator_RejectsReservedNamespaceConflicts(string conflictRoute)
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureAuthorization(builder.Services);
         builder.Services.AddSingleton(new EvaluationState(AppSurfaceCanaryStatus.Pass));
@@ -1933,7 +1934,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public void MapAppSurfaceCanaries_RejectsRouteGroupRelocation()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         ConfigureAuthorization(builder.Services);
         builder.Services.AddSingleton(new EvaluationState(AppSurfaceCanaryStatus.Pass));
         builder.Services.AddAppSurfaceCanary<TestEvaluator>(Name);
@@ -1950,7 +1951,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public void StartupValidator_RejectsRelocatedMarkedRouteDefensively()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         using var app = builder.Build();
         app.MapGet("/ops/_appsurface/canaries/{name}", () => "relocated")
             .WithMetadata(AppSurfaceCanaryRouteMetadata.Instance);
@@ -1967,7 +1968,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public void StartupValidator_RequiresExactlyOneSnapshotAndOneDetailRoute()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         using var app = builder.Build();
         app.MapGet(AppSurfaceCanaryEndpointDefaults.SnapshotRoutePattern, () => "snapshot")
             .WithMetadata(AppSurfaceCanaryRouteMetadata.Instance);
@@ -1987,7 +1988,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [InlineData(false)]
     public void StartupValidator_RejectsDuplicateMarkedFixedRoutes(bool duplicateSnapshot)
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         using var app = builder.Build();
         app.MapGet(AppSurfaceCanaryEndpointDefaults.SnapshotRoutePattern, () => "snapshot")
             .WithMetadata(AppSurfaceCanaryRouteMetadata.Instance);
@@ -2035,7 +2036,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public async Task StartupValidator_RejectsConflictMappedBeforeCanaryRoute()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureAuthorization(builder.Services);
         builder.Services.AddSingleton(new EvaluationState(AppSurfaceCanaryStatus.Pass));
@@ -2052,7 +2053,7 @@ public sealed class AppSurfaceCanaryEndpointTests
     [Fact]
     public async Task StartupValidator_RejectsControllerRouteInReservedNamespace()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureAuthorization(builder.Services);
         builder.Services.AddControllers().AddApplicationPart(typeof(CanaryConflictController).Assembly);
@@ -2094,6 +2095,7 @@ public sealed class AppSurfaceCanaryEndpointTests
                     });
                 });
             })
+            .WithTestWebConfigurationDefaults()
             .Build();
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
@@ -2103,7 +2105,7 @@ public sealed class AppSurfaceCanaryEndpointTests
 
     private static WebApplication BuildUnstartedApp(bool addCanary, bool addAuthorization)
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         if (addAuthorization)
         {
             ConfigureAuthorization(builder.Services);
@@ -2156,7 +2158,7 @@ public sealed class AppSurfaceCanaryEndpointTests
         Action<AppSurfaceCanaryEndpointOptions>? configureEndpoint = null,
         AppSurfaceCanaryStatus status = AppSurfaceCanaryStatus.Pass)
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         if (applicationName is not null || environmentName is not null)
         {
@@ -2281,7 +2283,7 @@ public sealed class AppSurfaceCanaryEndpointTests
         string allowedDetailKey)
         where TEvaluator : class, IAppSurfaceCanaryEvaluator
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureAuthorization(builder.Services);
         builder.Services.AddSingleton(scenario);
@@ -2318,6 +2320,7 @@ public sealed class AppSurfaceCanaryEndpointTests
                     app.UseEndpoints(endpoints => endpoints.MapAppSurfaceCanaries(PolicyName));
                 });
             })
+            .WithTestWebConfigurationDefaults()
             .Build();
 
         await host.StartAsync();

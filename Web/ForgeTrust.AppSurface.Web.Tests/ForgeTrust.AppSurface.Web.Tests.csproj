@@ -33,6 +33,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../tests/Shared/TestWebApplicationFactory.cs" Link="TestWebApplicationFactory.cs" />
+    <ProjectReference Include="../../tests/ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
     <ProjectReference Include="../../Config/ForgeTrust.AppSurface.Config/ForgeTrust.AppSurface.Config.csproj" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Web/ForgeTrust.AppSurface.Web.csproj" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Web.Tests.CanaryConsumerFixture/ForgeTrust.AppSurface.Web.Tests.CanaryConsumerFixture.csproj" />

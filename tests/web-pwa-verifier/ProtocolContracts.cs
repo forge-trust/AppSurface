@@ -292,9 +292,16 @@ internal static class ProtocolContracts
         await File.WriteAllTextAsync(Path.Combine(exampleDirectory, "Program.cs"), """
             using Microsoft.AspNetCore.Builder;
             using Microsoft.AspNetCore.Hosting;
+            using Microsoft.Extensions.Configuration.EnvironmentVariables;
             var portIndex = Array.IndexOf(args, "--port");
             var port = int.Parse(args[portIndex + 1], System.Globalization.CultureInfo.InvariantCulture);
-            var app = WebApplication.CreateBuilder(Array.Empty<string>()).Build();
+            // This isolated sample has no host arguments. Leave either normalized web invocation key intact.
+            var environment = new EnvironmentVariablesConfigurationProvider();
+            environment.Load();
+            string[] hostArgs = environment.TryGet("DOTNET_hostBuilder:reloadConfigOnChange", out _)
+                || environment.TryGet("ASPNETCORE_hostBuilder:reloadConfigOnChange", out _)
+                ? [] : ["--hostBuilder:reloadConfigOnChange=false"];
+            var app = WebApplication.CreateBuilder(hostArgs).Build();
             app.Urls.Add($"http://127.0.0.1:{port}");
             app.MapGet("/_appsurface/verify/instance", () => Results.Text(File.Exists("substitute-identity")
                 ? File.ReadAllText("substitute-identity") : Environment.GetEnvironmentVariable("APPSURFACE_PWA_VERIFY_INSTANCE")!));

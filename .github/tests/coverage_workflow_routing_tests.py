@@ -701,6 +701,116 @@ class NativeAttestationTests(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
 
 
+class PathPolicyWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        cls.check = workflow_step_script(workflow, "Check pull request path policy")
+        cls.verdict = workflow_step_script(workflow, "Verify pull request path policy verdict")
+        cls.collect = workflow_step_script(workflow, "Collect solution coverage")
+
+    def test_verdict_requires_a_successful_check_for_the_exact_head(self) -> None:
+        head = "a" * 40
+        for outcome, commit, expected_head, succeeds in (
+            ("success", head, head, True),
+            ("failure", head, head, False),
+            ("skipped", head, head, False),
+            ("cancelled", head, head, False),
+            ("", head, head, False),
+            ("success", "", head, False),
+            ("success", "b" * 40, head, False),
+            ("success", "", "", False),
+            ("success", "HEAD", "HEAD", False),
+        ):
+            with self.subTest(outcome=outcome, commit=commit, head=expected_head):
+                env = dict(os.environ, PATH_POLICY_OUTCOME=outcome, PATH_POLICY_COMMIT=commit,
+                           PR_HEAD_COMMIT=expected_head)
+                result = subprocess.run(["bash", "-c", self.verdict], env=env, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                if outcome in ("", "skipped"):
+                    self.assertIn("coverage-collection prerequisites", result.stderr)
+                elif outcome != "success":
+                    self.assertIn("Check pull request path policy", result.stderr)
+                elif not succeeds:
+                    self.assertIn("verified commit", result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
+
+    def run_check(self, dotnet_status: str, git_status: str = "0") -> tuple[subprocess.CompletedProcess[str], list[str], str]:
+        with tempfile.TemporaryDirectory(prefix="path policy ") as temporary:
+            root = Path(temporary)
+            dotnet = root / "dotnet"
+            dotnet.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$FIXTURE_ARGS"\nexit "$FIXTURE_DOTNET_STATUS"\n',
+                encoding="utf-8",
+            )
+            dotnet.chmod(0o700)
+            git = root / "git"
+            git.write_text('#!/bin/sh\n[ "$1" = rev-parse ] && [ "$2" = HEAD ] || exit 2\n'
+                           '[ "$FIXTURE_GIT_STATUS" = 0 ] || exit "$FIXTURE_GIT_STATUS"\n'
+                           'printf "%s\\n" "$FIXTURE_HEAD"\n', encoding="utf-8")
+            git.chmod(0o700)
+            args = root / "args"
+            output = root / "output"
+            env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                       GITHUB_WORKSPACE=str(root), GITHUB_EVENT_PATH=str(root / "event.json"),
+                       GITHUB_OUTPUT=str(output), VALIDATOR_DLL=str(root / "validator.dll"),
+                       FIXTURE_ARGS=str(args), FIXTURE_DOTNET_STATUS=dotnet_status,
+                       FIXTURE_GIT_STATUS=git_status, FIXTURE_HEAD="a" * 40)
+            result = subprocess.run(["bash", "-c", self.check], env=env, text=True,
+                                    capture_output=True, timeout=30)
+            recorded = args.read_text(encoding="utf-8").splitlines()
+            published = output.read_text(encoding="utf-8") if output.exists() else ""
+            return result, recorded, published
+
+    def test_check_publishes_commit_only_after_the_single_build_succeeds(self) -> None:
+        result, args, output = self.run_check("0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root = Path(args[0]).parent
+        self.assertEqual(args, [str(root / "validator.dll"), "path-policy", "--repository", str(root),
+                                "--event-file", str(root / "event.json"), "--event-name", "pull_request",
+                                "--build-solution"])
+        self.assertEqual(output, f"commit={'a' * 40}\n")
+        self.assertIn("wall duration", result.stdout)
+        for dotnet_status, git_status in (("1", "0"), ("2", "0"), ("0", "1")):
+            with self.subTest(dotnet_status=dotnet_status, git_status=git_status):
+                result, _, output = self.run_check(dotnet_status, git_status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+
+    def test_collection_reuses_the_release_build_only_for_pull_requests(self) -> None:
+        for event, commit, succeeds, reuse in (
+            ("pull_request", "a" * 40, True, True),
+            ("pull_request", "", False, False),
+            ("push", "", True, False),
+            ("workflow_dispatch", "a" * 40, True, False),
+        ):
+            with self.subTest(event=event, commit=commit), tempfile.TemporaryDirectory(prefix="collection ") as temporary:
+                root = Path(temporary)
+                dotnet = root / "dotnet"
+                dotnet.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FIXTURE_ARGS"\n', encoding="utf-8")
+                dotnet.chmod(0o700)
+                args = root / "args"
+                env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                           RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(root), GITHUB_EVENT_NAME=event,
+                           VALIDATOR_DLL=str(root / "validator.dll"), COVERAGE_CLI_PATH=str(root / "appsurface"),
+                           COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME, COVERAGE_RUN_ATTEMPT="1",
+                           COVERAGE_CLI_CANDIDATE_FEED_NAME="coverage-candidate-feed",
+                           COVERAGE_CLI_CANDIDATE_VERSION="1.0.0-ci.1",
+                           COVERAGE_INCLUDE_KEYCLOAK="false", BUILT_RELEASE_COMMIT=commit, FIXTURE_ARGS=str(args))
+                result = subprocess.run(["bash", "-c", self.collect], env=env, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                recorded = args.read_text(encoding="utf-8").splitlines() if args.exists() else []
+                self.assertEqual("--built-release-commit" in recorded, reuse)
+                if reuse:
+                    self.assertEqual(recorded[recorded.index("--built-release-commit") + 1], commit)
+                if not succeeds:
+                    self.assertIn("Pull request coverage requires the successful path-policy Release build", result.stderr)
+                    self.assertEqual(recorded, [])
+
+
 class CoverageGateVerdictTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

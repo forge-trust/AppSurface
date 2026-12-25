@@ -149,6 +149,9 @@
           "CliWrap": "[3.12.0, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "CliWrap": {
         "type": "CentralTransitive",
         "requested": "[3.12.0, )",

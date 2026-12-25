@@ -46,8 +46,12 @@ public sealed partial class AuthWebRazorWireProofFixture : IAsyncLifetime
     public string RepositoryRoot { get; private set; } = string.Empty;
 
     /// <summary>
-    /// Starts the sample app and waits until the root proof console responds successfully.
+    /// Starts the sample app built by the test project's project reference and waits for the proof console.
     /// </summary>
+    /// <remarks>
+    /// Use the test configuration's existing output. A nested build would inherit test-only environment
+    /// settings and could rewrite the static web assets manifest during the coverage run.
+    /// </remarks>
     public async Task InitializeAsync()
     {
         RepositoryRoot = FindRepositoryRoot(AppContext.BaseDirectory);
@@ -62,7 +66,7 @@ public sealed partial class AuthWebRazorWireProofFixture : IAsyncLifetime
         }
 
         var appProcess = CliWrapProcessLease.Start(Cli.Wrap("dotnet")
-            .WithArguments(["run", "--project", projectPath, "--no-launch-profile", "--configuration", ResolveCurrentConfiguration()])
+            .WithArguments(["run", "--project", projectPath, "--no-build", "--no-launch-profile", "--configuration", ResolveCurrentConfiguration()])
             .WithWorkingDirectory(RepositoryRoot)
             .WithEnvironmentVariables(new Dictionary<string, string?>
             {

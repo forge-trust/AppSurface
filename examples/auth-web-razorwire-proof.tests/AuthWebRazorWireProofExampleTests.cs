@@ -1,9 +1,16 @@
 using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Auth;
 using ForgeTrust.AppSurface.Auth.Testing;
+using ForgeTrust.AppSurface.Testing;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AuthWebRazorWireProofExample.Tests;
 
@@ -94,7 +101,7 @@ public sealed class AuthWebRazorWireProofExampleTests
     [Fact]
     public async Task WebApplicationFactoryProof_DefaultTestAuthConfigurationAllowsAnonymousProof()
     {
-        await using var baseFactory = new WebApplicationFactory<Program>();
+        await using var baseFactory = new TestWebApplicationFactory<Program>();
         await using var factory = baseFactory.WithAppSurfaceTestAuth();
         using var client = factory.CreateClient();
 
@@ -111,7 +118,7 @@ public sealed class AuthWebRazorWireProofExampleTests
     [Fact]
     public async Task WebApplicationFactoryProof_PersonaClientRequiresAuthTestingRegistration()
     {
-        await using var factory = new WebApplicationFactory<Program>();
+        await using var factory = new TestWebApplicationFactory<Program>();
 
         var error = Assert.Throws<InvalidOperationException>(() => factory.CreateAppSurfaceClient("operator"));
 
@@ -349,7 +356,7 @@ public sealed class AuthWebRazorWireProofExampleTests
 
     private static async Task WithAuthTestingFactoryAsync(Func<WebApplicationFactory<Program>, Task> action)
     {
-        await using var baseFactory = new WebApplicationFactory<Program>();
+        await using var baseFactory = new TestWebApplicationFactory<Program>();
         await using var factory = baseFactory.WithAppSurfaceTestAuth(options =>
         {
             options.SubjectClaimType = "sub";
@@ -358,5 +365,80 @@ public sealed class AuthWebRazorWireProofExampleTests
         });
 
         await action(factory);
+    }
+}
+
+/// <summary>Checks configuration behavior through the sample's factory and its auth clone.</summary>
+public sealed class WebApplicationFactoryReloadTests
+{
+    /// <summary>Checks the real default JSON providers through the factory and its auth clone.</summary>
+    /// <param name="hostChoice">An explicit factory setting, or null to use the invocation or test default.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreservesReloadChoiceBeforeLoadingJson(bool? hostChoice)
+    {
+        using var invocation = new ConfigurationManager();
+        invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
+        var value = invocation[TestWebApplicationFactory<Program>.ReloadKey];
+        var expected = hostChoice ?? (value is not null && bool.Parse(value));
+
+        await AssertReloadChoiceAsync(hostChoice, expected);
+    }
+
+    /// <summary>Checks web-only environment precedence in a child without changing the test process environment.</summary>
+    [Fact]
+    public async Task WebOnlyInvocationPreservesReloadAndHonorsFactoryOverride()
+    {
+        var environment = TestHostDefaults.ChildEnvironment(dotNet: null, web: "true");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var child = await Cli.Wrap(TestDotnetHost.ResolveExisting())
+            .WithArguments([TestPathUtils.PathUnder(AppContext.BaseDirectory, "AuthWebRazorWireProofExample.Tests.dll")])
+            .WithEnvironmentVariables(environment)
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(deadline.Token);
+
+        Assert.True(child.ExitCode == 0, $"Exit {child.ExitCode}\n{child.StandardOutput}\n{child.StandardError}");
+        Assert.Contains(WebApplicationFactoryReloadTestProcess.SuccessMarker, child.StandardOutput);
+    }
+
+    /// <summary>Checks a factory and its auth clone against an explicit expected reload choice.</summary>
+    internal static async Task AssertReloadChoiceAsync(bool? hostChoice, bool expected)
+    {
+        var root = Directory.CreateTempSubdirectory("appsurface-998-factory-");
+        try
+        {
+            await File.WriteAllTextAsync(
+                TestPathUtils.PathUnder(root.FullName, "appsettings.json"),
+                """{"TestProof":{"Value":"from file"}}""");
+
+            await using var baseFactory = new TestWebApplicationFactory<Program>();
+            await using var configuredFactory = baseFactory.WithWebHostBuilder(builder =>
+            {
+                builder.UseContentRoot(root.FullName);
+                if (hostChoice is { } choice)
+                {
+                    builder.UseSetting(TestWebApplicationFactory<Program>.ReloadKey, choice ? "true" : "false");
+                }
+            });
+            await using var authFactory = configuredFactory.WithAppSurfaceTestAuth();
+
+            var configuration = Assert.IsAssignableFrom<IConfigurationRoot>(
+                authFactory.Services.GetRequiredService<IConfiguration>());
+            Assert.Equal("from file", configuration["TestProof:Value"]);
+
+            var defaultJson = configuration.Providers.OfType<JsonConfigurationProvider>()
+                .Where(provider => string.Equals(provider.Source.Path, "appsettings.json", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(provider.Source.Path, "appsettings.Testing.json", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            Assert.NotEmpty(defaultJson);
+            Assert.Contains(defaultJson, provider => string.Equals(provider.Source.Path, "appsettings.json", StringComparison.OrdinalIgnoreCase));
+            Assert.All(defaultJson, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
+        }
+        finally
+        {
+            Directory.Delete(root.FullName, recursive: true);
+        }
     }
 }

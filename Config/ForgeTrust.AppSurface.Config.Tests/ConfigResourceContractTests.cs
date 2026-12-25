@@ -1,3 +1,4 @@
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
@@ -61,6 +62,7 @@ public sealed class ConfigResourceContractTests
     public async Task Limits_ValidateOnStartRejectsInvalidOptions()
     {
         using var host = Host.CreateDefaultBuilder()
+            .WithTestConfigurationDefaults()
             .ConfigureServices(services =>
             {
                 services.AddOptions<ConfigResourceOptions>()

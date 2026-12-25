@@ -1,6 +1,7 @@
 using ForgeTrust.AppSurface.Config;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Core.Defaults;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
@@ -10,6 +11,38 @@ namespace ConfigPackageConsumer;
 /// <summary>Executable public-package proof for metadata inspection and caller-owned policy.</summary>
 internal static class EnvironmentCandidateInspectionProof
 {
+    /// <summary>Observes the inspection host with its normal arguments and with the supplied arguments.</summary>
+    /// <param name="args">The original consumer arguments, supplied to a separate test host.</param>
+    /// <returns>JSON source flags and marker results for both hosts.</returns>
+    /// <remarks>
+    /// Inspection normally creates hosts without arguments. The second host checks command-line precedence
+    /// through the same construction path. Neither host resolves candidate metadata or reads provider values.
+    /// </remarks>
+    internal static object ObserveHostReload(string[] args)
+    {
+        using var defaultHost = CreateObservationHost(null);
+        using var argumentHost = CreateObservationHost(args);
+        return new
+        {
+            normal = ConsumerHostConfiguration.Observe(defaultHost.Services.GetRequiredService<IConfiguration>()),
+            withArguments = ConsumerHostConfiguration.Observe(argumentHost.Services.GetRequiredService<IConfiguration>())
+        };
+
+        static IHost CreateObservationHost(string[]? hostArgs)
+        {
+            var activity = new SourceActivityCounters();
+            var environment = new CountingEnvironmentProvider();
+            var provider = new CountingProvider();
+            var host = CreateHost(environment, activity, provider, _ => { }, out _, hostArgs);
+            if (environment.Reads != 0 || activity.Total != 0 || provider.ResolveCalls != 0)
+            {
+                host.Dispose();
+                throw new InvalidOperationException("candidate-host-construction-performed-source-io");
+            }
+            return host;
+        }
+    }
+
     internal static object Run()
     {
         var activity = new SourceActivityCounters();
@@ -170,30 +203,64 @@ internal static class EnvironmentCandidateInspectionProof
             || invalidOptionsEnvironment.Reads != 0 || invalidOptionsActivity.Total != 0 || invalidOptionsProvider.ResolveCalls != 0)
             throw new InvalidOperationException("candidate-inspection-performed-source-io");
 
-        return new { typed = typed.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
+        return new
+        {
+            typed = typed.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
             unmappedTyped = unmappedTyped.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
             strict = strict.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsLegacyAlias, c.IsExplicitMapping }),
             composition = composition.Candidates.Select(c => new { c.Name, scope = c.Scope.ToString(), c.IsHierarchical }),
-            errors = new { syntax = "config-key-invalid", unencodable = "config-candidate-unencodable",
-                invalidOptions = "config-candidate-options-invalid", originalTypesPreserved = true,
-                nullDtos = "config-candidate-null", nullElements = "config-candidate-null",
-                sixFieldsAndHelpLink = true, safeFixes = true },
+            errors = new
+            {
+                syntax = "config-key-invalid",
+                unencodable = "config-candidate-unencodable",
+                invalidOptions = "config-candidate-options-invalid",
+                originalTypesPreserved = true,
+                nullDtos = "config-candidate-null",
+                nullElements = "config-candidate-null",
+                sixFieldsAndHelpLink = true,
+                safeFixes = true
+            },
             lifecycle = new { lateOptionsMutationIgnored = true, rebuildRequired },
-            callerPolicy = new { fileAllowedWithoutOverride, fileOverrideRejected, fileOrdinalMissesMixedCase,
-                fileIgnoreCaseRejectsMixedCase, approvedProviderConfigured, providerAllowedWithoutOverride,
-                providerOverrideRejected, providerOrdinalMissesMixedCase, providerIgnoreCaseRejectsMixedCase,
-                omittedAncestorMisses, restoredAncestorRejects }, environmentReads = environment.Reads,
-            sourceFactories = activity.ToEvidence(), invalidOptionsEnvironmentReads = invalidOptionsEnvironment.Reads,
-            providerResolveCalls = provider.ResolveCalls, invalidOptionsProviderResolveCalls = invalidOptionsProvider.ResolveCalls,
-            ancestorSourceFactories = ancestorActivity.ToEvidence(), invalidOptionsSourceFactories = invalidOptionsActivity.ToEvidence(),
-            rebuiltSourceFactories = rebuiltActivity.ToEvidence(), rebuiltEnvironmentReads = rebuiltEnvironment.Reads,
-            rebuiltProviderResolveCalls = rebuiltProvider.ResolveCalls };
+            callerPolicy = new
+            {
+                fileAllowedWithoutOverride,
+                fileOverrideRejected,
+                fileOrdinalMissesMixedCase,
+                fileIgnoreCaseRejectsMixedCase,
+                approvedProviderConfigured,
+                providerAllowedWithoutOverride,
+                providerOverrideRejected,
+                providerOrdinalMissesMixedCase,
+                providerIgnoreCaseRejectsMixedCase,
+                omittedAncestorMisses,
+                restoredAncestorRejects
+            },
+            environmentReads = environment.Reads,
+            sourceFactories = activity.ToEvidence(),
+            invalidOptionsEnvironmentReads = invalidOptionsEnvironment.Reads,
+            providerResolveCalls = provider.ResolveCalls,
+            invalidOptionsProviderResolveCalls = invalidOptionsProvider.ResolveCalls,
+            ancestorSourceFactories = ancestorActivity.ToEvidence(),
+            invalidOptionsSourceFactories = invalidOptionsActivity.ToEvidence(),
+            rebuiltSourceFactories = rebuiltActivity.ToEvidence(),
+            rebuiltEnvironmentReads = rebuiltEnvironment.Reads,
+            rebuiltProviderResolveCalls = rebuiltProvider.ResolveCalls
+        };
     }
 
+    /// <summary>Builds an inspection host without resolving the guarded source services.</summary>
+    /// <param name="environment">The counted environment provider.</param>
+    /// <param name="activity">The guarded service activation counters.</param>
+    /// <param name="provider">The approved provider fixture.</param>
+    /// <param name="configure">The options configuration applied before building.</param>
+    /// <param name="approvedProviderRegistered">Whether the approved provider was registered as an instance.</param>
+    /// <param name="args">Optional test arguments. Normal inspection hosts omit them.</param>
+    /// <returns>The built host, owned and disposed by the caller.</returns>
     private static IHost CreateHost(CountingEnvironmentProvider environment, SourceActivityCounters activity,
-        CountingProvider provider, Action<AppSurfaceEnvironmentConfigOptions> configure, out bool approvedProviderRegistered)
+        CountingProvider provider, Action<AppSurfaceEnvironmentConfigOptions> configure, out bool approvedProviderRegistered,
+        string[]? args = null)
     {
-        var builder = Host.CreateApplicationBuilder();
+        var builder = ConsumerHostConfiguration.Create(args);
         builder.Services.AddSingleton<IEnvironmentProvider>(_ => { activity.EnvironmentFactoryCalls++; return environment; });
         builder.Services.Configure(configure);
         var context = new StartupContext([], new NoHostModule(), EnvironmentProvider: environment)

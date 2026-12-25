@@ -21,7 +21,11 @@ internal sealed record TestRunProject(string DeclaredPath, string FullPath, stri
 /// <param name="Failure">The reason the step failed, or <see langword="null"/> on success.</param>
 /// <param name="SubReason">Stable code for a discovery failure or incomplete evaluation output, when applicable.</param>
 /// <param name="Detail">Short operator detail free of child output, such as the host path or a <c>global.json</c> runner.</param>
-internal sealed record TestRunStep(string Phase, IReadOnlyList<string> Command, TestRunReason? Failure = null, string? SubReason = null, string? Detail = null);
+internal sealed record TestRunStep(string Phase, IReadOnlyList<string> Command, TestRunReason? Failure = null, string? SubReason = null, string? Detail = null)
+{
+    /// <summary>Optional redacted console guidance when the generic action for the failure reason is misleading.</summary>
+    internal string? NextAction { get; init; }
+}
 
 /// <summary>The discovered inventory of one project.</summary>
 /// <param name="Step">The discovery step and its failure, if any.</param>
@@ -49,7 +53,7 @@ internal interface ITestRunSource
     /// <summary>Restores the project.</summary>
     Task<TestRunStep> RestoreAsync(TestRunProject project, CancellationToken cancellationToken);
 
-    /// <summary>Builds the project without restoring.</summary>
+    /// <summary>Builds without restoring and checks that the resulting project remains eligible for discovery.</summary>
     Task<TestRunStep> BuildAsync(TestRunProject project, CancellationToken cancellationToken);
 
     /// <summary>Lists the tests the project and filter select.</summary>
@@ -81,6 +85,16 @@ internal interface ITestRunSource
 /// Known limit: identity is the display name. Two different cases that swap one name between the listing and the run
 /// are not detected, and names that print identically are reported as ambiguous by the reconciler.
 /// </para>
+/// <para>
+/// The preview accepts one framework and no project run settings. Ordinary runs capture inherited reload choices when the
+/// source is created, then check them before discovery and execution. With neither prefix set, both commands
+/// append the same test-host default after the VSTest separator. Explicit .NET and web choices are inherited
+/// unchanged. Project inline settings are unsupported because the appended default would replace them.
+/// A changed or conflicting inherited choice stops the launch. Recheck project settings after a successful
+/// build because restore or build can introduce imports that were absent at initial evaluation.
+/// </para>
+/// <para>Protected runs use a fixed worker environment. <see cref="ProtectedTestBuild"/> adds the test-only
+/// default after its observation switches. Controller settings must not reach the worker.</para>
 /// </remarks>
 internal sealed class DotnetCliTestRunSource : ITestRunSource
 {
@@ -103,6 +117,8 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     private readonly string _configuration;
     private readonly bool _lockedMode;
     private readonly string? _expectedFramework;
+    private readonly (string? DotNet, string? AspNetCore)? _inherited;
+    private readonly TestConfigurationReload? _reload;
 
     /// <summary>Creates the source.</summary>
     /// <param name="runner">Child process runner.</param>
@@ -119,6 +135,12 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         _configuration = configuration;
         _lockedMode = lockedMode;
         _expectedFramework = expectedFramework;
+        if (expectedFramework is null)
+        {
+            _inherited = ReadInherited();
+            if (_inherited is { } inherited)
+                _reload = TestConfigurationReload.Resolve(null, inherited.DotNet, inherited.AspNetCore);
+        }
     }
 
     /// <inheritdoc />
@@ -128,7 +150,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         [
             "msbuild", Path.GetFileName(project.FullPath), $"-property:Configuration={_configuration}",
             "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath",
-            "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport", .. BuildServerFlags,
+            "-getProperty:VSTestSetting", "-getProperty:VSTestCLIRunSettings", "-getProperty:TestingPlatformDotnetTestSupport", .. BuildServerFlags,
         ];
         var step = new TestRunStep("evaluate", Command(arguments));
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
@@ -148,12 +170,11 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.ToolchainUnavailable, Detail = $"dotnet host '{_dotnetPath}'" };
         }
 
-        if (result.ExitCode != 0 || ReadProperties(result.StandardOutput) is not { } evaluation)
+        if (result.ExitCode != 0 || !TryReadProperties(result.StandardOutput, out var properties, out var unsupportedSetting, out var matchesFramework))
         {
             return step with { Failure = TestRunReason.BuildFailed, Detail = "the project could not be evaluated" };
         }
 
-        var (properties, usesVsTestSetting, matchesFramework) = evaluation;
         if (properties.DeclaresTargetFrameworks && properties.TargetFrameworks.Count > 1)
         {
             return step with { Failure = TestRunReason.MultiTargetUnsupported, Detail = string.Join(';', properties.TargetFrameworks) };
@@ -164,13 +185,13 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.MultiTargetUnsupported };
         }
 
-        // VSTest reads VSTestSetting first and falls back to RunSettingsFilePath, so either one selects a settings file.
-        if (properties.RunSettingsFilePath is not null || usesVsTestSetting)
+        // Either file property selects a settings file. A project inline property would be replaced by the default after --.
+        if (properties.RunSettingsFilePath is not null || unsupportedSetting is not null)
         {
             return step with
             {
                 Failure = TestRunReason.RunSettingsUnsupported,
-                Detail = usesVsTestSetting ? "VSTestSetting is set" : "RunSettingsFilePath is set",
+                Detail = $"{unsupportedSetting ?? "RunSettingsFilePath"} is set",
             };
         }
 
@@ -180,9 +201,12 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
             return step with { Failure = TestRunReason.UnsupportedRunner, Detail = $"global.json selects '{globalJson.Detail}'" };
         }
 
-        return properties.UsesTestingPlatform
-            ? step with { Failure = TestRunReason.UnsupportedRunner, Detail = "TestingPlatformDotnetTestSupport=true" }
-            : step;
+        if (properties.UsesTestingPlatform)
+        {
+            return step with { Failure = TestRunReason.UnsupportedRunner, Detail = "TestingPlatformDotnetTestSupport=true" };
+        }
+
+        return ReloadIsCurrent() ? step : RefuseReload(step, TestRunReason.BuildFailed);
     }
 
     /// <inheritdoc />
@@ -198,19 +222,30 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     }
 
     /// <inheritdoc />
-    public Task<TestRunStep> BuildAsync(TestRunProject project, CancellationToken cancellationToken) =>
-        RunStepAsync(
+    public async Task<TestRunStep> BuildAsync(TestRunProject project, CancellationToken cancellationToken)
+    {
+        var build = await RunStepAsync(
             project,
             "build",
             ["build", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-restore", .. BuildServerFlags],
             TestRunReason.BuildFailed,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        if (build.Failure is not null) return build;
+
+        var recheck = await EvaluateAsync(project, cancellationToken).ConfigureAwait(false);
+        return recheck.Failure is null ? build : recheck;
+    }
 
     /// <inheritdoc />
     public async Task<TestRunInventory> DiscoverAsync(TestRunProject project, CancellationToken cancellationToken)
     {
-        string[] arguments = [.. TestArguments(project), "--list-tests"];
+        var arguments = TestArguments(project, list: true);
         var step = new TestRunStep("discover", Command(arguments));
+        if (!ReloadIsCurrent())
+        {
+            return new TestRunInventory(RefuseReload(step, TestRunReason.DiscoveryFailed), []);
+        }
+
         var result = await _runner.RunAsync(new ChildProcessRequest(_dotnetPath, arguments, project.Directory), cancellationToken).ConfigureAwait(false);
         if (!result.Started || result.ExitCode != 0)
         {
@@ -234,7 +269,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     /// <inheritdoc />
     public async Task<TestRunResults> RunAsync(TestRunProject project, string resultsDirectory, CancellationToken cancellationToken)
     {
-        string[] arguments = [.. TestArguments(project), "--logger", $"trx;LogFileName={ResultsFileName}", "--results-directory", resultsDirectory];
+        var arguments = TestArguments(project, resultsDirectory: resultsDirectory);
 
         // The rerun hint leaves out the logger and the scratch results directory: scratch is deleted after the run,
         // and the remaining arguments select exactly the same tests.
@@ -242,6 +277,11 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         if (Directory.Exists(resultsDirectory) || File.Exists(resultsDirectory))
         {
             return new TestRunResults(step with { Failure = TestRunReason.ResultsMissingOrStale }, []);
+        }
+
+        if (!ReloadIsCurrent())
+        {
+            return new TestRunResults(RefuseReload(step, TestRunReason.RunAborted), []);
         }
 
         Directory.CreateDirectory(resultsDirectory);
@@ -395,23 +435,44 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         return new TestRunStep(phase, Command(arguments), result.Started && result.ExitCode == 0 ? null : failure);
     }
 
-    private string[] TestArguments(TestRunProject project)
+    // Driver options must precede the separator. The hint uses the same policy and filter while omitting
+    // the temporary result location and logger. Arguments are passed through as individual tokens.
+    private string[] TestArguments(TestRunProject project, bool list = false, string? resultsDirectory = null)
     {
-        string[] arguments = _expectedFramework is null
-            ? ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", .. BuildServerFlags]
-            : ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build", "--no-restore", .. BuildServerFlags];
-        return project.Filter is null ? arguments : [.. arguments, "--filter", project.Filter];
+        List<string> arguments = ["test", Path.GetFileName(project.FullPath), "-c", _configuration, "--no-build"];
+        if (_expectedFramework is not null) arguments.Add("--no-restore");
+        arguments.AddRange(BuildServerFlags);
+        if (project.Filter is not null) arguments.AddRange(["--filter", project.Filter]);
+        if (list) arguments.Add("--list-tests");
+        if (resultsDirectory is not null)
+            arguments.AddRange(["--logger", $"trx;LogFileName={ResultsFileName}", "--results-directory", resultsDirectory]);
+        if (_reload?.Origin == TestConfigurationReload.Source.Default)
+            arguments.AddRange(["--", CoverageReloadPlan.InlineDefault]);
+        return arguments.ToArray();
     }
 
-    private static bool HasExpectedFramework(JsonElement properties, string expected)
+    private static (string? DotNet, string? AspNetCore)? ReadInherited()
     {
-        // The ordinary probe trims framework names. A protected run requires the exact single target.
-        return properties.TryGetProperty("TargetFramework", out var framework)
-            && framework.ValueKind == JsonValueKind.String
-            && string.Equals(framework.GetString(), expected, StringComparison.Ordinal)
-            && (!properties.TryGetProperty("TargetFrameworks", out var frameworks)
-                || frameworks.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(frameworks.GetString()));
+        try
+        {
+            return CoverageReloadPlan.ReadInherited("test");
+        }
+        catch (CoverageExecutionException)
+        {
+            // Conflicting spellings cannot be resolved reliably on case-sensitive systems.
+            return null;
+        }
     }
+
+    private bool ReloadIsCurrent() => _expectedFramework is not null
+        || _inherited is { } inherited && ReadInherited() is { } current && inherited == current;
+
+    private static TestRunStep RefuseReload(TestRunStep step, TestRunReason failure) => step with
+    {
+        Failure = failure,
+        Detail = "the inherited reload environment is conflicting or changed",
+        NextAction = "Remove conflicting reload aliases and keep the environment stable across phases. Restart the evidence run.",
+    };
 
     private static (string Code, string Detail) DescribeIncompleteOutput(ChildProcessResult result) =>
         result switch
@@ -433,8 +494,11 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         result.StandardOutput.Contains(text, StringComparison.OrdinalIgnoreCase)
         || result.StandardError.Contains(text, StringComparison.OrdinalIgnoreCase);
 
-    private (VsTestEvaluatedProperties Properties, bool UsesVsTestSetting, bool MatchesFramework)? ReadProperties(string standardOutput)
+    private bool TryReadProperties(string standardOutput, out VsTestEvaluatedProperties properties, out string? unsupportedSetting, out bool matchesFramework)
     {
+        properties = new VsTestEvaluatedProperties(false, [], false, null);
+        unsupportedSetting = null;
+        matchesFramework = false;
         try
         {
             using var document = JsonDocument.Parse(standardOutput);
@@ -442,18 +506,35 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
                 || !document.RootElement.TryGetProperty("Properties", out var element)
                 || element.ValueKind != JsonValueKind.Object)
             {
-                return null;
+                return false;
             }
 
-            var properties = VsTestRunnerProbe.ReadEvaluatedProperties(element);
-            var usesVsTestSetting = element.TryGetProperty("VSTestSetting", out var setting)
-                && setting.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(setting.GetString());
-            return (properties, usesVsTestSetting, _expectedFramework is null || HasExpectedFramework(element, _expectedFramework));
+            properties = VsTestRunnerProbe.ReadEvaluatedProperties(element);
+            // Report only the property name. Inline values can contain environment variables and secrets.
+            unsupportedSetting = IsNonBlankStringProperty(element, "VSTestSetting") ? "VSTestSetting"
+                : IsNonBlankStringProperty(element, "VSTestCLIRunSettings") ? "VSTestCLIRunSettings"
+                : null;
+            matchesFramework = _expectedFramework is null || HasExpectedFramework(element, _expectedFramework);
+            return true;
         }
         catch (JsonException)
         {
-            return null;
+            return false;
         }
     }
+
+    private static bool HasExpectedFramework(JsonElement properties, string expected)
+    {
+        // A protected run requires the exact single target, including its spelling.
+        return properties.TryGetProperty("TargetFramework", out var framework)
+            && framework.ValueKind == JsonValueKind.String
+            && string.Equals(framework.GetString(), expected, StringComparison.Ordinal)
+            && (!properties.TryGetProperty("TargetFrameworks", out var frameworks)
+                || frameworks.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(frameworks.GetString()));
+    }
+
+    private static bool IsNonBlankStringProperty(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.String
+        && !string.IsNullOrWhiteSpace(value.GetString());
 }

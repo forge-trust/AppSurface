@@ -1,4 +1,5 @@
 using CliFx.Infrastructure;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
 using SystemConsole = System.Console;
@@ -74,8 +75,10 @@ public sealed class LocalEvidenceReuseDiagnosticsTests
         try
         {
             var repository = TestPathUtils.PathUnder(temporaryRoot.FullName, "missing-repository");
+            var profile = new EvidenceProfile("packages", EvidenceProfileScope.Targeted, [],
+                [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.PackageChecksId)], []);
             var inputs = new LocalEvidenceInputFingerprint.Inputs(repository, "origin/main", "comparison",
-                "plan", "policy", "all", null, IncludesPackageChecks: true);
+                "plan", "policy", "all", null, profile);
             var controlDirectory = TestPathUtils.PathUnder(temporaryRoot.FullName, ".git", "appsurface-local-evidence");
             Directory.CreateDirectory(controlDirectory);
             var receiptPath = TestPathUtils.PathUnder(controlDirectory, "latest-pass.json");

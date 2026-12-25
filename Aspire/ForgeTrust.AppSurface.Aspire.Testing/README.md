@@ -147,6 +147,28 @@ The declaration order is deliberate: C# disposes `application` before `builder`.
 
 `CreateAsync` pins activation and Aspire identity to `TAppHost`. AppSurface activation receives empty arguments so no command or hosted service runs. The selected profile's `PassThroughArgs` become Aspire builder arguments. The generated marker's public `ProjectPath` supplies the AppHost directory, and the dashboard is disabled for the test builder by default.
 
+## Configuration reload in typed tests
+
+Both `CreateAsync` and `CreateConfiguredAsync` load default JSON files at startup with automatic
+reload off. Use this default for tests with fixed inputs. To exercise live edits in both stages, set
+`DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` on the test process before calling the factory.
+Both stages use generic hosts, so the web-only `ASPNETCORE_` prefix does not select reload.
+
+| Stage | How to override the invocation |
+| --- | --- |
+| Profile activation | In the root module, use `ConfigureHostBeforeServices` to add a host configuration source with `hostBuilder:reloadConfigOnChange`. Activation receives empty arguments. |
+| Aspire graph | Supply `--hostBuilder:reloadConfigOnChange=true` or `false` in the profile's [pass-through arguments](../ForgeTrust.AppSurface.Aspire/README.md#argument-forwarding). The factory copies the arguments before creating the graph. |
+
+A profile can turn off graph reload during an opted-in run while the earlier activation host still
+watches its files. The same profile arguments also apply if you run that profile directly. Choose a
+test-specific profile when the override belongs only to the test.
+
+The [configuration callbacks](#configured-graph-only-proof) can change constructor or graph values.
+The default JSON sources have already selected their reload behavior by then. Explicitly added file
+providers keep their own reload settings. Manual reload and in-memory updates remain available.
+Referencing this package leaves [ordinary AppHost startup](../ForgeTrust.AppSurface.Aspire/README.md#minimal-shape)
+unchanged.
+
 ## Profile Contract
 
 The marker, module, and profile must be public, closed types in the same AppHost assembly. The marker must be the generated `Projects.*` type with one public static readable `string ProjectPath`; the module must be a concrete `IAppSurfaceHostModule`; and the profile must be a concrete `AspireProfile` with CliFx `[Command]` metadata.

@@ -122,7 +122,7 @@ public class RazorWireWebModuleTests
     public async Task ConfigureEndpoints_MapsRazorWireStreamEndpoint()
     {
         // Arrange
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Services.AddSingleton(new RazorWireOptions());
         builder.Services.AddSingleton<IRazorWireChannelAuthorizer, AllowAllRazorWireChannelAuthorizer>();
         builder.Services.AddSingleton<IRazorWireStreamHub, InMemoryRazorWireStreamHub>();
@@ -154,7 +154,7 @@ public class RazorWireWebModuleTests
     public async Task ConfigureEndpoints_PassesReplayQueryToStreamHub(string queryString, bool expectedReplay)
     {
         // Arrange
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         var hub = new RecordingRazorWireStreamHub();
         builder.Services.AddSingleton(new RazorWireOptions());
         builder.Services.AddSingleton<IRazorWireChannelAuthorizer, AllowAllRazorWireChannelAuthorizer>();
@@ -188,7 +188,7 @@ public class RazorWireWebModuleTests
     [Fact]
     public async Task ConfigureEndpoints_ServesEmbeddedRuntimeAssets_WhenStaticWebAssetsAreUnavailable()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddSingleton(new RazorWireOptions());
         builder.Services.AddSingleton<IRazorWireChannelAuthorizer, AllowAllRazorWireChannelAuthorizer>();

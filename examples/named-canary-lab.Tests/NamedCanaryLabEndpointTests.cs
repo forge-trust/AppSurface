@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.AppSurface.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -256,7 +257,7 @@ public sealed class NamedCanaryLabEndpointTests
 
     private static async Task<LabTestHost> CreateHostAsync(CanaryLabScenario scenario, string operatorToken = Token)
     {
-        var builder = WebApplication.CreateBuilder(
+        var builder = TestHostDefaults.CreateWebBuilder(
             new WebApplicationOptions { EnvironmentName = Environments.Development });
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>

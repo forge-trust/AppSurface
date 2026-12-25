@@ -117,7 +117,7 @@ public sealed class DurableOperationalAssessmentDocumentationRegressionTests
                         }));
             builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-            using var host = builder.Build();
+            using var host = builder.WithTestWebConfigurationDefaults().Build();
             using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await host.StartAsync(startup.Token);
             try

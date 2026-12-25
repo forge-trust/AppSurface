@@ -117,8 +117,12 @@ internal sealed class AspireProfileActivationLease<TProfile> : IDisposable, IAsy
 }
 
 /// <summary>
-/// Activates Aspire profiles through the same AppSurface host composition used at runtime.
+/// Activates typed test profiles through AppSurface host composition.
 /// </summary>
+/// <remarks>
+/// Both activation paths disable automatic default JSON reload below explicit host and DOTNET_ settings.
+/// Profile arguments belong to the later Aspire graph and never enter the activation host.
+/// </remarks>
 internal static class AspireProfileActivator
 {
     /// <summary>
@@ -190,6 +194,7 @@ internal static class AspireProfileActivator
             };
             var startup = (IAppSurfaceStartup)new AspireAppStartup<TModule>();
             var builder = startup.CreateHostBuilder(context);
+            builder.ConfigureHostConfiguration(TestHostConfiguration.InsertFallback);
             if (configured)
             {
                 builder.ConfigureAppConfiguration((_, configuration) =>
@@ -217,9 +222,12 @@ internal static class AspireProfileActivator
             ILogger? cleanupLogger = null;
             try
             {
-                cleanupLogger = host?.Services
-                    .GetRequiredService<ILoggerFactory>()
-                    .CreateLogger(typeof(AspireProfileActivator));
+                if (host is not null)
+                {
+                    cleanupLogger = host.Services
+                        .GetRequiredService<ILoggerFactory>()
+                        .CreateLogger(typeof(AspireProfileActivator));
+                }
             }
             catch (Exception)
             {

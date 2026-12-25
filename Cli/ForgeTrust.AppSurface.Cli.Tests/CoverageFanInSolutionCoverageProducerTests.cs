@@ -85,6 +85,24 @@ public sealed class CoverageFanInSolutionCoverageProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_RejectsCollectionOnlyBuildPinBeforeReadingIdentity()
+    {
+        using var fixture = new Fixture();
+        var settings = new RepositoryCheckSettings(fixture.Root, fixture.Dotnet, fixture.Output)
+        {
+            CoverageCliPath = fixture.Dotnet,
+            BuiltReleaseCommit = Fixture.Commit,
+        };
+        var producer = fixture.CreateWithSettings(settings, (_, _) =>
+            throw new Xunit.Sdk.XunitException("A collection-only pin must fail before running coverage."));
+
+        var result = await producer.ProduceAsync(fixture.Context, CancellationToken.None);
+
+        Assert.Empty(fixture.GitCommands);
+        await AssertFailedWithoutClaimsAsync(fixture, result, "settings");
+    }
+
+    [Fact]
     public async Task ProduceAsync_RejectsInvalidProducerContextBeforeRunningCommands()
     {
         using var fixture = new Fixture();

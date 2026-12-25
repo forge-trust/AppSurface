@@ -43,8 +43,12 @@ internal static partial class ScopedCoverageRoutes
     /// <summary>A rule precedence above <see cref="RoutePrecedence"/>, so project files, lock files and docs inside a route keep their profiles.</summary>
     internal const int OverridePrecedence = 50;
 
-    private const string Rationale =
-        "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.";
+    /// <summary>Builds the one generated obligation per scoped route that solution coverage can replace.</summary>
+    /// <param name="producerId">The scoped producer whose affected projects and patch are checked.</param>
+    /// <returns>The complete declaration shared by route generation and overflow validation.</returns>
+    internal static EvidenceObligation Obligation(string producerId) => new(producerId + "-0", "repository-change",
+        "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
+        [producerId], EvidenceScopedCoverageContract.AssertionId);
 
     private static readonly JsonSerializerOptions WriteOptions = new()
     {
@@ -234,14 +238,7 @@ internal static partial class ScopedCoverageRoutes
             ["scope"] = "Targeted",
             ["resources"] = new JsonArray(),
             ["producers"] = new JsonArray(ProducerJson(declaration)),
-            ["obligations"] = new JsonArray(new JsonObject
-            {
-                ["id"] = id + "-0",
-                ["riskClass"] = "repository-change",
-                ["rationale"] = Rationale,
-                ["requiredProducerIds"] = new JsonArray(id),
-                ["requiredAssertionId"] = EvidenceScopedCoverageContract.AssertionId,
-            }),
+            ["obligations"] = new JsonArray(JsonSerializer.SerializeToNode(Obligation(id), JsonSerializerOptions.Web)),
         };
     }
 

@@ -1517,19 +1517,13 @@
           "timeoutSeconds": 3600,
           "coverageScope": {
             "projects": [
-              "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj",
               "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj",
-              "Durable/ForgeTrust.AppSurface.Durable.Testing.Tests/ForgeTrust.AppSurface.Durable.Testing.Tests.csproj",
-              "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/ForgeTrust.AppSurface.PostgreSql.Testing.Tests.csproj"
+              "Durable/ForgeTrust.AppSurface.Durable.Testing.Tests/ForgeTrust.AppSurface.Durable.Testing.Tests.csproj"
             ],
             "sources": [
               {
                 "pattern": "Durable/ForgeTrust.AppSurface.Durable.Testing/**",
                 "assembly": "ForgeTrust.AppSurface.Durable.Testing"
-              },
-              {
-                "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**",
-                "assembly": "ForgeTrust.AppSurface.PostgreSql.Testing"
               }
             ],
             "minPatchLinePercent": 95,
@@ -1590,6 +1584,131 @@
           "rationale": "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
           "requiredProducerIds": [
             "scoped-durable-testing"
+          ],
+          "requiredAssertionId": "appsurface/coverage/patch-scoped@1"
+        },
+        {
+          "id": "package-checks-0",
+          "riskClass": "repository-change",
+          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
+          "requiredProducerIds": [
+            "package-checks"
+          ],
+          "requiredAssertionId": "package/manifest@1"
+        },
+        {
+          "id": "package-checks-1",
+          "riskClass": "repository-change",
+          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
+          "requiredProducerIds": [
+            "package-checks"
+          ],
+          "requiredAssertionId": "package/generated-docs@1"
+        },
+        {
+          "id": "package-checks-2",
+          "riskClass": "repository-change",
+          "rationale": "Verify package metadata, generated documentation, archives and installed consumer proofs.",
+          "requiredProducerIds": [
+            "package-checks"
+          ],
+          "requiredAssertionId": "package/archives-and-consumers@1"
+        }
+      ]
+    },
+    {
+      "id": "scoped-postgresql-testing",
+      "scope": "Targeted",
+      "resources": [],
+      "producers": [
+        {
+          "id": "scoped-postgresql-testing",
+          "kind": "coverage",
+          "version": "1.0.0",
+          "requiredResources": [],
+          "assertionIds": [
+            "appsurface/coverage/patch-scoped@1"
+          ],
+          "artifactSlots": [
+            {
+              "logicalName": "scoped-coverage-receipt",
+              "relativeRoot": "coverage-scope",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 262144
+            }
+          ],
+          "timeoutSeconds": 3600,
+          "coverageScope": {
+            "projects": [
+              "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj",
+              "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj",
+              "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/ForgeTrust.AppSurface.PostgreSql.Testing.Tests.csproj"
+            ],
+            "sources": [
+              {
+                "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**",
+                "assembly": "ForgeTrust.AppSurface.PostgreSql.Testing"
+              }
+            ],
+            "minPatchLinePercent": 95,
+            "minPatchBranchPercent": 85,
+            "patchLineMode": "codecov",
+            "tolerancePercent": 0.5
+          }
+        },
+        {
+          "id": "package-checks",
+          "kind": "repository-validation",
+          "version": "1.0.0",
+          "requiredResources": [],
+          "assertionIds": [
+            "package/manifest@1",
+            "package/generated-docs@1",
+            "package/archives-and-consumers@1"
+          ],
+          "artifactSlots": [
+            {
+              "logicalName": "result",
+              "relativeRoot": "proof",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 1048576
+            },
+            {
+              "logicalName": "transcript",
+              "relativeRoot": "proof",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 16777216
+            },
+            {
+              "logicalName": "package-manifest",
+              "relativeRoot": "proof",
+              "mediaType": "application/json",
+              "required": true,
+              "maximumBytes": 2097152
+            },
+            {
+              "logicalName": "package-report",
+              "relativeRoot": "proof",
+              "mediaType": "text/markdown",
+              "required": true,
+              "maximumBytes": 2097152
+            }
+          ],
+          "timeoutSeconds": 3600,
+          "coverageGate": null,
+          "coverageArtifactRetention": "managed"
+        }
+      ],
+      "obligations": [
+        {
+          "id": "scoped-postgresql-testing-0",
+          "riskClass": "repository-change",
+          "rationale": "Require the declared affected test projects to pass and changed lines in the declared sources to meet the 95/85 patch gates.",
+          "requiredProducerIds": [
+            "scoped-postgresql-testing"
           ],
           "requiredAssertionId": "appsurface/coverage/patch-scoped@1"
         },
@@ -6600,6 +6719,18 @@
       "precedence": 0
     },
     {
+      "id": "packaged-test-reload-policy",
+      "pattern": "tests/Shared/TestConfigurationReload.cs",
+      "profileId": "native-acceptance",
+      "precedence": 0
+    },
+    {
+      "id": "packaged-test-host-configuration",
+      "pattern": "tests/Shared/TestHostConfiguration.cs",
+      "profileId": "native-acceptance",
+      "precedence": 0
+    },
+    {
       "id": "release-entries",
       "pattern": "releases/unreleased.entries/**",
       "profileId": "packages",
@@ -6912,25 +7043,25 @@
       "precedence": 50
     },
     {
-      "id": "scoped-durable-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing",
+      "id": "scoped-postgresql-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing",
       "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**",
-      "profileId": "scoped-durable-testing",
+      "profileId": "scoped-postgresql-testing",
       "precedence": 40
     },
     {
-      "id": "scoped-durable-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:project",
+      "id": "scoped-postgresql-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:project",
       "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**/*.csproj",
       "profileId": "code",
       "precedence": 50
     },
     {
-      "id": "scoped-durable-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:lock",
+      "id": "scoped-postgresql-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:lock",
       "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**/packages*.lock.json",
       "profileId": "code",
       "precedence": 50
     },
     {
-      "id": "scoped-durable-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:docs",
+      "id": "scoped-postgresql-testing:PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing:docs",
       "pattern": "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/**/*.md",
       "profileId": "packages",
       "precedence": 50

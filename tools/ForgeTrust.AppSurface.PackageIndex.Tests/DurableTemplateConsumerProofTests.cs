@@ -522,28 +522,58 @@ public sealed class DurableTemplateConsumerProofTests : IDisposable
         Assert.DoesNotContain(runner.Requests, command => command.OperationName == "replacement-build");
     }
 
+    [Fact]
+    public void ExpiredCleanupStillRemovesTheOwnedTreeButCannotCertifyIt()
+    {
+        var root = TestPathUtils.PathUnder(_root, "expired-cleanup");
+        var nested = TestPathUtils.PathUnder(root, ".cache", "nested");
+        Directory.CreateDirectory(nested);
+        File.WriteAllText(TestPathUtils.PathUnder(nested, "asset"), "owned");
+
+        var phase = DurableTemplateConsumerProof.CleanupOwnedRoot(root, new CancellationToken(canceled: true));
+
+        Assert.Equal("cleanup-timeout", phase);
+        Assert.False(Directory.Exists(root));
+        Assert.True(Directory.Exists(_root));
+    }
+
+    [UnixFileSystemFact]
+    public void CleanupChecksNestedHiddenDirectoriesAndRejectsDanglingLinks()
+    {
+        var root = TestPathUtils.PathUnder(_root, "owned-cleanup");
+        var nested = TestPathUtils.PathUnder(root, ".nuget", "packages");
+        Directory.CreateDirectory(nested);
+        var link = TestPathUtils.PathUnder(nested, ".linked");
+        Directory.CreateSymbolicLink(link, TestPathUtils.PathUnder(_root, "missing-target"));
+
+        Assert.Equal("cleanup-validation", DurableTemplateConsumerProof.CleanupOwnedRoot(root, CancellationToken.None));
+        Assert.True(Directory.Exists(nested));
+        Assert.NotNull(new DirectoryInfo(link).LinkTarget);
+    }
+
     [UnixFileSystemFact]
     public async Task CleanupRefusesALinkedChildAndPreservesItsExternalTarget()
     {
-        var outside = Path.Join(_root, "outside-cleanup-sentinel.txt");
+        var outside = TestPathUtils.PathUnder(_root, "outside-cleanup-sentinel.txt");
         File.WriteAllText(outside, "preserve target");
         string? link = null;
         var runner = new DeterministicRunner(_stagedTemplate, _providerArchive, afterCommand: command =>
         {
             if (command.OperationName == "uninstall" && Path.GetFileName(command.WorkingDirectory) == "feed-install")
             {
-                link = Path.Join(Path.GetDirectoryName(command.WorkingDirectory)!, "linked-cleanup-child");
+                link = TestPathUtils.PathUnder(Path.GetDirectoryName(command.WorkingDirectory)!, "linked-cleanup-child");
                 File.CreateSymbolicLink(link, outside);
             }
         });
         try
         {
             var receipt = await new DurableTemplateConsumerProof(runner).RunAsync(
-                CreateRequest(Path.Join(_root, "linked-cleanup.json")), CandidateArtifacts());
+                CreateRequest(TestPathUtils.PathUnder(_root, "linked-cleanup.json")), CandidateArtifacts());
 
             Assert.False(receipt.Succeeded);
             Assert.False(receipt.CleanupComplete);
             Assert.Equal("TemplateCleanupFailed", receipt.FailureCode);
+            Assert.Equal("cleanup-validation", receipt.FailurePhase);
             Assert.True(Directory.Exists(runner.ProofRoot));
             Assert.NotNull(link);
             Assert.Equal("preserve target", File.ReadAllText(outside));

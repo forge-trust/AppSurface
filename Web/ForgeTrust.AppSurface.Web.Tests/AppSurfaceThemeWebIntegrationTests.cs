@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.AppSurface.Theming;
 using ForgeTrust.AppSurface.Web.TagHelpers;
 using ForgeTrust.AppSurface.Web.Tests.CanaryConsumerFixture;
@@ -9,7 +10,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Rendering;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Razor.TagHelpers;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -1090,7 +1090,7 @@ public sealed class AppSurfaceThemeWebIntegrationTests
     [Fact]
     public async Task TenantThemeProofHost_ShouldRenderSelectedAndDefaultThemes()
     {
-        await using var factory = new WebApplicationFactory<global::Program>()
+        await using var factory = new TestWebApplicationFactory<global::Program>()
             .WithWebHostBuilder(builder => builder.UseEnvironment(Environments.Development));
         using var client = factory.CreateClient();
 
@@ -1143,7 +1143,7 @@ public sealed class AppSurfaceThemeWebIntegrationTests
 
     private static WebApplicationBuilder CreateTenantThemeProofBuilder()
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             ApplicationName = typeof(global::Program).Assembly.GetName().Name,
             EnvironmentName = Environments.Development

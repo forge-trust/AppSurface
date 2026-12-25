@@ -1,6 +1,7 @@
 using System.Reflection;
 using Autofac;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -34,7 +35,7 @@ public class AppSurfaceAutofacHostModuleTests
     {
         var module = new RootAutofacHostModule();
         var context = new StartupContext([], module);
-        var builder = Host.CreateDefaultBuilder();
+        var builder = Host.CreateDefaultBuilder().WithTestConfigurationDefaults();
 
         module.ConfigureHostBeforeServices(context, builder);
         builder.ConfigureContainer<ContainerBuilder>(container =>
@@ -53,7 +54,7 @@ public class AppSurfaceAutofacHostModuleTests
         var context = new StartupContext([], rootModule);
         var startup = new TestStartup(rootModule);
 
-        using var host = ((IAppSurfaceStartup)startup).CreateHostBuilder(context).Build();
+        using var host = ((IAppSurfaceStartup)startup).CreateHostBuilder(context).WithTestConfigurationDefaults().Build();
 
         Assert.IsType<DependentAutofacService>(
             host.Services.GetRequiredService<IDependentAutofacService>());

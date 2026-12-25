@@ -39,7 +39,7 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     {
         var proofStopwatch = Stopwatch.StartNew();
         var packageRun = _producer.Packages;
-        var workDirectory = ResolveDirectoryAliases(packageRun.WorkDirectory);
+        var workDirectory = TestPathUtils.ResolveDirectoryAliases(packageRun.WorkDirectory);
         var feedDirectory = packageRun.FeedDirectory;
         var consumerDirectory = Path.Join(workDirectory, "consumer-aspire-override");
         var consumerPackagesDirectory = Path.Join(workDirectory, "consumer-cache", "aspire-override-packages");
@@ -324,6 +324,9 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
             File.Copy(
                 Path.Join(fixtureDirectory, "Program.cs.fixture"),
                 Path.Join(consumerDirectory, "Program.cs"));
+            File.Copy(
+                TestPathUtils.PathUnder(fixtureDirectory, "ReloadProof.cs.fixture"),
+                TestPathUtils.PathUnder(consumerDirectory, "ReloadProof.cs"));
             AssertConsumerProjectHasNoProjectReferences(consumerProjectPath);
 
             var nugetConfigPath = await WriteNuGetConfigAsync(consumerDirectory, packageRun.FeedDirectory);
@@ -340,14 +343,14 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
                 AspireBaselineVersion);
             await RunDotNetAsync(
                 consumerDirectory,
-                ["build", "Consumer.csproj", "--no-restore", "--nologo"],
+                ["build", "Consumer.csproj", "--configuration", "Debug", "--no-restore", "--nologo"],
                 "Aspire 13.6.5 configured portable consumer build",
                 isolatedDotNetEnvironment,
                 RemainingBudget(packageRun.Budget, "consumer proof"));
 
             var output = await RunDotNetAsync(
                 consumerDirectory,
-                ["run", "--project", "Consumer.csproj", "--no-build", "--no-restore", "--no-launch-profile"],
+                ["run", "--project", "Consumer.csproj", "--configuration", "Debug", "--no-build", "--no-restore", "--no-launch-profile"],
                 "Aspire 13.6.5 configured graph execution",
                 new Dictionary<string, string>(isolatedDotNetEnvironment)
                 {
@@ -360,6 +363,35 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
             Assert.Contains(SkoolitSourceCommit, output, StringComparison.Ordinal);
             Assert.Contains("receiptsOn=true/SeededInternal/household_dev_billing", output, StringComparison.Ordinal);
             Assert.Contains("receiptsOff=false/Disabled/", output, StringComparison.Ordinal);
+
+            // Each process gets its own invocation setting. The consumer observes the framework's JSON
+            // sources at activation and graph construction before disposing either builder.
+            var reloadDirectory = TestPathUtils.PathUnder(consumerDirectory, "reload-proof");
+            Directory.CreateDirectory(reloadDirectory);
+            await File.WriteAllTextAsync(
+                TestPathUtils.PathUnder(reloadDirectory, "appsettings.json"),
+                """{"Issue998ReloadProof":{"FileValue":"file-value"}}""");
+            var consumerAssembly = TestPathUtils.PathUnder(consumerDirectory, "bin", "Debug", "net10.0", "Consumer.dll");
+            const string dotNetReload = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE";
+            foreach (var choice in new[] { "unset", "true", "false" })
+            {
+                var childEnvironment = new Dictionary<string, string>(isolatedDotNetEnvironment)
+                {
+                    ["ASPIRE_DCP_PATH"] = "dummy",
+                    ["ASPIRE_DASHBOARD_PATH"] = "dummy"
+                };
+                if (choice != "unset") childEnvironment[dotNetReload] = choice;
+
+                var reloadOutput = await RunDotNetAsync(
+                    reloadDirectory,
+                    [consumerAssembly, "--reload-proof", choice],
+                    $"Aspire installed consumer reload proof ({choice})",
+                    childEnvironment,
+                    RemainingBudget(packageRun.Budget, $"reload proof ({choice})"),
+                    clearReloadSettings: true);
+                Assert.Contains($"ISSUE998_RELOAD_PROOF choice={choice}", reloadOutput, StringComparison.Ordinal);
+                _output.WriteLine(reloadOutput);
+            }
 
             _output.WriteLine(
                 $"Configured packed-consumer proof passed: AppSurfaceSourceCommit={packageRun.SourceCommit}; " +
@@ -712,15 +744,21 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     }
 
     /// <summary>Runs a shell-free, bounded dotnet command shared by packed proofs and version regressions.</summary>
-    /// <remarks>A nonzero exit or timeout fails the proof after capturing output and terminating owned child processes.</remarks>
+    /// <remarks>
+    /// Set <paramref name="clearReloadSettings"/> to clear inherited .NET and web reload aliases before applying
+    /// <paramref name="environmentVariables"/>. Other runs keep their inherited settings.
+    /// A nonzero exit or timeout fails the proof after capturing output and terminating owned child processes.
+    /// </remarks>
     internal static async Task<string> RunDotNetAsync(
         string workingDirectory,
         IReadOnlyList<string> arguments,
         string stage,
         IReadOnlyDictionary<string, string>? environmentVariables = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        bool clearReloadSettings = false)
     {
-        return await RunProcessAsync("dotnet", arguments, workingDirectory, stage, environmentVariables, timeout);
+        return await RunProcessAsync(
+            "dotnet", arguments, workingDirectory, stage, environmentVariables, timeout, clearReloadSettings);
     }
 
     private static async Task<string> RunProcessAsync(
@@ -729,7 +767,8 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         string workingDirectory,
         string stage,
         IReadOnlyDictionary<string, string>? environmentVariables = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        bool clearReloadSettings = false)
     {
         using var process = new Process
         {
@@ -744,6 +783,12 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         process.StartInfo.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
         process.StartInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
         process.StartInfo.Environment["UseSharedCompilation"] = "false";
+        if (clearReloadSettings)
+        {
+            foreach (var key in TestHostDefaults.ChildEnvironment(dotNet: null, web: null).Keys)
+                process.StartInfo.Environment.Remove(key);
+        }
+
         if (environmentVariables is not null)
         {
             foreach (var (name, value) in environmentVariables)
@@ -839,27 +884,6 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
         var codeEnd = guide.IndexOf(closingFence, codeStart, sectionEnd - codeStart, StringComparison.Ordinal);
         Assert.True(codeEnd >= 0, "Expected the repository-relative assets C# example to close its code fence.");
         return guide[codeStart..codeEnd];
-    }
-
-    private static string ResolveDirectoryAliases(string path)
-    {
-        var fullPath = Path.GetFullPath(path);
-        var currentPath = Path.GetPathRoot(fullPath)
-            ?? throw new InvalidOperationException($"Expected an absolute directory path, received '{path}'.");
-
-        foreach (var segment in fullPath[currentPath.Length..].Split(
-                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
-                     StringSplitOptions.RemoveEmptyEntries))
-        {
-            currentPath = TestPathUtils.PathUnder(currentPath, segment);
-            var linkTarget = new DirectoryInfo(currentPath).ResolveLinkTarget(returnFinalTarget: true);
-            if (linkTarget is not null)
-            {
-                currentPath = linkTarget.FullName;
-            }
-        }
-
-        return Path.GetFullPath(currentPath);
     }
 
     private static string GetRepositoryRoot()

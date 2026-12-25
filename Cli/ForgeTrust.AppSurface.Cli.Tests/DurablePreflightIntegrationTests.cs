@@ -380,13 +380,16 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         }
 
         const string readerName = "issue845-reader-after-writer";
-        var reader = fixture.RunAsync(RuntimeA, applicationName: readerName);
+        using var completionDeadline = new CancellationTokenSource(DurableSchemaPreflightVerifier.TotalTimeout);
+        var reader = fixture.RunAsync(RuntimeA, applicationName: readerName, cancellationToken: completionDeadline.Token);
         await fixture.WaitForWaitEventAsync(readerName, "advisory");
         await transaction.CommitAsync();
         var result = await reader.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Contains(result.FailedChecks, failure => failure.StartsWith("runtime_role[pair=2,role=\"preflight_runtime_b\"]", StringComparison.Ordinal));
         await fixture.AssertNoFenceLocksAsync();
+        // A released fence can be visible before PostgreSQL removes the reader from pg_stat_activity.
+        await fixture.WaitForSessionExitAsync(readerName, completionDeadline.Token);
         Assert.Equal(0, await fixture.CountSessionsAsync(readerName));
     }
 

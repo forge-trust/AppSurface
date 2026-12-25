@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Xml.Linq;
 using ForgeTrust.AppSurface.Config;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -438,7 +439,7 @@ public sealed class AppSurfaceConfigAuditDiagnosticsEndpointTests
 
     private static WebApplication CreateUnstartedApp()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         return builder.Build();
     }
 
@@ -464,7 +465,7 @@ public sealed class AppSurfaceConfigAuditDiagnosticsEndpointTests
             return await StartHostWithoutAuthorizationMiddlewareAsync();
         }
 
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         ConfigureServices(
             builder.Services,
@@ -523,6 +524,7 @@ public sealed class AppSurfaceConfigAuditDiagnosticsEndpointTests
                     });
                 });
             })
+            .WithTestWebConfigurationDefaults()
             .Build();
 
         await host.StartAsync();

@@ -332,6 +332,45 @@ public sealed class CoverageFanInComposerTests
     }
 
     [Fact]
+    public void FreshPrimaryChecksEveryOriginalPathBeforeReplacingSourceBases()
+    {
+        var report = XDocument.Parse("""
+            <coverage><sources><source>C:/</source></sources><packages><package name="P"><classes>
+              <class name="A" filename="agent/work/src/A.cs" />
+              <class name="B" filename="C:\agent\work\src\B.cs" />
+            </classes></package></packages></coverage>
+            """);
+        Assert.False(CoverageFanInComposer.HasNormalizedPaths(report, WindowsRoot));
+        CoverageFanInComposer.NormalizePaths(report, WindowsRoot, verifyOriginal: true);
+        Assert.True(CoverageFanInComposer.HasNormalizedPaths(report, WindowsRoot));
+        Assert.Equal(["src/A.cs", "src/B.cs"], report.Descendants("class").Select(c => c.Attribute("filename")!.Value));
+        Assert.Equal("C:/agent/work/", report.Descendants("source").Single().Value);
+
+        report.Descendants("class").Last().SetAttributeValue("filename", "C:/agent/work/src/B.cs");
+        Assert.False(CoverageFanInComposer.HasNormalizedPaths(report, WindowsRoot));
+    }
+
+    [Fact]
+    public void PrimaryPathVerificationRejectsMissingExtraSwappedAndMismatchedMappings()
+    {
+        var report = XDocument.Parse("""
+            <coverage><packages><package name="P"><classes>
+              <class name="A" filename="src/A.cs" />
+            </classes></package></packages></coverage>
+            """);
+        var filename = report.Descendants("class").Single().Attribute("filename")!;
+        var mapping = (filename, "src/A.cs");
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageFanInIndependentVerifier.VerifyPrimaryPaths(report, WindowsRoot, []));
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageFanInIndependentVerifier.VerifyPrimaryPaths(report, WindowsRoot, [mapping, mapping]));
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageFanInIndependentVerifier.VerifyPrimaryPaths(report, WindowsRoot, [(new XAttribute(filename), "src/A.cs")]));
+        Assert.Throws<InvalidDataException>(() =>
+            CoverageFanInIndependentVerifier.VerifyPrimaryPaths(report, WindowsRoot, [(filename, "src/B.cs")]));
+    }
+
+    [Fact]
     public void NormalizePaths_ShouldLeaveEarlierFilenamesUntouchedWhenLaterPathIsInvalid()
     {
         var report = XDocument.Parse("""

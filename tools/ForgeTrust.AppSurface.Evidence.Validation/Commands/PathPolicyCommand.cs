@@ -29,12 +29,20 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
     [CommandOption("dotnet", Validators = [typeof(NonblankOptionValidator)], Description = "Absolute .NET host. Defaults to DOTNET_HOST_PATH, then PATH.")]
     public string? Dotnet { get; set; }
 
+    /// <summary>Build the locked Release solution in this checkout and require complete tracked source coverage.</summary>
+    [CommandOption("build-solution", Converter = typeof(BuildSolutionConverter),
+        Description = "Analyze all tracked C# during the shared Release build. Requires a clean checkout and prior locked restore.")]
+    public bool BuildSolution { get; set; }
+
     /// <inheritdoc />
     protected override int FailureExitCode => 2;
 
     /// <inheritdoc />
     protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken) =>
-        PathPolicyVerifier.RunAsync(new PathPolicyRequest(Repository, Base, EventFile, EventName, Dotnet), cancellationToken);
+        PathPolicyVerifier.RunAsync(new PathPolicyRequest(Repository, Base, EventFile, EventName, Dotnet)
+        {
+            BuildSolution = BuildSolution,
+        }, cancellationToken);
 
     /// <inheritdoc />
     protected override int ReportFailure(IConsole console, Exception exception, bool cancellationRequested)
@@ -49,3 +57,6 @@ internal sealed partial class PathPolicyCommand(EvidenceValidationInvocation inv
         return FailureExitCode;
     }
 }
+
+/// <summary>Converts the optional shared Release build switch. A bare switch enables it.</summary>
+internal sealed class BuildSolutionConverter() : SwitchConverter("--build-solution");

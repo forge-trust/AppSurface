@@ -23,8 +23,10 @@ public sealed class CoverageResourceBuildTests
             "--environment", "TOKEN=secret", "--settings", "runsettings.runsettings"], inputs.ListingArguments);
         Assert.Contains("-property:TargetFramework=net10.0", inputs.EvaluationArguments);
         Assert.Contains("-property:RuntimeIdentifier=linux-x64", inputs.EvaluationArguments);
+        Assert.Contains("-property:_CommandLineDefinedRuntimeIdentifier=true", inputs.EvaluationArguments);
         Assert.Contains("-property:Custom=one", inputs.EvaluationArguments);
-        Assert.Contains($"-property:OutputPath={TestPathUtils.PathUnder(Environment.CurrentDirectory, "artifacts")}", inputs.EvaluationArguments);
+        Assert.Contains($"-property:OutputPath=\"{TestPathUtils.PathUnder(Environment.CurrentDirectory, "artifacts")}\"", inputs.EvaluationArguments);
+        Assert.Contains("-property:_CommandLineDefinedOutputPath=true", inputs.EvaluationArguments);
         Assert.Equal("secret", inputs.EnvironmentOverrides["TOKEN"]);
         Assert.Equal("net10.0", inputs.TargetFramework);
         Assert.Equal("linux-x64", inputs.RuntimeIdentifier);
@@ -99,7 +101,7 @@ public sealed class CoverageResourceBuildTests
         Assert.Equal("net10.0", inputs.TargetFramework);
         Assert.Equal("linux-arm64", inputs.RuntimeIdentifier);
         Assert.Equal("test", inputs.EnvironmentOverrides["MODE"]);
-        Assert.Contains("-property:OutputPath=" + TestPathUtils.PathUnder(Environment.CurrentDirectory, "out=custom"), inputs.EvaluationArguments);
+        Assert.Contains($"-property:OutputPath=\"{TestPathUtils.PathUnder(Environment.CurrentDirectory, "out=custom")}\"", inputs.EvaluationArguments);
     }
 
     [Fact]
@@ -163,7 +165,9 @@ public sealed class CoverageResourceBuildTests
     {
         using var directory = TestDirectory.Create();
         var entry = new CoverageRunScheduleEntry(0, 0, Project(directory.Path), null, "none", "input order");
-        var state = new CoverageRunProjectExecutionState(entry);
+        var unset = TestConfigurationReload.Resolve(null, null);
+        var snapshot = new TestReloadSnapshot(entry.Project.RelativePath, unset, [new("net10.0", unset)]);
+        var state = new CoverageRunProjectExecutionState(entry, new(snapshot, new CoverageReloadArguments("coverage run", [])));
         if (projectFirst)
         {
             state.RecordTargetEvaluation(null, "project");
@@ -274,13 +278,11 @@ public sealed class CoverageResourceBuildTests
             ["--framework", "net10.0", "--environment", "MODE=ci"], "Debug");
 
         await CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector,
-            "Debug",
+            new(CoverageRunDriver.Collector, "Debug") { ResourceInputs = inputs, TestArguments = inputs.ExecutionArguments },
             resolution,
             runner,
             supervisor,
-            CancellationToken.None,
-            resourceInputs: inputs);
+            CancellationToken.None);
 
         Assert.Equal(2, runner.Requests.Count);
         Assert.All(runner.Requests, request =>
@@ -309,8 +311,8 @@ public sealed class CoverageResourceBuildTests
 
         // The fake deliberately fails the next capability query. The restore has already run.
         await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector, "Debug", resolution, runner, supervisor, CancellationToken.None,
-            requiredCollectorVersion: "10.0.1", resourceInputs: inputs));
+            new(CoverageRunDriver.Collector, "Debug", "10.0.1") { ResourceInputs = inputs, TestArguments = inputs.ExecutionArguments },
+            resolution, runner, supervisor, CancellationToken.None));
         var restore = Assert.Single(runner.Requests, command => command.Arguments[0] == "restore");
         Assert.Contains("-property:RuntimeIdentifier=linux-x64", restore.Arguments);
         Assert.Contains("-property:Custom=ci", restore.Arguments);
@@ -550,8 +552,8 @@ public sealed class CoverageResourceBuildTests
         var inputs = CoverageResourceBuildInputs.Create(["--framework", selectedFramework], "Debug");
 
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector, "Debug", resolution, runner, supervisor, CancellationToken.None,
-            resourceInputs: inputs));
+            new(CoverageRunDriver.Collector, "Debug") { ResourceInputs = inputs, TestArguments = inputs.ExecutionArguments },
+            resolution, runner, supervisor, CancellationToken.None));
 
         Assert.Contains(expectedMessage, exception.Message, StringComparison.Ordinal);
         Assert.Single(runner.Requests);

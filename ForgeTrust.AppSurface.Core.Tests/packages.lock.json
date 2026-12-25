@@ -322,6 +322,9 @@
           "Microsoft.Extensions.Logging.Console": "[10.0.16, )"
         }
       },
+      "forgetrust.appsurface.testing": {
+        "type": "Project"
+      },
       "CliWrap": {
         "type": "CentralTransitive",
         "requested": "[3.12.0, )",

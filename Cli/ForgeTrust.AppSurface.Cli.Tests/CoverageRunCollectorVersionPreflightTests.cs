@@ -97,14 +97,12 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         var observedFrameworks = new List<string?>();
 
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector,
-            "Release",
+            new(CoverageRunDriver.Collector, "Release", "10.0.1"),
             resolution,
             runner,
             supervisor,
             CancellationToken.None,
-            observeCapabilities: (_, framework, _) => observedFrameworks.Add(framework),
-            requiredCollectorVersion: "10.0.1"));
+            observeCapabilities: (_, framework, _) => observedFrameworks.Add(framework)));
 
         Assert.Contains("net8.0", exception.Message, StringComparison.Ordinal);
         Assert.Equal(new string?[] { null, "net8.0", "net10.0" }, observedFrameworks);
@@ -130,8 +128,7 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         var runner = new CapabilityProcessRunner(_ => CapabilityJson("net10.0", version: "10.0.1"));
 
         await CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector,
-            "Release",
+            new(CoverageRunDriver.Collector, "Release"),
             resolution,
             runner,
             supervisor,
@@ -176,13 +173,11 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         });
 
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector,
-            "Release",
+            new(CoverageRunDriver.Collector, "Release", "10.0.1"),
             resolution,
             runner,
             supervisor,
-            CancellationToken.None,
-            requiredCollectorVersion: "10.0.1"));
+            CancellationToken.None));
 
         Assert.Contains("net10.0", exception.Message, StringComparison.Ordinal);
         var restoreIndex = runner.Requests.FindIndex(request => request.Arguments.FirstOrDefault() == "restore");
@@ -205,13 +200,11 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         var runner = new CapabilityProcessRunner(_ => CapabilityJson("net10.0", version: "10.0.1"), restoreExitCode: 1);
 
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector,
-            "Release",
+            new(CoverageRunDriver.Collector, "Release", "10.0.1"),
             resolution,
             runner,
             supervisor,
-            CancellationToken.None,
-            requiredCollectorVersion: "10.0.1"));
+            CancellationToken.None));
 
         Assert.Contains("Sample.Tests.csproj: collector restore failed before artifact creation", exception.Message, StringComparison.Ordinal);
         Assert.Equal("ASCOV113", exception.Code);
@@ -235,14 +228,12 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         var observedFrameworks = new List<string?>();
 
         var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => CoverageRunDriverPreflight.ValidateAsync(
-            CoverageRunDriver.Collector,
-            "Release",
+            new(CoverageRunDriver.Collector, "Release", "10.0.1"),
             resolution,
             runner,
             supervisor,
             CancellationToken.None,
-            observeCapabilities: (_, framework, _) => observedFrameworks.Add(framework),
-            requiredCollectorVersion: "10.0.1"));
+            observeCapabilities: (_, framework, _) => observedFrameworks.Add(framework)));
 
         Assert.Contains("Sample.Tests.csproj: coverlet.collector must be exactly 10.0.1", exception.Message, StringComparison.Ordinal);
         Assert.Equal(new string?[] { null }, observedFrameworks);
@@ -265,9 +256,9 @@ public sealed class CoverageRunCollectorVersionPreflightTests
         var runner = new CapabilityProcessRunner(_ => CapabilityJson("net10.0", centralVersion: "10.0.1",
             projectAssetsFile: assetsPath, projectPath: projectPath));
 
-        await CoverageRunDriverPreflight.ValidateAsync(CoverageRunDriver.Collector, "Release",
+        await CoverageRunDriverPreflight.ValidateAsync(new(CoverageRunDriver.Collector, "Release", "10.0.1", NoRestore: noRestore),
             new CoverageProjectResolution(null, directory.Path, [project], []), runner, supervisor,
-            CancellationToken.None, requiredCollectorVersion: "10.0.1", noRestore: noRestore);
+            CancellationToken.None);
 
         Assert.Equal(noRestore ? 1 : 2, runner.Requests.Count);
         Assert.Equal(noRestore ? "msbuild" : "restore", runner.Requests[0].Arguments[0]);

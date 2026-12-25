@@ -5,6 +5,7 @@ using System.Text.Json;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Publishing;
+using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.SyntheticAspireHostFixture;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -379,13 +380,6 @@ public sealed class AppSurfaceKeycloakLocalSeedTests
         Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.LocalSeedInvalid, exception.Code);
         Assert.False(factoryCalled);
     }
-
-    private static IDistributedApplicationBuilder CreateLocalBuilder() =>
-        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = ["--environment", "Development"],
-            DisableDashboard = true,
-        });
 
     private static AppSurfaceKeycloakResource AddKeycloak(IDistributedApplicationBuilder builder, string importDirectory)
     {

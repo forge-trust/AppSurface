@@ -5,6 +5,8 @@ using CliFx.Infrastructure;
 using FakeItEasy;
 using ForgeTrust.AppSurface.Aspire;
 using ForgeTrust.AppSurface.Testing;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -80,6 +82,13 @@ public partial class AspireProfileTests
         var capturedValue = default(string);
         var component = new InspectingComponent(appBuilder =>
         {
+            // This exercises the ordinary command path, outside the managed testing factories.
+            var environment = new EnvironmentVariablesConfigurationProvider("DOTNET_");
+            environment.Load();
+            var enabled = !environment.TryGet("hostBuilder:reloadConfigOnChange", out var value) || bool.Parse(value!);
+            var sources = appBuilder.Configuration.Sources.OfType<JsonConfigurationSource>().ToArray();
+            Assert.Contains(sources, source => source.Path == "appsettings.json");
+            Assert.All(sources, source => Assert.Equal(enabled, source.ReloadOnChange));
             capturedValue = appBuilder.Configuration["appsurface-profile-test"];
             throw new InvalidOperationException("Stop execution");
         });
@@ -120,7 +129,8 @@ public partial class AspireProfileTests
         var profile = new TestProfile(
             A.Fake<ILogger<TestProfile>>(),
             [new TestProfile(A.Fake<ILogger<TestProfile>>(), [], [dependencyComponent])],
-            [component]);
+            [component],
+            TestHostDefaults.GenericArguments());
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => profile.ExecuteAsync(console).AsTask());
 
@@ -155,7 +165,8 @@ public partial class AspireProfileTests
                 new TestProfile(A.Fake<ILogger<TestProfile>>(), [], [dependencyComponent]),
                 new TestProfile(A.Fake<ILogger<TestProfile>>(), [], [dependencyComponent])
             ],
-            [component]);
+            [component],
+            TestHostDefaults.GenericArguments());
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => profile.ExecuteAsync(console).AsTask());
 

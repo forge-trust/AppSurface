@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Encodings.Web;
 using ForgeTrust.AppSurface.Durable.Provider;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -76,12 +77,19 @@ internal sealed class ActivationTestHost : IAsyncDisposable
 
     internal ActivationTestDependencies Dependencies { get; }
 
+    /// <summary>Creates a web host with the same reload policy in source and packed activation tests.</summary>
+    /// <param name="environmentName">The environment selected by the example or HTTP fixture.</param>
+    /// <returns>A builder with test defaults applied before JSON providers are created.</returns>
+    internal static WebApplicationBuilder CreateWebBuilder(string environmentName) =>
+        WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            Args = TestHostConfiguration.Arguments(null, web: true),
+            EnvironmentName = environmentName,
+        });
+
     internal static WebApplicationBuilder CreateBuilder(ActivationHostOptions options)
     {
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
-        {
-            EnvironmentName = options.EnvironmentName,
-        });
+        var builder = CreateWebBuilder(options.EnvironmentName);
 
         if (options.UseKestrel)
         {

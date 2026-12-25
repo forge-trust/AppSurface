@@ -191,6 +191,7 @@ public sealed class ProtectedTestBuildTests
         {
             [], ["test", "Other.csproj"], ["build", "Tests.csproj"], ["test", "Tests.csproj"],
             ["test", "Tests.csproj", "--no-build"], known, [.. known, "--results-directory", "extra", "trailing"],
+            [.. known, "--list-tests", "--", "RunConfiguration.MaxCpuCount=1"],
         })
             await Assert.ThrowsAsync<EvidenceCliException>(() => build.RunAsync(new("dotnet", args, suite), default));
         await Assert.ThrowsAsync<EvidenceCliException>(() => build.RunAsync(new("dotnet", known, worker.Source), default));
@@ -607,6 +608,17 @@ public sealed class ProtectedTestBuildTests
             }
 
             var phase = args[0] == "test" ? args.Contains("--list-tests") ? "discover" : "run" : args[0];
+            if (phase is "discover" or "run")
+            {
+                Assert.Equal(args.Length - 2, Array.IndexOf(args, "--"));
+                Assert.Equal("RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false", args[^1]);
+                var observer = TestBuildObserver.Arguments(phase);
+                Assert.Equal(observer, args[..^2].TakeLast(observer.Length));
+            }
+            else
+            {
+                Assert.DoesNotContain("--", args);
+            }
             Phases.Add(phase);
             if (Failure == phase)
                 return Error();

@@ -20,11 +20,17 @@ internal sealed record CoverageArtifactSettingsResult(string State, string Cause
 /// <summary>Resolves and inspects runsettings for the actual test invocation without changing its arguments.</summary>
 internal static class CoverageArtifactSettings
 {
+    /// <summary>MSBuild properties shared by receipt lookup and driver preflight for the same settings resolution.</summary>
+    /// <remarks>Driver support and package checks add their own fields. Lookup requires every field in this list.</remarks>
+    internal const string EvaluationProperties =
+        "Configuration,TargetFramework,TargetFrameworks,VSTestSetting,RunSettingsFilePath,VSTestCLIRunSettings";
+
     private const int MaximumCapabilityJsonCharacters = 1024 * 1024;
-    private const int MaximumArgumentCount = 1024;
-    private const int MaximumArgumentCharacters = 64 * 1024;
-    private const int MaximumSingleArgumentCharacters = 16 * 1024;
     private const int MaximumSettingsPathCharacters = 4096;
+
+    // The SDK makes --settings absolute from the invocation directory. MSBuild properties
+    // reach VSTest relative to the project directory, even when supplied with -p:.
+    private readonly record struct SettingsOverride(string? Path, bool InvocationRelative);
 
     /// <summary>Observes effective settings from evaluated MSBuild properties and recognized invocation overrides.</summary>
     /// <param name="project">The selected test project.</param>
@@ -41,171 +47,263 @@ internal static class CoverageArtifactSettings
         ArgumentNullException.ThrowIfNull(testArguments);
 
         var projectPath = SafeProject(project.RelativePath);
-        if (capabilityJson.Length > MaximumCapabilityJsonCharacters)
-            return Unknown("capability-json-over-limit");
-
-        string? inheritedPath;
-        try
+        if (!TryResolveSettings(project, framework, capabilityJson, configuration, testArguments,
+                out var absolutePath, out var cause))
         {
-            using var document = JsonDocument.Parse(capabilityJson, new JsonDocumentOptions { MaxDepth = 32 });
-            var root = document.RootElement;
-            if (!CoverageJsonProperties.TryGetUniqueProperty(root, "Properties", out var properties)
-                || properties.ValueKind != JsonValueKind.Object)
-            {
-                return Unknown("capability-properties-unavailable");
-            }
-
-            if (!TryReadUniqueString(properties, "Configuration", required: true, out var evaluatedConfiguration)
-                || string.IsNullOrWhiteSpace(evaluatedConfiguration))
-            {
-                return Unknown("configuration-evaluation-unavailable");
-            }
-            if (!string.Equals(evaluatedConfiguration, configuration, StringComparison.OrdinalIgnoreCase))
-                return Unknown("configuration-evaluation-mismatch");
-
-            if (!TryReadUniqueString(properties, "TargetFrameworks", required: false, out var targetFrameworks))
-                return Unknown("framework-evaluation-unavailable");
-            var evaluatedFrameworks = targetFrameworks?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
-
-            if (framework is null && evaluatedFrameworks.Length > 0)
-            {
-                // The preflight reports both the outer evaluation and each selected inner framework.
-                // The outer RunSettingsFilePath can be a global default that no selected test uses.
-                return new("not-applicable", "framework-specific-evaluation-required", null, projectPath, null);
-            }
-
-            if (framework is not null)
-            {
-                if (string.IsNullOrWhiteSpace(framework)
-                    || !TryReadUniqueString(properties, "TargetFramework", required: true, out var evaluatedFramework)
-                    || string.IsNullOrWhiteSpace(evaluatedFramework))
-                {
-                    return Unknown("framework-evaluation-unavailable");
-                }
-                if (!string.Equals(evaluatedFramework, framework, StringComparison.OrdinalIgnoreCase)
-                    || evaluatedFrameworks.Length > 0 && !evaluatedFrameworks.Contains(framework, StringComparer.OrdinalIgnoreCase))
-                {
-                    return Unknown("framework-evaluation-mismatch");
-                }
-            }
-            else if (!TryReadUniqueString(properties, "TargetFramework", required: true, out var singleFramework)
-                || string.IsNullOrWhiteSpace(singleFramework))
-            {
-                return Unknown("framework-evaluation-unavailable");
-            }
-
-            if (!TryReadUniqueString(properties, "RunSettingsFilePath", required: false, out inheritedPath))
-                return Unknown("settings-property-unusable");
-            if (string.IsNullOrWhiteSpace(inheritedPath) && inheritedPath is not null)
-            {
-                if (inheritedPath.Length == 0) inheritedPath = null;
-                else return Unknown("settings-property-unusable");
-            }
-        }
-        catch (JsonException)
-        {
-            return Unknown("capability-json-invalid");
+            return new(cause == "framework-specific-evaluation-required" ? "not-applicable" : "unknown",
+                cause, null, projectPath, framework);
         }
 
-        if (!TryReadOverrides(testArguments, out var overrides, out var overrideCause))
-            return Unknown(overrideCause);
-
-        string? effective = inheritedPath;
-        if (overrides.Count > 0)
-        {
-            var resolvedOverrides = new List<string?>(overrides.Count);
-            foreach (var value in overrides)
-            {
-                if (value is null)
-                {
-                    resolvedOverrides.Add(null);
-                    continue;
-                }
-                if (!TryResolveSettingsPath(project, value, out var resolvedOverride))
-                    return Unknown("settings-path-unusable");
-                resolvedOverrides.Add(resolvedOverride);
-            }
-
-            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            if (resolvedOverrides.Skip(1).Any(value => !comparer.Equals(value, resolvedOverrides[0])))
-                return Unknown("settings-overrides-conflict");
-            effective = overrides[0] is null ? null : resolvedOverrides[0];
-        }
-
-        if (effective is null)
+        if (absolutePath is null)
             return new("absent", "settings-not-configured", null, projectPath, framework);
-        if (effective.Length > MaximumSettingsPathCharacters || string.IsNullOrWhiteSpace(effective))
-            return Unknown("settings-path-unusable");
-
-        if (!TryResolveSettingsPath(project, effective, out var absolutePath))
-            return Unknown("settings-path-unusable");
 
         var risk = CoverageArtifactInspector.ReadCollectorRisk(absolutePath);
         // A configured but missing file is not evidence that the invocation has no collector.
         return risk.State == "absent"
             ? new("unknown", risk.Cause, absolutePath, projectPath, framework)
             : new(risk.State, risk.Cause, absolutePath, projectPath, framework);
-
-        CoverageArtifactSettingsResult Unknown(string cause) => new("unknown", cause, null, projectPath, framework);
     }
 
-    private static bool TryReadOverrides(IReadOnlyList<string> arguments, out List<string?> overrides, out string cause)
+    /// <summary>Resolves the effective settings file for an evaluated target and its literal test arguments.</summary>
+    /// <param name="project">The selected project and invocation directory used to resolve settings paths.</param>
+    /// <param name="framework">The selected inner framework, or null for an outer evaluation.</param>
+    /// <param name="capabilityJson">The bounded MSBuild property evaluation.</param>
+    /// <param name="configuration">The selected build configuration.</param>
+    /// <param name="testArguments">The original, ordered test arguments.</param>
+    /// <param name="absolutePath">The effective internal path, or null when no settings file applies.</param>
+    /// <param name="cause">A stable, redacted reason when resolution fails.</param>
+    /// <returns>True when the evaluation and overrides establish one effective file or its absence.</returns>
+    /// <remarks>
+    /// VSTestSetting takes precedence over RunSettingsFilePath after applying command-line overrides.
+    /// Evaluated properties and MSBuild overrides use the project directory. The --settings option
+    /// uses the invocation directory. Repeated overrides must resolve to the same path.
+    /// Paths are for internal inspection only. This method never opens a file or changes the arguments.
+    /// </remarks>
+    internal static bool TryResolveSettings(
+        CoverageRunProject project,
+        string? framework,
+        string capabilityJson,
+        string configuration,
+        IReadOnlyList<string> testArguments,
+        out string? absolutePath,
+        out string cause)
     {
-        overrides = [];
-        cause = "settings-override-unusable";
-        if (arguments.Count > MaximumArgumentCount)
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(capabilityJson);
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(testArguments);
+        absolutePath = null;
+        if (!TryReadEvaluatedSettings(capabilityJson, configuration, framework, out var evaluated, out cause))
+            return false;
+        if (!TryReadOverrides(testArguments, out var vstestOverrides, out var fileOverrides, out cause))
+            return false;
+        if (!TryResolveOverride(project, vstestOverrides, out var resolvedVstest, out cause)
+            || !TryResolveOverride(project, fileOverrides, out var resolvedFile, out cause))
+            return false;
+
+        var vstestSetting = vstestOverrides.Count > 0 ? resolvedVstest : evaluated.VSTestSetting;
+        var runSettingsFilePath = fileOverrides.Count > 0 ? resolvedFile : evaluated.RunSettingsFilePath;
+        var effective = string.IsNullOrEmpty(vstestSetting) ? runSettingsFilePath : vstestSetting;
+        if (string.IsNullOrEmpty(effective))
         {
-            cause = "settings-arguments-over-limit";
+            cause = "settings-not-configured";
+            return true;
+        }
+
+        // Overrides have already been resolved against their source directory. An evaluated
+        // property is still relative to the project directory.
+        if (effective.Length > MaximumSettingsPathCharacters || string.IsNullOrWhiteSpace(effective)
+            || !TryResolveSettingsPath(project, effective, invocationRelative: false, out var resolvedPath))
+        {
+            cause = "settings-path-unusable";
             return false;
         }
+
+        absolutePath = resolvedPath;
+        cause = "settings-resolved";
+        return true;
+    }
+
+    private static bool TryReadEvaluatedSettings(
+        string json, string configuration, string? framework,
+        out (string? VSTestSetting, string? RunSettingsFilePath) settings, out string cause)
+    {
+        settings = default;
+        cause = "capability-json-over-limit";
+        if (json.Length > MaximumCapabilityJsonCharacters) return false;
+
+        try
+        {
+            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 32 });
+            cause = "capability-properties-unavailable";
+            if (!CoverageJsonProperties.TryGetUniqueProperty(document.RootElement, "Properties", out var properties, comparison: StringComparison.OrdinalIgnoreCase)
+                || properties.ValueKind != JsonValueKind.Object)
+                return false;
+
+            cause = "configuration-evaluation-unavailable";
+            if (!TryReadUniqueString(properties, "Configuration", required: true, out var evaluatedConfiguration)
+                || string.IsNullOrWhiteSpace(evaluatedConfiguration))
+                return false;
+
+            cause = "configuration-evaluation-mismatch";
+            if (!string.Equals(evaluatedConfiguration, configuration, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!TryValidateFramework(properties, framework, out cause)) return false;
+
+            cause = "settings-property-unusable";
+            if (!TryReadUniqueString(properties, "RunSettingsFilePath", required: false, out var file)
+                || !TryReadUniqueString(properties, "VSTestSetting", required: false, out var vstest)
+                || IsBlankPath(file) || IsBlankPath(vstest))
+                return false;
+
+            // Only literal arguments after -- can be inspected without interpreting MSBuild escaping.
+            cause = "settings-inline-property-unusable";
+            if (!TryReadUniqueString(properties, "VSTestCLIRunSettings", required: false, out var inlineProperty)
+                || !string.IsNullOrEmpty(inlineProperty))
+                return false;
+
+            settings = (vstest, file);
+            cause = string.Empty;
+            return true;
+        }
+        catch (JsonException)
+        {
+            cause = "capability-json-invalid";
+            return false;
+        }
+
+        static bool IsBlankPath(string? value) => value is { Length: > 0 } && string.IsNullOrWhiteSpace(value);
+    }
+
+    /// <summary>Chooses the declared framework list or falls back to the single evaluated framework.</summary>
+    /// <param name="targetFramework">Single target as accepted by the caller, or null when checking only the list.</param>
+    /// <param name="targetFrameworks">Semicolon-separated MSBuild declaration, in project order.</param>
+    /// <returns>Selected frameworks and whether a nonblank list took precedence, even if it contained only separators.</returns>
+    /// <remarks>Only list entries are trimmed. Preflight trims its single target, while reuse requires a literal value.</remarks>
+    internal static (string[] Frameworks, bool DeclaresTargetFrameworks) SelectFrameworks(
+        string? targetFramework, string? targetFrameworks)
+    {
+        if (!string.IsNullOrWhiteSpace(targetFrameworks))
+            return (targetFrameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), true);
+        return (string.IsNullOrWhiteSpace(targetFramework) ? [] : [targetFramework], false);
+    }
+
+    private static bool TryValidateFramework(JsonElement properties, string? framework, out string cause)
+    {
+        cause = "framework-evaluation-unavailable";
+        if (!TryReadUniqueString(properties, "TargetFrameworks", required: false, out var targetFrameworks))
+            return false;
+
+        var (declared, _) = SelectFrameworks(targetFramework: null, targetFrameworks);
+        if (framework is null && declared.Length > 0)
+        {
+            // An outer default may apply to none of the selected inner frameworks.
+            cause = "framework-specific-evaluation-required";
+            return false;
+        }
+
+        if (framework is not null && string.IsNullOrWhiteSpace(framework)
+            || !TryReadUniqueString(properties, "TargetFramework", required: true, out var evaluated)
+            || string.IsNullOrWhiteSpace(evaluated))
+            return false;
+
+        if (framework is not null && (!string.Equals(evaluated, framework, StringComparison.OrdinalIgnoreCase)
+            || declared.Length > 0 && !declared.Contains(framework, StringComparer.OrdinalIgnoreCase)))
+        {
+            cause = "framework-evaluation-mismatch";
+            return false;
+        }
+
+        cause = string.Empty;
+        return true;
+    }
+
+    private static bool TryResolveOverride(
+        CoverageRunProject project, List<SettingsOverride> overrides, out string? resolved, out string cause)
+    {
+        resolved = null;
+        cause = "settings-path-unusable";
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        for (var index = 0; index < overrides.Count; index++)
+        {
+            var value = overrides[index];
+            string? path = null;
+            if (value.Path is not null)
+            {
+                if (!TryResolveSettingsPath(project, value.Path, value.InvocationRelative, out var fullPath)) return false;
+                path = fullPath;
+            }
+
+            if (index > 0 && !comparer.Equals(resolved, path))
+            {
+                cause = "settings-overrides-conflict";
+                return false;
+            }
+            resolved = path;
+        }
+        cause = "settings-resolved";
+        return true;
+    }
+
+    private static bool TryReadOverrides(
+        IReadOnlyList<string> arguments, out List<SettingsOverride> vstestOverrides, out List<SettingsOverride> fileOverrides, out string cause)
+    {
+        vstestOverrides = [];
+        fileOverrides = [];
+        cause = "settings-override-unusable";
+        if (arguments.Count > CoverageTestArgumentSyntax.MaximumArgumentCount) return OverLimit(out cause);
 
         var totalCharacters = 0;
         for (var index = 0; index < arguments.Count; index++)
         {
             var argument = arguments[index];
-            if (argument is null || argument.Length > MaximumSingleArgumentCharacters
-                || totalCharacters > MaximumArgumentCharacters - argument.Length)
-            {
-                cause = "settings-arguments-over-limit";
-                return false;
-            }
-            totalCharacters += argument.Length;
+            if (!CoverageTestArgumentSyntax.TryCountArgument(argument, ref totalCharacters)) return OverLimit(out cause);
 
             // After this delimiter tokens belong to the test host, not dotnet test/MSBuild.
             if (argument == "--") break;
 
             if (IsSettingsSplitOption(argument))
             {
-                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index]))
+                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index]) || arguments[index].StartsWith('-'))
                     return false;
-                if (!TryCountArgument(arguments[index], ref totalCharacters, out cause)) return false;
-                if (!TryAddSettingsPath(arguments[index], overrides)) return false;
+                if (!CoverageTestArgumentSyntax.TryCountArgument(arguments[index], ref totalCharacters)) return OverLimit(out cause);
+                if (!TryAddSettingsPath(arguments[index], vstestOverrides)) return false;
                 continue;
             }
 
             if (TryGetJoinedSettingsPath(argument, out var settingsPath))
             {
-                if (!TryAddSettingsPath(settingsPath, overrides)) return false;
+                if (!TryAddSettingsPath(settingsPath, vstestOverrides)) return false;
                 continue;
             }
 
-            if (TryGetPropertyPayload(argument, out var propertyPayload))
+            if (argument.StartsWith("--settings", StringComparison.OrdinalIgnoreCase)) return false;
+
+            if (CoverageTestArgumentSyntax.TryGetPropertyPayload(argument, out var propertyPayload))
             {
-                if (!TryAddPropertyOverrides(propertyPayload, overrides))
+                if (!TryAddPropertyOverrides(propertyPayload, vstestOverrides, fileOverrides))
                     return false;
                 continue;
             }
 
-            if (IsSplitPropertyOption(argument))
+            if (CoverageTestArgumentSyntax.IsSplitPropertyOption(argument))
             {
-                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index])) return false;
-                if (!TryCountArgument(arguments[index], ref totalCharacters, out cause)) return false;
-                if (!TryAddPropertyOverrides(arguments[index], overrides))
+                if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index])
+                    || arguments[index].StartsWith('-') || arguments[index].StartsWith('/')) return false;
+                if (!CoverageTestArgumentSyntax.TryCountArgument(arguments[index], ref totalCharacters)) return OverLimit(out cause);
+                if (!TryAddPropertyOverrides(arguments[index], vstestOverrides, fileOverrides))
                     return false;
             }
         }
 
         return true;
+
+        static bool OverLimit(out string reason)
+        {
+            reason = "settings-arguments-over-limit";
+            return false;
+        }
     }
 
     private static bool IsSettingsSplitOption(string argument) => argument.Equals("--settings", StringComparison.OrdinalIgnoreCase)
@@ -224,84 +322,65 @@ internal static class CoverageArtifactSettings
         return false;
     }
 
-    private static bool TryCountArgument(string argument, ref int totalCharacters, out string cause)
-    {
-        cause = "settings-override-unusable";
-        if (argument.Length > MaximumSingleArgumentCharacters
-            || totalCharacters > MaximumArgumentCharacters - argument.Length)
-        {
-            cause = "settings-arguments-over-limit";
-            return false;
-        }
-        totalCharacters += argument.Length;
-        return true;
-    }
-
-    private static bool TryGetPropertyPayload(string argument, out string payload)
-    {
-        foreach (var prefix in new[]
-        {
-            "--property:", "--property=", "/property:", "/property=", "-property:", "-property=",
-            "/p:", "/p=", "-p:", "-p=",
-        })
-        {
-            if (!argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-            payload = argument[prefix.Length..];
-            return true;
-        }
-
-        payload = string.Empty;
-        return false;
-    }
-
-    private static bool IsSplitPropertyOption(string argument) => argument.Equals("--property", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("/property", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("-property", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("/p", StringComparison.OrdinalIgnoreCase)
-        || argument.Equals("-p", StringComparison.OrdinalIgnoreCase);
-
-    private static bool TryAddSettingsPath(string value, List<string?> overrides)
+    private static bool TryAddSettingsPath(string value, List<SettingsOverride> overrides)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > MaximumSettingsPathCharacters) return false;
-        overrides.Add(value);
+        overrides.Add(new(value, InvocationRelative: true));
         return true;
     }
 
-    private static bool TryAddPropertyOverrides(string payload, List<string?> overrides)
+    private static bool TryAddPropertyOverrides(string payload, List<SettingsOverride> vstestOverrides, List<SettingsOverride> fileOverrides)
     {
         if (string.IsNullOrWhiteSpace(payload)) return false;
-        var assignments = payload.Split(';', StringSplitOptions.None);
-        foreach (var assignment in assignments)
+        // MSBuild accepts both separators. Escaped or expanded values cannot be projected safely.
+        foreach (var (_, name, value) in CoverageTestArgumentSyntax.PropertyAssignments(payload))
         {
-            if (string.IsNullOrWhiteSpace(assignment)) return false;
-            var separator = assignment.IndexOf('=');
-            if (separator <= 0) return false;
-            var name = assignment[..separator].Trim();
-            if (name.Length == 0) return false;
-            if (!name.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase)) continue;
+            if (value is null || name.Length == 0) return false;
+            if (name.Equals("VSTestCLIRunSettings", StringComparison.OrdinalIgnoreCase)) return false;
+            var overrides = name.Equals("VSTestSetting", StringComparison.OrdinalIgnoreCase)
+                ? vstestOverrides
+                : name.Equals("RunSettingsFilePath", StringComparison.OrdinalIgnoreCase) ? fileOverrides : null;
+            if (overrides is null) continue;
 
-            var value = assignment[(separator + 1)..];
-            if (value.Length > MaximumSettingsPathCharacters || value.Length > 0 && string.IsNullOrWhiteSpace(value))
+            if (value.Length > MaximumSettingsPathCharacters || value.Length > 0 && string.IsNullOrWhiteSpace(value)
+                || value.Contains('%') || value.Contains("$(", StringComparison.Ordinal)
+                || value.Contains("@(", StringComparison.Ordinal))
                 return false;
             // An explicit empty MSBuild property clears an inherited project default.
-            overrides.Add(value.Length == 0 ? null : value);
+            overrides.Add(new(value.Length == 0 ? null : value, InvocationRelative: false));
         }
         return true;
     }
 
-    private static bool TryResolveSettingsPath(CoverageRunProject project, string path, out string absolutePath)
+    private static bool TryResolveSettingsPath(
+        CoverageRunProject project, string path, bool invocationRelative, out string absolutePath)
     {
         absolutePath = string.Empty;
         try
         {
             if (Path.IsPathRooted(path))
             {
+                if (!Path.IsPathFullyQualified(path)) return false;
                 absolutePath = Path.GetFullPath(path);
                 return true;
             }
 
-            if (!TryGetInvocationDirectory(project, out var invocationDirectory)) return false;
-            absolutePath = Path.GetFullPath(path, invocationDirectory);
+            string? directory;
+            if (invocationRelative)
+            {
+                directory = project.InvocationDirectory;
+                if (directory is null && !TryGetInvocationDirectory(project, out directory)) return false;
+            }
+            else
+            {
+                if (!Path.IsPathFullyQualified(project.FullPath)) return false;
+                directory = Path.GetDirectoryName(Path.GetFullPath(project.FullPath));
+            }
+
+            if (directory is null || !Path.IsPathFullyQualified(directory)) return false;
+            // SDK settings paths can legitimately contain parent components. Resolve them here
+            // before the caller's separate declared-input and filesystem safety checks.
+            absolutePath = Path.GetFullPath(path, directory);
             return true;
         }
         catch (Exception exception) when (IsPathException(exception))
@@ -345,7 +424,7 @@ internal static class CoverageArtifactSettings
     private static bool TryReadUniqueString(JsonElement parent, string name, bool required, out string? value)
     {
         value = null;
-        if (!CoverageJsonProperties.TryGetUniqueProperty(parent, name, out var property, required)) return false;
+        if (!CoverageJsonProperties.TryGetUniqueProperty(parent, name, out var property, required, comparison: StringComparison.OrdinalIgnoreCase)) return false;
         if (property.ValueKind == JsonValueKind.Undefined) return true;
         if (property.ValueKind != JsonValueKind.String) return false;
         value = property.GetString();

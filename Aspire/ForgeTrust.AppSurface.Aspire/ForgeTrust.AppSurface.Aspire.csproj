@@ -4,7 +4,13 @@
         <TargetFramework>net10.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
+        <DefineConstants>$(DefineConstants);APPSURFACE_ASPIRE</DefineConstants>
     </PropertyGroup>
+
+    <ItemGroup>
+      <Compile Include="../../tests/Shared/TestConfigurationReload.cs" Link="TestConfigurationReload.cs" />
+      <Compile Include="../../tests/Shared/TestHostConfiguration.cs" Link="TestHostConfiguration.cs" />
+    </ItemGroup>
 
     <ItemGroup>
       <PackageReference Include="Aspire.Hosting" />

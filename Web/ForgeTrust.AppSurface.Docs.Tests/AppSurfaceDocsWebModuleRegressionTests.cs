@@ -53,7 +53,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
             });
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -94,7 +94,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
             });
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         var exception = await Assert.ThrowsAsync<AppSurfaceDocsHarvestFailedException>(async () => await host.StartAsync());
 
         Assert.Contains(DocHarvestDiagnosticCodes.HarvesterFailed, exception.Message, StringComparison.Ordinal);
@@ -122,7 +122,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -182,7 +182,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
             });
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -443,7 +443,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -486,7 +486,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
 
         var environment = host.Services.GetRequiredService<IHostEnvironment>();
 
@@ -514,7 +514,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -618,7 +618,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                 });
             builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-            using (var host = builder.Build())
+            using (var host = builder.WithTestWebConfigurationDefaults().Build())
             {
                 await host.StartAsync();
 
@@ -795,7 +795,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                 });
             builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-            using var host = builder.Build();
+            using var host = builder.WithTestWebConfigurationDefaults().Build();
             await host.StartAsync();
 
             try
@@ -892,7 +892,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                 });
             builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-            using var host = builder.Build();
+            using var host = builder.WithTestWebConfigurationDefaults().Build();
             await host.StartAsync();
 
             try
@@ -1010,10 +1010,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = CreateStartupContext();
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -1064,10 +1061,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = CreateStartupContext();
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -1182,7 +1176,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
             var module = new AppSurfaceDocsWebModule();
             var context = new StartupContext([], module);
-            var builder = WebApplication.CreateBuilder(
+            var builder = TestHostDefaults.CreateWebBuilder(
                 new WebApplicationOptions
                 {
                     WebRootPath = tempDirectory
@@ -1283,7 +1277,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
 
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         var environment = A.Fake<IWebHostEnvironment>();
@@ -1341,7 +1335,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
         {
             var module = new AppSurfaceDocsWebModule();
             var context = new StartupContext([], module);
-            var builder = WebApplication.CreateBuilder(
+            var builder = TestHostDefaults.CreateWebBuilder(
                 new WebApplicationOptions
                 {
                     WebRootPath = tempDirectory
@@ -1458,7 +1452,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                 });
             builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-            using (var host = builder.Build())
+            using (var host = builder.WithTestWebConfigurationDefaults().Build())
             {
                 await host.StartAsync();
 
@@ -1520,10 +1514,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = CreateStartupContext();
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         app.UsePathBase("/some-base");
@@ -1568,10 +1559,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -1604,10 +1592,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -1695,10 +1680,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -1750,10 +1732,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1796,10 +1775,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1850,7 +1826,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
         File.WriteAllText(Path.Join(brandingDirectory, "favicon.png"), "Default branding path favicon");
         File.WriteAllText(Path.Join(brandingDirectory, "favicon.svg"), "<svg><title>Denied favicon</title></svg>");
 
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = tempDirectory });
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions { ContentRootPath = tempDirectory });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
         builder.Services.AddSingleton(
@@ -1904,10 +1880,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
         var missingDirectory = Path.Join(
             Path.GetTempPath(),
             Path.GetFileName($"{nameof(ConfigureEndpoints_ShouldRejectMissingBrandingAssetsDirectory)}-{Guid.NewGuid():N}"));
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -1946,9 +1919,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
             </svg>
             """);
 
-        var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -2002,9 +1973,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
         File.WriteAllText(Path.Join(brandingDirectory, "notes.txt"), "not a public brand asset");
         File.WriteAllText(Path.Join(tempDirectory, "secret.png"), "Secret");
 
-        var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -2099,9 +2068,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
             </svg>
             """);
 
-        var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
         builder.Services.AddSingleton(
             new AppSurfaceDocsOptions
             {
@@ -2370,10 +2337,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = CreateStartupContext();
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -2405,10 +2369,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = CreateStartupContext();
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         module.ConfigureEndpoints(context, app);
@@ -2441,10 +2402,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
     {
         var module = new AppSurfaceDocsWebModule();
         var context = new StartupContext([], module);
-        var builder = WebApplication.CreateBuilder();
-
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        var builder = CreateDocsHttpBuilder();
 
         using var app = builder.Build();
         app.UsePathBase("/some-base");
@@ -2477,6 +2435,14 @@ public class AppSurfaceDocsWebModuleRegressionTests
         {
             await app.StopAsync();
         }
+    }
+
+    private static WebApplicationBuilder CreateDocsHttpBuilder()
+    {
+        var builder = TestHostDefaults.CreateWebBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
+        return builder;
     }
 
     private static async Task AssertRedirectAsync(HttpClient client, string requestPath, string expectedLocation)
@@ -2649,7 +2615,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                 webHost.UseUrls("http://127.0.0.1:0");
             });
 
-        var host = builder.Build();
+        var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         var server = host.Services.GetRequiredService<IServer>();

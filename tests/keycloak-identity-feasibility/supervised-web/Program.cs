@@ -7,6 +7,7 @@ using ForgeTrust.AppSurface.Auth.Keycloak;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 
 if (args.Length != 1) return 64;
@@ -76,9 +77,15 @@ try
     var webUri = new Uri(webBaseAddress, UriKind.Absolute);
 
     stage = "oidc-registration";
+    // This standalone replay fixture accepts both web host prefixes and no host arguments.
+    var environment = new EnvironmentVariablesConfigurationProvider();
+    environment.Load();
+    string[] hostArgs = environment.TryGet("DOTNET_hostBuilder:reloadConfigOnChange", out _)
+        || environment.TryGet("ASPNETCORE_hostBuilder:reloadConfigOnChange", out _)
+        ? [] : ["--hostBuilder:reloadConfigOnChange=false"];
     var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     {
-        Args = [],
+        Args = hostArgs,
         ContentRootPath = Path.GetDirectoryName(configPath)!,
         EnvironmentName = "Production"
     });

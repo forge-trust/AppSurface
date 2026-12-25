@@ -10,7 +10,7 @@ internal static class CoverageJsonProperties
     /// <param name="name">The property name.</param>
     /// <param name="value">On success, the property's value or an undefined element when an optional property is absent.</param>
     /// <param name="required">Whether the property must be present. Defaults to true.</param>
-    /// <param name="comparison">Use ordinal matching for schema keys (the default) and ordinal ignore-case for MSBuild metadata.</param>
+    /// <param name="comparison">Use ordinal matching for schema keys (the default) and ordinal ignore-case for MSBuild metadata. Duplicates are rejected under the selected comparison.</param>
     /// <returns>Whether the object contains exactly one match or the caller permits an absent property.</returns>
     internal static bool TryGetUniqueProperty(
         JsonElement element, string name, out JsonElement value, bool required = true,

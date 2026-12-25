@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Durable.GoogleCloudTasks;
+using ForgeTrust.AppSurface.Testing;
 using Google.Api.Gax;
 using Google.Api.Gax.Grpc;
 using Google.Cloud.Tasks.V2;
@@ -100,7 +101,7 @@ public sealed class SdkHttp2Tests
         san.AddIpAddress(IPAddress.Loopback);
         certRequest.CertificateExtensions.Add(san.Build());
         using var certificate = certRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-        var builder = WebApplication.CreateSlimBuilder();
+        var builder = TestHostDefaults.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
         {

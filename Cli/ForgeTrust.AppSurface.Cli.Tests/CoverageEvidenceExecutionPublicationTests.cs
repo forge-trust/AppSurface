@@ -36,8 +36,8 @@ public sealed class CoverageEvidenceExecutionPublicationTests
 
     private static CoverageEvidenceExecutionWorkflow CreateWorkflow() => new(
         new CoverageRunWorkflow(
-            new EvidenceCoverageInventoryEdgeTests.FixtureProcessRunner("tests/Sample.Tests/Sample.Tests.csproj"),
-            new EvidenceCoverageInventoryEdgeTests.FixtureReportGenerator(),
+            new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj"),
+            new CoverageEvidenceFixture.ReportGenerator(),
             TimeProvider.System));
 
     private static async Task<(string Solution, string Output)> CreateInputsAsync(string root)

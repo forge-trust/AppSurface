@@ -16,6 +16,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -25,6 +27,21 @@ namespace ForgeTrust.RazorWire.Tests;
 
 public class RazorWireEndpointAuthorizationTests
 {
+    [Fact]
+    public async Task EndpointFixture_DefaultJsonHonorsWebInvocation()
+    {
+        using var invocation = new ConfigurationManager();
+        invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
+        var expected = invocation.GetValue("hostBuilder:reloadConfigOnChange", false);
+        JsonConfigurationProvider[] providers = [];
+        await using var fixture = await RazorWireEndpointFixture.StartAsync(
+            Environments.Production,
+            configureApp: app => providers = ((IConfigurationRoot)app.Configuration)
+                .Providers.OfType<JsonConfigurationProvider>().ToArray());
+        Assert.Contains(providers, provider => provider.Source.Path == "appsettings.json");
+        Assert.All(providers, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
+    }
+
     [Fact]
     public async Task StreamEndpoint_DefaultConfiguration_ReturnsUnauthorizedForAnonymousCaller()
     {
@@ -856,7 +873,7 @@ public class RazorWireEndpointAuthorizationTests
             Action<ILoggingBuilder>? configureLogging = null,
             Action<WebApplication>? configureApp = null)
         {
-            var builder = WebApplication.CreateBuilder(
+            var builder = TestHostDefaults.CreateWebBuilder(
                 new WebApplicationOptions
                 {
                     EnvironmentName = environmentName
@@ -912,7 +929,7 @@ public class RazorWireEndpointAuthorizationTests
             var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
             builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-            var host = builder.Build();
+            var host = builder.WithTestWebConfigurationDefaults().Build();
             await host.StartAsync();
 
             var server = host.Services.GetRequiredService<IServer>();
