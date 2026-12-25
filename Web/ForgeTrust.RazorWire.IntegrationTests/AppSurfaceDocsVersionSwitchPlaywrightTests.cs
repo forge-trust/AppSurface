@@ -212,7 +212,8 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         Assert.Equal(0, await page.Locator("script[data-docs-switch-runtime]").CountAsync());
         await AssertChoicePageFocusAndTargetsAsync(page, "main.docs-version-choice h1");
         await page.ReloadAsync();
-        await AssertChoicePageFocusAndTargetsAsync(page, "main.docs-version-choice h1");
+        await AssertChoicePageReloadKeyboardAsync(page).WaitAsync(TimeSpan.FromSeconds(5));
+        await AssertChoicePageTargetsAsync(page);
         await AssertChoicePageResponsiveLayoutAsync(page);
 
         var targetLink = page.Locator("main.docs-version-choice a").Filter(new LocatorFilterOptions { HasText = "Open this guide" }).First;
@@ -260,7 +261,8 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         });
         await AssertChoicePageFocusAndTargetsAsync(page, "main.docs-version-choice h1");
         await page.ReloadAsync();
-        await AssertChoicePageFocusAndTargetsAsync(page, "main.docs-version-choice h1");
+        await AssertChoicePageReloadKeyboardAsync(page).WaitAsync(TimeSpan.FromSeconds(5));
+        await AssertChoicePageTargetsAsync(page);
         await AssertChoicePageResponsiveLayoutAsync(page);
 
         await page.GotoAsync(new Uri(new Uri(host.BaseUrl), selectedReasonHref).AbsoluteUri);
@@ -301,7 +303,7 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
         await page.GotoAsync(new Uri(new Uri(host.BaseUrl), fallbackHref).AbsoluteUri);
         await AssertChoicePageFocusAndTargetsAsync(page, "main.docs-version-choice h1");
         await page.ReloadAsync();
-        await AssertHostedChoicePageReloadKeyboardAsync(page).WaitAsync(TimeSpan.FromSeconds(5));
+        await AssertChoicePageReloadKeyboardAsync(page).WaitAsync(TimeSpan.FromSeconds(5));
         await AssertChoicePageTargetsAsync(page);
         await AssertChoicePageResponsiveLayoutAsync(page);
 
@@ -856,16 +858,18 @@ public sealed class AppSurfaceDocsVersionSwitchPlaywrightTests : IClassFixture<A
             .Count(value => value == "docs-version-explanation"));
     }
 
-    private static async Task AssertHostedChoicePageReloadKeyboardAsync(IPage page)
+    private static async Task AssertChoicePageReloadKeyboardAsync(IPage page)
     {
         Assert.Equal(0, await page.Locator("script").CountAsync());
         // Reload may restore scroll history without focusing the heading. The URL target
         // must still identify the heading, and the next native Tab must reach recovery.
-        Assert.True(await page.Locator("main.docs-version-choice h1#docs-switch-choices[tabindex='-1']:target")
-            .IsVisibleAsync());
+        var heading = page.Locator("main.docs-version-choice h1#docs-switch-choices[tabindex='-1'][autofocus]:target");
+        Assert.True(await heading.IsVisibleAsync());
         // Chromium can apply fragment focus during rendering, after the load event.
         await WaitForBrowserConditionAsync(page,
             "() => performance.getEntriesByName('first-contentful-paint', 'paint').length > 0");
+        Assert.True(await heading.EvaluateAsync<bool>(
+            "heading => document.activeElement === heading || document.activeElement === document.body"));
         await page.Keyboard.PressAsync("Tab");
         await Assertions.Expect(page.Locator("main.docs-version-choice a").First).ToBeFocusedAsync();
     }

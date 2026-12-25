@@ -14,10 +14,10 @@
     "assets:razorwire:verify": "pnpm --filter @forge-trust/razorwire-assets run verify-generated"
   },
   "devDependencies": {
-    "esbuild": "0.28.1",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "minisearch": "7.2.0"
+    "minisearch": "7.3.0"
   }
 }
