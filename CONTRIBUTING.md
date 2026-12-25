@@ -218,7 +218,7 @@ Source changes also require package checks. Ignored local artifacts in inspected
 For pull requests, `selection.json` reports the root plan’s native coverage decision in `requiresNativeCoverage`.
 Full source coverage includes [native fan-in](./guides/coverage-fan-in.md). Test-only changes outside scoped
 routes use the direct patch gate except when [Keycloak coverage](./guides/coverage-fan-in.md#keycloak-native-coverage)
-requires ARM64 supplements. The standalone [coverage script](./scripts/coverage-solution.sh) always runs
+requires ARM64 supplements. The standalone [coverage script](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) always runs
 full coverage. The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
 uses the validator.
 
