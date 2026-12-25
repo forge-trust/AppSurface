@@ -59,7 +59,7 @@ def stage_project(directory: Path, name: str, version: str) -> dict[str, str]:
     else:
         sdk = 'Microsoft.NET.Sdk'
         packages = (ADAPTER,)
-        sources = ['package-consumer/Program.cs']
+        sources = ['package-consumer/Program.cs', 'integrated-host/IntegratedHost.cs', 'SeedReceipt.cs']
     hashes = {path: stage_source_file(HERE / path, directory / Path(path).name) for path in sources}
     references = ''.join(f'<PackageReference Include="{package}" Version="[{version}]" />' for package in packages)
     project = f'''<Project Sdk="{sdk}">

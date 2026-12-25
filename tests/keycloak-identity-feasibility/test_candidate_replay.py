@@ -36,7 +36,7 @@ class CandidateTests(unittest.TestCase):
             return replay.digest((replay.HERE / name).read_bytes())
 
         files = ('package_consumer.py', 'package_worker.py', 'worker_payload.py', 'replay_environment.py',
-                 'package-consumer/Program.cs', 'supervised-web/Program.cs',
+                 'package-consumer/Program.cs', 'integrated-host/IntegratedHost.cs', 'supervised-web/Program.cs',
                  'SupervisedFixtureTransport.cs', 'SeedReceipt.cs')
         sources = {name: source(name) for name in files}
         sources['global.json'] = source('../../global.json')

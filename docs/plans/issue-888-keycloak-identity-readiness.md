@@ -43,6 +43,21 @@ Release-owner authorization remains **pending**. Use the [combined acceptance ch
 for independent local, native, live and published evidence. [Downstream adoption and CI](https://github.com/forge-trust/skoolit/issues/608)
 remain independent.
 
+## Operator and public host rehearsal
+
+The [test-only operator and non-friend AppHost](../../tests/keycloak-identity-feasibility/integrated-host/README.md)
+exercise separate authority boundaries. The operator requires a named independent authorization and an
+exclusive owner for a reviewed transfer. Only synthetic owner controls are supplied. The public host uses
+ordinary reconciliation with an inspected image and a separate PostgreSQL volume. The
+[combined checkpoints](../../tests/keycloak-identity-feasibility/package-consumer/acceptance.md#combined-barriers)
+require independent observations before seeding and web startup.
+
+For the final candidate, record both role decisions above and the release owner's separate disposition.
+Record the operator, authorization source and lease owner privately. Keep the first-use reading session
+separate from the ten prepared stock groups. Run the [frozen replay](../../tests/keycloak-identity-feasibility/package-consumer/acceptance.md#freeze-and-replay-stock)
+again on the selected revision after any change to the driver, packages, image or workloads. Coverage on
+the integration baseline cannot qualify a native image or a later build.
+
 ## Proof gates
 
 - Use pinned versions and source-bound receipts. The supported local qualification target is a macOS ARM64 AppHost and a Linux ARM64 Docker runtime. Qualify both coverage producers and the existing full solution aggregate and applicable patch thresholds. The local gate uses the complete repository evidence selection on one host.
