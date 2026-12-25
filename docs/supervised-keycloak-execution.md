@@ -97,6 +97,59 @@ Call `RunAsync` with the `DistributedApplication` built from the same builder an
 
 Poll the supervised run's `DiagnosticCode` for readiness. It reports `Pending` through startup, `Ready` after startup succeeds, or the first latched failure code. Once `RunAsync` finishes, it reports the terminal result code.
 
+## Compose a PostgreSQL application
+
+Use [WithPostgres](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedRun.cs) once in place of the preceding `WithSeed` and `WithWeb` calls. This profile requires a confidential client, `RequireIdentitySeed`, empty `SeededUsers` and an explicit `PersistentVolumeName` for Keycloak. The default isolated path still works for either client mode. The [compiled example](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/mixed-resource/host/Program.cs) uses the public API in Release.
+
+Supply four [portable workloads](#defaults-and-constraints) and two separate same-builder secret parameters. Select creation **only** on deliberate first use. Save the creating run's `OwnerId` in durable application settings **before** calling `RunAsync`. Startup can fail after the volume has been created. Keep the original ID across all restarts. If it is missing or a first attempt was interrupted, stop and investigate [ownership and recovery](#shutdown-and-guarded-recovery) before proceeding.
+
+```csharp
+var data = initializeNewDatabase
+    ? AppSurfaceKeycloakPostgresVolume.Create("portal-dev-data")
+    : AppSurfaceKeycloakPostgresVolume.Reuse("portal-dev-data", originalCreatorOwnerId);
+run.WithPostgres(new()
+{
+    DatabaseName = "school_portal",
+    DataVolume = data,
+    DatabasePassword = builder.AddParameter("database-owner", secret: true),
+    ReaderPassword = builder.AddParameter("database-reader", secret: true),
+    Migration = migration,
+    IdentitySeed = identitySeed,
+    SubjectMapping = subjectMapping,
+    Web = web
+});
+return (await run.RunAsync(builder.Build(), cancellationToken)).ExitCode;
+```
+
+The [declaration](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedPostgres.cs) requires an application database name of 1–63 lowercase ASCII letters, digits or underscores beginning with a letter. `postgres`, `template0` and `template1` are reserved. Use distinct physical volume names (2–128 Docker name characters) and unique workload names. The adapter reserves `app-postgres` for the single Aspire session container. Preload [PostgreSQL 16.16 at the exact digest](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/SupervisedPostgresDependency.cs) on the same local daemon used by Aspire and the supervisor. Pulling, persistent server processes, custom images, external endpoints and additional graph resources beyond parameters are excluded.
+
+### Move an existing project-based AppHost
+
+Select a separate supervised profile **before** composing the existing resource graph. Keep the old profile for ordinary development until the application proves its data migration and new connection policy. The adapter does not run host project processes or infer a role from a project name, a reference or a wait annotation.
+
+| Existing responsibility | Explicit supervised equivalent |
+| --- | --- |
+| Profile selects web and recursively adds dependencies | Select this complete group. Omit the old server, database, migration, seed and web registrations from this branch. |
+| Persistent Aspire PostgreSQL server and `PostgresDatabaseResource` | Carry the logical application database name into `DatabaseName`. Use a separate dedicated volume. DCP starts a session server for each run. |
+| Migration project that waits for the database | Publish the framework-dependent project and declare its output, DLL and nonsecret switches as `Migration`. Provision the application login and minimum grants in that migration. |
+| Realm reconciliation and founder setup | Leave [managed realm state](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#identity-credential-bindings) to the packaged worker. Put application-specific identity work in `IdentitySeed`, then validate its issuer, subject and run id and bind the existing account in `SubjectMapping`. Reject conflicting rows. |
+| Web project with a connection reference and completion waits | Supply a portable `Web` payload. Build a local socket connection in memory using the application login. Keep [OIDC](../Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/README.md) and data access in the runtime, with no Aspire dependency. |
+
+**Existing data requires an application decision.** `Create` refuses existing volumes. `Reuse` requires the original creation label binding the creator, Keycloak volume, PostgreSQL volume and database name. Missing, unrelated, attached or unlabelled volumes fail preparation. The label identifies a local test volume under a trusted daemon. It cannot authenticate a backup, detect edits within the database, or authorize importing a legacy data directory. Leave existing data untouched. If preservation is required, stay on the old profile until a reviewed logical export, restore to separate storage, role conversion and account verification have been arranged by the consumer. The [downstream migration](https://github.com/forge-trust/skoolit/issues/608) owns these choices.
+
+### Ordering and private connections
+
+The supervisor waits for the [realm worker](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md#realm-ready-worker-package-payload) to exit zero. It then requires both Aspire running state and healthy final postmaster within 45 seconds. Once the expected server is attached and healthy, the supervisor checks the prepared volume identity again. A missing or replaced volume blocks migration, even if Docker created a healthy new database under the same name. Migration, identity seed and subject mapping each have the configured `LocalSeedTimeout` and must exit zero in that order before web. Health is checked before every launch and during monitoring. Startup failure or cancellation prevents dependent launches. Loss after readiness fails the run.
+
+| Consumer | Access |
+| --- | --- |
+| PostgreSQL | Password file for bootstrap, explicit `POSTGRES_DB`, SCRAM over Unix socket only, no TCP listener or published port. Keep the owner password stable on reuse. |
+| Migration and subject mapping | Adapter-supplied `DatabasePassword` and `ReaderPassword` in `/proof/private/input.json`. Connect as `postgres` on `/var/run/postgresql`, port 5432, using adapter-supplied `PGDATABASE`. |
+| Identity seed | Its own typed `PrivateInputs` only. No socket. Write a run-bound, nonsecret receipt in `/proof/state` for the mapping step. |
+| Web | Same socket and `PGDATABASE`, reader password in `/proof/database/password`, read-only shared state and the normal sealed client handoff. The application selects the login and privileges. |
+
+Use distinct identity, database and reader credentials. Keep credentials out of arguments, environment, public configuration, shared receipts and logs. Only the identity seed may declare private inputs. The [example migration and mapping](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/mixed-resource/database/README.md) illustrate an application-owned schema and receipt format. The supervisor enforces sequencing and successful exit. It cannot verify arbitrary application SQL or identity semantics.
+
 ## Defaults and constraints
 
 [`AppSurfaceKeycloakSupervisedOptions`](../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/AppSurfaceKeycloakSupervisedOptions.cs) supplies these defaults:
@@ -268,7 +321,15 @@ daemon-side operation may still commit later. Marker schema 3 also
 requires the established owner fence when an anchor is recorded; historical schemas are rejected conservatively.
 The [branded fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#image-and-launch-handoff)
 switches to schema 4 when it records a branded server intent. Recovery then requires the wrapper and public link
-digest. Stock runs stay on schema 3. Older readers cannot clear a schema 4 marker.
+digest. Isolated stock runs stay on schema 3. [PostgreSQL composition](#compose-a-postgresql-application)
+records schema 5 at the end of staging and keeps any branded launch evidence. Readers that do not recognize a
+schema must refuse to clear it. DCP stops PostgreSQL inside the same 30-second deadline. Cleanup and guarded
+recovery require the original labelled volume identity, no remaining database attachments and no foreign socket
+consumers. If the host stopped between container creation and recording its ID, recovery accepts the ID resolved by exact name only after verifying the owner, execution profile, socket mount and stopped state. The supervisor never removes the database or socket volume and never kills an attached server.
+Each run can leave a named socket volume (`mixed-socket-<OwnerId>`). The owner can retire that exact temporary
+volume only after verifying a clean stop, its original identity and zero attachments. Preserve it on uncertainty.
+If DCP is still attached after host loss, investigate the owning session before attempting recovery. Use the
+failed run's owner id for recovery and the original creator id for subsequent database reuse.
 Unknown in-flight operations and unsupported failure windows retain state for further investigation rather than
 granting a manual clear or replay. The no-reconnect heartbeat assumes the qualified host and daemon; it is not
 an authentication mechanism against either principal or protection from a frozen/failed Docker VM.

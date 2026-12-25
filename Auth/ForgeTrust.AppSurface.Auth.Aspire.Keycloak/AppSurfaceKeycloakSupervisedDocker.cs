@@ -398,8 +398,12 @@ internal sealed class SupervisedDocker
 /// <param name="Scope">Verified volume scope; only <c>local</c> is accepted.</param>
 /// <param name="CreatedAt">Creation timestamp string returned by Docker.</param>
 /// <param name="Mountpoint">Absolute local mountpoint, excluding comma, NUL, and line breaks.</param>
-/// <remarks>Record equality compares all five verified values using their normal ordinal string equality.</remarks>
-internal sealed record SupervisedVolume(string Name, string Driver, string Scope, string CreatedAt, string Mountpoint);
+/// <remarks>Record equality compares all verified fields, including any PostgreSQL binding, using ordinal string equality.</remarks>
+internal sealed record SupervisedVolume(string Name, string Driver, string Scope, string CreatedAt, string Mountpoint)
+{
+    /// <summary>Creation binding on a dedicated supervised application volume. Never accept it as Keycloak data.</summary>
+    public string? PostgresBinding { get; init; }
+}
 
 /// <summary>Typed identity and liveness observation returned by <see cref="SupervisedDocker.ContainerStateAsync"/>.</summary>
 /// <param name="Id">Full native 64-character lowercase hexadecimal container identifier.</param>

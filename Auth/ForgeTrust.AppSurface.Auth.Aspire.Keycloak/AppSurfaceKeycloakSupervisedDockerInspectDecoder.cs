@@ -54,8 +54,8 @@ internal static class SupervisedDockerInspectDecoder
         return (state, execution, host);
     }
 
-    private static bool IsValidMountpoint(string value) => Path.IsPathFullyQualified(value)
-        && value.StartsWith("/", StringComparison.Ordinal)
+    /// <summary>Checks an absolute path from the Linux Docker daemon in both inventory and recovery records.</summary>
+    internal static bool IsValidMountpoint(string? value) => value is ['/', ..]
         && !value.Contains('\n') && !value.Contains('\r') && !value.Contains('\0') && !value.Contains(',');
 
     private static SupervisedVolume ReadObservedVolume(JsonElement volume, string expectedName, string? expectedCreator)
@@ -80,7 +80,9 @@ internal static class SupervisedDockerInspectDecoder
             || labels.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
             throw Failure();
 
-        return new SupervisedVolume(name, driver, scope, createdAt, mountpoint);
+        var binding = labels.ValueKind == JsonValueKind.Object && TryGetOptionalProperty(labels, SupervisedPostgresDependency.VolumeLabel, out _)
+            ? RequiredString(labels, SupervisedPostgresDependency.VolumeLabel) : null;
+        return new SupervisedVolume(name, driver, scope, createdAt, mountpoint) { PostgresBinding = binding };
     }
 
     private static SupervisedContainerState ReadContainerState(JsonElement item, JsonElement configuration,

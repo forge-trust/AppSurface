@@ -46,6 +46,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
     [SupportedOSPlatform("macos")]
     [InlineData("seed-missing", "ASKEYC028", 0, 0)]
     [InlineData("web-missing", "ASKEYC028", 0, 0)]
+    [InlineData("undeclared-postgres", "ASKEYC028", 0, 0)]
     [InlineData("foreign-executable", "ASKEYC028", 0, 0)]
     [InlineData("public-input-collision", "ASKEYC028", 0, 0)]
     [InlineData("image-missing", "ASKEYC028", 1, 0)]
@@ -133,6 +134,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 resource.Resource.WithVolume(volumeName, dataTarget);
                 resource.Resource.WithVolume("another-fixture-volume", dataTarget);
             }
+            if (scenario == "undeclared-postgres") builder.AddContainer("app-postgres", "postgres", "16.16");
             if (scenario == "foreign-executable") builder.AddExecutable("foreign", "/usr/bin/false", root);
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
             if (scenario == "image-missing")
