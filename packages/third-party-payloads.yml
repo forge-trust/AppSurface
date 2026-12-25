@@ -65,7 +65,7 @@ notices:
   - id: docs-minisearch-embedded-runtime
     package_id: ForgeTrust.AppSurface.Docs
     component: MiniSearch
-    version: 7.2.0
+    version: 7.3.0
     license: MIT
     source_url: https://lucaong.github.io/minisearch/
     payload_patterns:
@@ -75,14 +75,14 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - MiniSearch
-      - 7.2.0
+      - 7.3.0
       - MIT
     source_paths:
       - Web/package.json
       - Web/ForgeTrust.AppSurface.Docs/THIRD-PARTY-NOTICES.md
       - Web/ForgeTrust.AppSurface.Docs/wwwroot/docs/minisearch.min.js
     version_source_path: Web/package.json
-    version_source_contains: '"minisearch": "7.2.0"'
+    version_source_contains: '"minisearch": "7.3.0"'
   - id: tailwind-build-task-clwrap
     package_id: ForgeTrust.AppSurface.Web.Tailwind
     component: CliWrap
