@@ -1,5 +1,3 @@
-using Microsoft.Playwright;
-
 namespace ForgeTrust.RazorWire.IntegrationTests;
 
 /// <summary>Coordinates Chromium provisioning for the test process.</summary>

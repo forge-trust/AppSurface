@@ -18,12 +18,13 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         return (fixture, dotnet, await GetSdkBasePathAsync(dotnet, fixture.Root));
     }
 
-    private static EvidenceCoverageScope FixtureScope() =>
-        new(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
-
-    private static EvidenceProfile ScopedProfile() =>
-        new("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", FixtureScope())], []);
+    private static EvidenceProfile ScopedProfile(string? configuration = null, IReadOnlyList<string>? projects = null)
+    {
+        var scope = new EvidenceCoverageScope(projects ?? ["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
+        var producer = ScopedCoverageProducer.Declaration("scoped-fixture", scope);
+        if (configuration is not null) producer = producer with { CoverageExecution = new(configuration) };
+        return new("scoped", EvidenceProfileScope.Targeted, [], [producer], []);
+    }
 
     private static EvidenceProfile SolutionProfile() =>
         new("solution", EvidenceProfileScope.Targeted, [],
@@ -35,12 +36,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
     public async Task CoverageIdentity_UsesScopedProjectsAndTheirConfigurationAndRejectsUnsafeInputs()
     {
         var (fixture, dotnet, sdkBasePath) = await CreateFixtureAsync();
-        var scope = FixtureScope();
-        var producer = ScopedCoverageProducer.Declaration("scoped-fixture", scope) with
-        {
-            CoverageExecution = new("Release"),
-        };
-        var profile = new EvidenceProfile("scoped", EvidenceProfileScope.Targeted, [], [producer], []);
+        var profile = ScopedProfile("Release");
         var settlement = new RepositoryCommandSettlement();
         var calls = 0;
         Task<EvidenceCommandResult> Evaluate(EvidenceCommandRequest request, CancellationToken token)
@@ -62,18 +58,12 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var initialCalls = calls;
 
         // Scoped execution selects explicit projects even when they are outside the solution.
-        var outsideSolution = profile with
-        {
-            Producers = [producer with { CoverageScope = scope with { Projects = ["Tests/Other.Tests.csproj"] } }],
-        };
+        var outsideSolution = ScopedProfile("Release", ["Tests/Other.Tests.csproj"]);
         Assert.NotNull(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, outsideSolution, settlement, Evaluate,
             CancellationToken.None, sdkBasePath));
         Assert.Equal(initialCalls + 1, calls);
 
-        var missingProject = profile with
-        {
-            Producers = [producer with { CoverageScope = scope with { Projects = ["Tests/Missing.Tests.csproj"] } }],
-        };
+        var missingProject = ScopedProfile("Release", ["Tests/Missing.Tests.csproj"]);
         Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, missingProject, settlement, Evaluate,
             CancellationToken.None, sdkBasePath));
         Assert.Equal(initialCalls + 1, calls);
@@ -112,11 +102,8 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         Assert.NotNull(initial);
         Assert.NotNull(scopedInitial);
         Assert.NotEqual(initial, scopedInitial); // Different producers bind distinct selections even in Release.
-        var producer = Assert.Single(scoped.Producers);
-        var release = scoped with { Producers = [producer with { CoverageExecution = new("Release") }] };
-        var debug = scoped with { Producers = [producer with { CoverageExecution = new("Debug") }] };
-        Assert.Equal(scopedInitial, await Capture(release));
-        var debugIdentity = await Capture(debug);
+        Assert.Equal(scopedInitial, await Capture(ScopedProfile("Release")));
+        var debugIdentity = await Capture(ScopedProfile("Debug"));
         Assert.NotNull(debugIdentity);
         Assert.NotEqual(scopedInitial, debugIdentity);
         Assert.Equal(initial, await Capture(solution));
@@ -197,8 +184,6 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var (fixture, dotnet, sdk) = await CreateFixtureAsync();
         var settlement = new RepositoryCommandSettlement();
         var solution = EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId);
-        var scope = FixtureScope();
-        var scoped = ScopedCoverageProducer.Declaration("scoped-fixture", scope);
         var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [], [solution], []);
         Task<EvidenceCommandResult> Unexpected(EvidenceCommandRequest _, CancellationToken __) =>
             throw new Xunit.Sdk.XunitException("An invalid selection must not probe.");
@@ -211,15 +196,9 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         Assert.Null(await Capture(profile, root: TestPathUtils.PathUnder(fixture.Root, "Tests")));
         Assert.Null(await Capture(profile with { Producers = [] }));
         Assert.Null(await Capture(profile with { Producers = [solution with { Kind = "unknown" }] }));
-        Assert.Null(await Capture(profile with { Producers = [scoped with { CoverageScope = scope with { Projects = [] } }] }));
-        Assert.Null(await Capture(profile with
-        {
-            Producers = [scoped with { CoverageScope = scope with { Projects = ["Tests/Fixture.Tests.csproj", "tests/fixture.tests.csproj"] } }],
-        }));
-        Assert.Null(await Capture(profile with
-        {
-            Producers = [scoped with { CoverageScope = scope with { Projects = ["../Fixture.Tests.csproj"] } }],
-        }));
+        Assert.Null(await Capture(ScopedProfile(projects: [])));
+        Assert.Null(await Capture(ScopedProfile(projects: ["Tests/Fixture.Tests.csproj", "tests/fixture.tests.csproj"])));
+        Assert.Null(await Capture(ScopedProfile(projects: ["../Fixture.Tests.csproj"])));
     }
 
     [Fact]

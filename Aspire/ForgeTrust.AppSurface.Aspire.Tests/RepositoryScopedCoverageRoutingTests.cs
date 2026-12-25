@@ -15,6 +15,7 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 [Collection("Native evidence program")]
 public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
 {
+    private const string CliTest = "Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTests.cs";
     private const string ConfigSource = "Config/ForgeTrust.AppSurface.Config/AppSurfaceConfigKey.cs";
     private const string ConfigTest = "Config/ForgeTrust.AppSurface.Config.Tests/LogicalKeyContractTests.cs";
     private const string GoogleSource = "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/AppSurfaceGoogleSecretManagerModule.cs";
@@ -51,10 +52,10 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         // Repeated Aspire or CLI runs risk the job deadline. Promotion keeps the package and native checks.
         { [ConfigSource, GoogleSource], null, ["package-checks", "solution-coverage"], true },
         { [ConfigSource, AutofacSource], "coverage", ["solution-coverage"], true },
-        { [GoogleSource, "Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTests.cs"], "coverage", ["solution-coverage"], true },
+        { [GoogleSource, CliTest], "coverage", ["solution-coverage"], true },
         { [GoogleSource, AutofacSource], "packages", ["package-checks"], true },
         // Different long suites alone do not trigger promotion.
-        { [AutofacSource, "Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTests.cs"], "coverage",
+        { [AutofacSource, CliTest], "coverage",
             ["scoped-dependency-autofac", "scoped-tests-cli-tests"], false },
         // Source plus its tests selects both scoped routes.
         { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs", "Web/ForgeTrust.AppSurface.Web.Push.Tests/X.cs"], "coverage",
@@ -73,7 +74,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         // Package documentation stays a package-only check.
         { ["Web/ForgeTrust.AppSurface.Web.Push/README.md"], null, ["package-checks"], false },
         // A test-only change runs only the changed test project.
-        { ["Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTests.cs"], "coverage", ["scoped-tests-cli-tests"], false },
+        { [CliTest], "coverage", ["scoped-tests-cli-tests"], false },
         { ["ForgeTrust.AppSurface.Core.Tests/X.cs"], "coverage", ["scoped-tests-core-tests"], false },
         // A test project another test project compiles against brings its dependent along.
         { ["examples/durable-external-activation.tests/X.cs"], "coverage", ["scoped-tests-durableexternalactivationexample-tests"], false },
@@ -251,46 +252,44 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     })]
     public async Task ConfigRoutes_UseTwoParallelSlotsWithoutExclusiveProjects(string path, string route, string[] expectedProjects)
     {
-        var (plan, _) = await PlanAsync([path], "coverage");
-        var producer = Assert.Single(plan.Profile.Producers);
-
-        Assert.Equal(route, producer.Id);
-        Assert.Equal(expectedProjects.Order(StringComparer.Ordinal), producer.CoverageScope!.Projects.Order(StringComparer.Ordinal));
-
-        var nestedPolicy = ScopedCoverageProducer.NestedPolicy(producer, _repository);
-        var nestedProducer = Assert.Single(Assert.Single(nestedPolicy.Profiles).Producers);
+        var (scope, execution) = await PlanScopedRouteAsync(path, route);
+        Assert.Equal(expectedProjects.Order(StringComparer.Ordinal), scope.Projects.Order(StringComparer.Ordinal));
         // A mixed schedule can also have two slots. Require the plain schedule with no exclusive projects.
-        Assert.Equal(new EvidenceCoverageExecutionOptions(Configuration: "Release", Parallelism: 2), nestedProducer.CoverageExecution);
+        Assert.Equal(new EvidenceCoverageExecutionOptions(Configuration: "Release", Parallelism: 2), execution);
     }
 
     [Theory]
-    [InlineData(ConfigSource, "scoped-config", "ForgeTrust.AppSurface.Config", 21)]
-    [InlineData(GoogleSource, "scoped-config-google-secret-manager", "ForgeTrust.AppSurface.Config.GoogleSecretManager", 4)]
-    [InlineData(AutofacSource, "scoped-dependency-autofac", "ForgeTrust.AppSurface.Dependency.Autofac", 2)]
-    public async Task SourceRoutes_KeepTheirAssemblyAndHostedSchedule(string path, string route, string assembly, int projectCount)
+    [InlineData(ConfigSource, "scoped-config", "ForgeTrust.AppSurface.Config", 21, new string[]
     {
-        var (plan, _) = await PlanAsync([path], "coverage");
-        var producer = Assert.Single(plan.Profile.Producers);
-        Assert.Equal(route, producer.Id);
-        var scope = Assert.IsType<EvidenceCoverageScope>(producer.CoverageScope);
+        "Web/ForgeTrust.RazorWire.Cli.Tests/ForgeTrust.RazorWire.Cli.Tests.csproj",
+        "examples/auth-web-razorwire-proof.tests/AuthWebRazorWireProofExample.Tests.csproj",
+    })]
+    [InlineData(GoogleSource, "scoped-config-google-secret-manager", "ForgeTrust.AppSurface.Config.GoogleSecretManager", 4, null)]
+    [InlineData(AutofacSource, "scoped-dependency-autofac", "ForgeTrust.AppSurface.Dependency.Autofac", 2, null)]
+    public async Task SourceRoutes_KeepTheirAssemblyAndHostedSchedule(
+        string path, string route, string assembly, int projectCount, string[]? exclusiveProjects)
+    {
+        var (scope, execution) = await PlanScopedRouteAsync(path, route);
         Assert.Equal(assembly, Assert.Single(scope.Sources).Assembly);
         Assert.Equal(projectCount, scope.Projects.Count);
         Assert.Contains(scope.Projects, project => Path.GetFileName(project) == assembly + ".Tests.csproj");
         Assert.Contains(scope.Projects, project => Path.GetFileName(project) == "ForgeTrust.AppSurface.Aspire.Tests.csproj");
-
-        var nested = ScopedCoverageProducer.NestedPolicy(producer, _repository);
-        var execution = Assert.IsType<EvidenceCoverageExecutionOptions>(Assert.Single(Assert.Single(nested.Profiles).Producers).CoverageExecution);
         Assert.Equal("Release", execution.Configuration);
         Assert.Equal(2, execution.Parallelism);
-        if (path == ConfigSource)
-        {
-            Assert.Equal(["Web/ForgeTrust.RazorWire.Cli.Tests/ForgeTrust.RazorWire.Cli.Tests.csproj",
-                "examples/auth-web-razorwire-proof.tests/AuthWebRazorWireProofExample.Tests.csproj"], execution.ExclusiveTestProjects);
-        }
-        else
-        {
-            Assert.Null(execution.ExclusiveTestProjects);
-        }
+        Assert.Equal(exclusiveProjects, execution.ExclusiveTestProjects);
+    }
+
+    private async Task<(EvidenceCoverageScope Scope, EvidenceCoverageExecutionOptions Execution)> PlanScopedRouteAsync(
+        string path, string expectedRoute)
+    {
+        var (plan, _) = await PlanAsync([path], "coverage");
+        var producer = Assert.Single(plan.Profile.Producers);
+        Assert.Equal(expectedRoute, producer.Id);
+        var scope = Assert.IsType<EvidenceCoverageScope>(producer.CoverageScope);
+        var nested = ScopedCoverageProducer.NestedPolicy(producer, _repository);
+        var profile = Assert.Single(nested.Profiles);
+        var execution = Assert.Single(profile.Producers).CoverageExecution;
+        return (scope, Assert.IsType<EvidenceCoverageExecutionOptions>(execution));
     }
 
     [Theory]
@@ -298,7 +297,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [InlineData(GoogleSource)]
     [InlineData(AutofacSource)]
     [InlineData("Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs")]
-    [InlineData("Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunTests.cs")]
+    [InlineData(CliTest)]
     [InlineData("Web/ForgeTrust.AppSurface.Web.Push/README.md")]
     public async Task FullCoverage_ForcesTheRepositoryWideGateWhateverTheChangeSelects(string path)
     {

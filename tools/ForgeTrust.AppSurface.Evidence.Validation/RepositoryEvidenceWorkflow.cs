@@ -511,8 +511,13 @@ internal static class RepositoryEvidenceWorkflow
     }
 
     /// <summary>Whether a selected profile needs any coverage producer: the repository-wide gate or a scoped route.</summary>
-    internal static bool RequiresCoverage(EvidenceProfile profile) =>
-        profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || ScopedCoverageProducer.IsScoped(producer));
+    internal static bool RequiresCoverage(EvidenceProfile profile) => profile.Producers.Any(IsCoverage);
+
+    private static bool IsCoverage(EvidenceProducerDeclaration producer) =>
+        IsSolutionCoverage(producer) || ScopedCoverageProducer.IsScoped(producer);
+
+    private static bool IsSolutionCoverage(EvidenceProducerDeclaration producer) =>
+        producer.Id == EvidenceProducerCatalog.SolutionCoverageId;
 
     private static bool RetainsRepositoryChecks(EvidenceProfile profile) =>
         EvidenceProducerCatalog.RepositoryIds.All(id => profile.Producers.Any(producer => producer.Id == id));
@@ -603,8 +608,11 @@ internal static class RepositoryEvidenceWorkflow
     /// <summary>Owns coverage decisions from the unprojected plan and their use in each execution lane.</summary>
     private sealed class CoverageRoute
     {
+        // Only a promoted route needs to add the solution producer from the conservative profile.
+        private enum SolutionSelection { None, FromPolicy, Promoted }
+
         private readonly EvidencePlan _root;
-        private readonly bool _hasSolutionCoverage;
+        private readonly SolutionSelection _solution;
         private readonly bool _requiresKeycloakNativeCoverage;
         private readonly bool _requiresNativeCoverage;
         private readonly bool _useV3FanIn;
@@ -612,14 +620,12 @@ internal static class RepositoryEvidenceWorkflow
         internal CoverageRoute(EvidencePlan root)
         {
             _root = root;
-            _hasSolutionCoverage = root.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
             var eventName = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME");
             _requiresKeycloakNativeCoverage = RequiresKeycloakNativeCoverage(root, includeReplayFixtures: eventName == "push");
-            UsesSolutionCoverage = _hasSolutionCoverage || _requiresKeycloakNativeCoverage || RepeatsLongSuite(root.Profile);
+            _solution = SelectSolutionCoverage(root.Profile);
             // The matrix follows the unforced root decision, even when the coverage lane is forced on main.
             _requiresNativeCoverage = _requiresKeycloakNativeCoverage || (UsesSolutionCoverage
-                && root.Profile.Producers.Any(producer => producer.Id != EvidenceProducerCatalog.SolutionCoverageId
-                    && !ScopedCoverageProducer.IsScoped(producer))
+                && root.Profile.Producers.Any(producer => !IsCoverage(producer))
                 && !IsToolManifestOnlyChange(root.ChangedPaths));
             _useV3FanIn = eventName switch
             {
@@ -629,8 +635,14 @@ internal static class RepositoryEvidenceWorkflow
             };
         }
 
-        // Native lifecycle ownership follows the effective coverage lane, including promoted routes.
-        private bool UsesSolutionCoverage { get; }
+        private bool UsesSolutionCoverage => _solution != SolutionSelection.None;
+
+        private SolutionSelection SelectSolutionCoverage(EvidenceProfile profile)
+        {
+            if (profile.Producers.Any(IsSolutionCoverage)) return SolutionSelection.FromPolicy;
+            if (_requiresKeycloakNativeCoverage || RepeatsLongSuite(profile)) return SolutionSelection.Promoted;
+            return SolutionSelection.None;
+        }
 
         /// <summary>
         /// Each scoped producer collects independently. Repeating Aspire or CLI across producers can
@@ -648,7 +660,7 @@ internal static class RepositoryEvidenceWorkflow
         internal int ResolveExecutionContract(RepositoryEvidenceRequest request, EvidencePlan plan, bool hasLocalSourceVerification)
         {
             var version = request.NativeCoverageContractVersion ?? 2;
-            var selectsSolution = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
+            var selectsSolution = plan.Profile.Producers.Any(IsSolutionCoverage);
             if (request.NativeCoverageContractVersion is not null && !selectsSolution)
                 throw new ValidationUsageException("--native-coverage-contract-version requires a plan that selects solution coverage.");
             if (request.Operation == RepositoryEvidenceOperation.Run && _useV3FanIn && _requiresKeycloakNativeCoverage
@@ -663,7 +675,7 @@ internal static class RepositoryEvidenceWorkflow
             requiresPackage = RequiresPackage(plan.Profile),
             hasProducers = plan.Profile.Producers.Count > 0,
             requiresCoverage = RequiresCoverage(plan.Profile),
-            requiresSolutionCoverage = plan.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId),
+            requiresSolutionCoverage = plan.Profile.Producers.Any(IsSolutionCoverage),
             requiresScopedCoverage = plan.Profile.Producers.Any(ScopedCoverageProducer.IsScoped),
             scopedCoverageIncludesTransport = plan.Profile.Producers.Any(producer => ScopedCoverageProducer.IsScoped(producer)
                 && producer.CoverageScope!.Projects.Contains(RepositoryTestProducer.TransportProject, StringComparer.Ordinal)),
@@ -678,7 +690,6 @@ internal static class RepositoryEvidenceWorkflow
         internal EvidencePlan ProjectScope(EvidencePolicy policy, string scope, bool fullCoverage, string? lifecycle = null)
         {
             var root = _root;
-            var promoteSolutionCoverage = !_hasSolutionCoverage && UsesSolutionCoverage;
             var redundantScoped = UsesSolutionCoverage
                 && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
             if (scope == "all" && !redundantScoped) return root;
@@ -686,8 +697,8 @@ internal static class RepositoryEvidenceWorkflow
             {
                 "all" => !ScopedCoverageProducer.IsScoped(producer),
                 "native" => producer.Id is EvidenceProducerCatalog.PackedStorageId or EvidenceProducerCatalog.InstalledConsumerId,
-                "coverage" when fullCoverage => producer.Id == EvidenceProducerCatalog.SolutionCoverageId,
-                "coverage" => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || (!redundantScoped && ScopedCoverageProducer.IsScoped(producer)),
+                "coverage" when fullCoverage || redundantScoped => IsSolutionCoverage(producer),
+                "coverage" => IsCoverage(producer),
                 _ => producer.Id == EvidenceProducerCatalog.PackageChecksId,
             };
             // Resolve the shared decision first, then represent its projection as a deterministic
@@ -695,9 +706,9 @@ internal static class RepositoryEvidenceWorkflow
             var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
             var fallback = Project(conservative, Includes);
             var selected = fullCoverage ? fallback : Project(root.Profile, Includes);
-            if (!fullCoverage && promoteSolutionCoverage && scope is "all" or "coverage")
+            if (!fullCoverage && _solution == SolutionSelection.Promoted && scope is "all" or "coverage")
             {
-                var solution = Project(conservative, producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
+                var solution = Project(conservative, IsSolutionCoverage);
                 selected = selected with
                 {
                     Producers = [.. selected.Producers, .. solution.Producers],
