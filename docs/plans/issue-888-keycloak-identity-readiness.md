@@ -45,16 +45,16 @@ remain independent.
 
 ## Operator and public host rehearsal
 
-The [test-only operator and non-friend AppHost](../../tests/keycloak-identity-feasibility/integrated-host/README.md)
+The [test-only operator and non-friend AppHost](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/README.md)
 exercise separate authority boundaries. The operator requires a named independent authorization and an
 exclusive owner for a reviewed transfer. Only synthetic owner controls are supplied. The public host uses
 ordinary reconciliation with an inspected image and a separate PostgreSQL volume. The
-[combined checkpoints](../../tests/keycloak-identity-feasibility/package-consumer/acceptance.md#combined-barriers)
+[combined checkpoints](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/package-consumer/acceptance.md#combined-barriers)
 require independent observations before seeding and web startup.
 
 For the final candidate, record both role decisions above and the release owner's separate disposition.
 Record the operator, authorization source and lease owner privately. Keep the first-use reading session
-separate from the ten prepared stock groups. Run the [frozen replay](../../tests/keycloak-identity-feasibility/package-consumer/acceptance.md#freeze-and-replay-stock)
+separate from the ten prepared stock groups. Run the [frozen replay](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/package-consumer/acceptance.md#freeze-and-replay-stock)
 again on the selected revision after any change to the driver, packages, image or workloads. Coverage on
 the integration baseline cannot qualify a native image or a later build.
 
