@@ -47,7 +47,7 @@ public sealed class PreflightConsumerTemplateTests : IDisposable
             reference => (string)reference.Attribute("Version")!,
             StringComparer.Ordinal);
         Assert.Equal("10.0.4", explicitPackageReferences["Npgsql"]);
-        Assert.Equal("4.13.0", explicitPackageReferences["Testcontainers.PostgreSql"]);
+        Assert.Equal("4.17.0", explicitPackageReferences["Testcontainers.PostgreSql"]);
         Assert.Equal("10.0.16", explicitPackageReferences["Microsoft.Extensions.DependencyInjection"]);
         Assert.Equal("2026.0.1", explicitPackageReferences["SSH.NET"]);
         Assert.Equal(4, explicitPackageReferences.Count);

@@ -1,3 +1,4 @@
+using DotNet.Testcontainers.Builders;
 using ForgeTrust.AppSurface.Testing;
 using Testcontainers.PostgreSql;
 
@@ -42,7 +43,7 @@ internal static class DurableTestContainer
             .WithUsername("appsurface")
             .WithPassword("appsurface-test-password")
             .WithCreateParameterModifier(PostgreSqlTestPortBindings.BindLocalDaemonToLoopback)
-            .WithResourceMapping(recipePath, "/tmp")
+            .WithResourceMapping(FilePath.Of(recipePath), DirectoryPath.Of("/tmp"))
             .WithCleanUp(true)
             .Build();
     }

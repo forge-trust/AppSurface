@@ -11,7 +11,7 @@ npm restores the versions and integrity hashes recorded in
 | [React](https://github.com/facebook/react) | 19.3.1 | MIT |
 | [React DOM](https://github.com/facebook/react) | 19.3.1 | MIT |
 | [IBM Plex Sans via Fontsource](https://github.com/fontsource/fontsource) | 5.3.1 | SIL Open Font License 1.1 |
-| [esbuild](https://github.com/evanw/esbuild) | 0.28.1 | MIT |
+| [esbuild](https://github.com/evanw/esbuild) | 0.28.2 | MIT |
 | [Motion](https://github.com/motiondivision/motion) | 14.14.0 | MIT |
 
 The dependency closure and upstream source references are recorded in the

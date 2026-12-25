@@ -996,7 +996,7 @@ jobs:
       (needs.observation-worker-qualification.result == 'success' ||
       (github.event_name != 'pull_request' && needs.coverage-evidence-plan.outputs.requires_coverage != 'true' &&
       needs.observation-worker-qualification.result == 'skipped')) }}
-    # Microsoft.Playwright 1.60.0 supports this image; ubuntu-latest may advance beyond its host table.
+    # Keep the runner within the Linux versions supported by the Microsoft.Playwright pin in Directory.Packages.props.
     runs-on: ubuntu-24.04
     # Run 50683991798 spent over 10 minutes in setup and reached the Observation merge after 70 minutes.
     # Allow 15 minutes beyond SolutionCoverageProducer.CollectionCommandTimeout for setup, Linux capture and uploads.
