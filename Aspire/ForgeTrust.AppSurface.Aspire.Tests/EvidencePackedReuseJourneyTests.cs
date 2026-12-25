@@ -160,13 +160,19 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             var commit = source.StandardOutput.Trim();
             var feed = Environment.GetEnvironmentVariable(FeedVariable);
             var version = Environment.GetEnvironmentVariable(VersionVariable);
+            var builtCommit = Environment.GetEnvironmentVariable("APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT");
+            if (builtCommit is not null && (feed is not null || version is not null))
+                throw new InvalidOperationException("The solution build cannot be combined with a prepared packed feed.");
             if (feed is null && version is null)
             {
                 feed = TestPathUtils.PathUnder(work, "feed");
                 version = "0.0.0-packed-test." + Guid.NewGuid().ToString("N");
                 // The test project's reference graph already restored the package projects.
                 await PackedCandidateFeed.PrepareAsync(new(repository, dotnet, feed, version, commit,
-                    PackedCandidateFeed.Mode.Reuse, LogDirectory: scratch, NoRestore: true), deadline.Token);
+                    PackedCandidateFeed.Mode.Reuse, LogDirectory: scratch, NoRestore: true)
+                {
+                    BuiltReleaseCommit = builtCommit,
+                }, deadline.Token);
             }
             else if (feed is null || !Path.IsPathFullyQualified(feed) || string.IsNullOrWhiteSpace(version))
                 throw new InvalidOperationException($"Set {FeedVariable} to an absolute feed path and {VersionVariable} to its version.");

@@ -188,7 +188,7 @@ internal sealed partial class CoverageRunWorkflow
             try
             {
                 evaluations = await RefreshResourceEvaluationsAsync(
-                    request, resolution.SolutionDirectory, project, plan, supervisor, token) ?? evaluations;
+                    request, resolution.SolutionDirectory, state, plan, supervisor, token) ?? evaluations;
                 if (evaluations.Count == 0) throw new InvalidDataException("Missing target evaluation.");
                 foreach (var json in evaluations)
                 {
@@ -245,17 +245,21 @@ internal sealed partial class CoverageRunWorkflow
     private async Task<IReadOnlyList<string>?> RefreshResourceEvaluationsAsync(
         CoverageRunRequest request,
         string solutionDirectory,
-        CoverageRunProject project,
+        CoverageRunProjectExecutionState state,
         CoverageRunTestHostPlan? plan,
         CoverageRunWatchdogSupervisor supervisor,
         CancellationToken token)
     {
+        var project = state.Entry.Project;
         if (request.ResourceInputs is not null && (request.DryRun || request.NoBuild)) return null;
         var inputs = request.ResourceInputs ?? ProjectPassiveInputs(request, solutionDirectory);
         if (inputs is null) return null;
 
+        // Enforced runs always revalidate after building, with this same projection and environment.
+        // Passive projections and inline builds can describe different outputs and need their own query.
         var refreshed = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
-            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token);
+            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token,
+            request.ResourceInputs is null ? null : state.FindTargetEvaluation);
         if (plan is not null && (refreshed.Count != 1
             || CoverageRunTestHosts.TryReadPlan(refreshed[0]) is not { } actual
             || !actual.Hosts.SequenceEqual(plan.Hosts)

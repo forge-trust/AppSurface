@@ -157,8 +157,10 @@ missing retention index with a live heartbeat, then clear the heartbeat and crea
 index. Compare the database fingerprint after every installed command. Keep unrelated schema,
 privilege and function faults in separate databases.
 
-The installed test reads project references and package IDs in one traversal. Its locked restore
-uses static graph evaluation with a private package directory and HTTP cache. The test hashes
+The installed test reads project references and package IDs in one traversal. By default its locked
+restore uses static graph evaluation with a private package directory and HTTP cache. Linux solution
+coverage instead uses the [same-run candidate](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#coverage-and-package-producers)
+from the locked producer. Installation always uses a private feed, home and cache. The test hashes
 the inputs again after installation and after running the commands. Check the test output for
 elapsed milliseconds per stage before attributing a slowdown to the build or to PostgreSQL.
 

@@ -309,10 +309,23 @@ jobs:
             -p:RepositoryCommit="$source_commit" -p:SourceRevisionId="$source_commit"
           package="$candidate_feed/ForgeTrust.AppSurface.Cli.$COVERAGE_CLI_CANDIDATE_VERSION.nupkg"
           test -f "$package"
+          # The installed doctor compares the provider from this exact build with both archives and the private install.
+          provider_id=ForgeTrust.AppSurface.Durable.PostgreSql
+          provider_root="Durable/$provider_id"
+          provider_dll="$provider_root/bin/Release/net10.0/$provider_id.dll"
+          provider_sha512="$(sha512sum "$provider_dll" | cut -d ' ' -f 1)"
+          dotnet pack "$provider_root/$provider_id.csproj" --configuration Release --no-build --no-restore \
+            --output "$candidate_feed/doctor" -m:1 -nr:false \
+            -p:Version="$COVERAGE_CLI_CANDIDATE_VERSION" -p:PackageVersion="$COVERAGE_CLI_CANDIDATE_VERSION" \
+            -p:RepositoryCommit="$source_commit" -p:SourceRevisionId="$source_commit"
+          provider_package="$candidate_feed/doctor/$provider_id.$COVERAGE_CLI_CANDIDATE_VERSION.nupkg"
+          provider_sha256="$(sha256sum "$provider_package" | cut -d ' ' -f 1)"
+          git diff --quiet HEAD -- .
           package_sha256="$(sha256sum "$package" | cut -d ' ' -f 1)"
           jq -n --arg commit "$source_commit" --arg tree "$source_tree" --arg sdk "$sdk" \
             --arg version "$COVERAGE_CLI_CANDIDATE_VERSION" --arg sha256 "$package_sha256" \
-            '{schemaVersion:1,commit:$commit,tree:$tree,sdk:$sdk,version:$version,packageSha256:$sha256}' \
+            --arg provider "$provider_sha256" --arg assembly "$provider_sha512" \
+            '{schemaVersion:1,commit:$commit,tree:$tree,sdk:$sdk,version:$version,packageSha256:$sha256,providerSha256:$provider,providerAssemblySha512:$assembly}' \
             > "$candidate_feed/candidate.json"
 
       - name: Upload same-run candidate CLI package
@@ -1170,7 +1183,10 @@ jobs:
           BUILT_RELEASE_COMMIT: ${{ steps.path-policy-check.outputs.commit }}
         run: |
           set -euo pipefail
-          # Each tamper test installs a private copy of the already verified package.
+          # Tests start after the Release solution build, either here or in the verified path-policy step.
+          export APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT="$COVERAGE_SOURCE_COMMIT"
+          # Each consumer installs a private copy of the already verified package.
+          export APPSURFACE_DOCTOR_CANDIDATE_FEED="$RUNNER_TEMP/$COVERAGE_CLI_CANDIDATE_FEED_NAME"
           export APPSURFACE_TAMPER_TEST_PACKAGE="$RUNNER_TEMP/$COVERAGE_CLI_CANDIDATE_FEED_NAME/ForgeTrust.AppSurface.Cli.$COVERAGE_CLI_CANDIDATE_VERSION.nupkg"
           validation="$VALIDATOR_DLL"
           args=(collect-coverage --repository "$GITHUB_WORKSPACE" --dotnet "$(command -v dotnet)" --coverage-cli "$COVERAGE_CLI_PATH" --output "$RUNNER_TEMP/$COVERAGE_COLLECTION_DIRECTORY_NAME" --evidence-attempt "$COVERAGE_RUN_ATTEMPT" --observation-coverage-directory "$RUNNER_TEMP/observation-coverage")

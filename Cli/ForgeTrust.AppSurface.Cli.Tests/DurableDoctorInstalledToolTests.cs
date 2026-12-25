@@ -72,7 +72,6 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
         var packagesPath = TestPathUtils.PathUnder(temporaryRoot, "packages");
         var cliHomePath = TestPathUtils.PathUnder(temporaryRoot, "cli-home");
         var nuGetConfigPath = TestPathUtils.PathUnder(temporaryRoot, "NuGet.Config");
-        var candidateVersion = $"0.1.0-issue801.g{Guid.NewGuid():N}";
         Directory.CreateDirectory(temporaryRoot);
         Directory.CreateDirectory(feedPath);
         Directory.CreateDirectory(toolPath);
@@ -81,18 +80,31 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
 
         try
         {
-            await PackAndInstallCandidateAsync(
-                repositoryRoot,
-                cliProject,
-                artifactsPath,
-                feedPath,
-                toolPath,
-                packagesPath,
-                cliHomePath,
-                nuGetConfigPath,
-                candidateVersion,
-                packageProjects,
-                testDeadline.Token);
+            var baseEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
+            string candidateVersion;
+            string builtProviderHash;
+            if (Environment.GetEnvironmentVariable("APPSURFACE_DOCTOR_CANDIDATE_FEED") is { } source)
+            {
+                var importTimer = Stopwatch.StartNew();
+                var identity = (await EvidenceGitTestRunner.RunAsync(repositoryRoot, "rev-parse", "HEAD", "HEAD^{tree}"))
+                    .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                Assert.Equal(2, identity.Length);
+                Assert.Equal(Environment.GetEnvironmentVariable("COVERAGE_SOURCE_COMMIT"), identity[0]);
+                candidateVersion = Environment.GetEnvironmentVariable("COVERAGE_CLI_CANDIDATE_VERSION") ?? "";
+                builtProviderHash = CopyDoctorCandidate(source, feedPath, candidateVersion, identity[0], identity[1],
+                    Environment.GetEnvironmentVariable("COVERAGE_SDK_VERSION") ?? "");
+                ReportStage(importTimer, "candidate verification and copy");
+            }
+            else
+            {
+                candidateVersion = $"0.1.0-issue801.g{Guid.NewGuid():N}";
+                await PackCandidateAsync(repositoryRoot, cliProject, artifactsPath, feedPath, baseEnvironment,
+                    candidateVersion, packageProjects, testDeadline.Token);
+                builtProviderHash = ReadBuiltProviderHash(artifactsPath);
+            }
+
+            await InstallCandidateAsync(repositoryRoot, feedPath, toolPath, nuGetConfigPath, baseEnvironment,
+                candidateVersion, testDeadline.Token);
 
             var stage = Stopwatch.StartNew();
 
@@ -102,7 +114,7 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
                 feedPath,
                 toolPath,
                 packagesPath,
-                artifactsPath,
+                builtProviderHash,
                 candidateVersion);
 
             ReportStage(stage, "input and package verification");
@@ -328,20 +340,110 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
         timer.Restart();
     }
 
-    private async Task PackAndInstallCandidateAsync(
+    [Theory]
+    [InlineData(null)]
+    [InlineData("commit")]
+    [InlineData("tree")]
+    [InlineData("sdk")]
+    [InlineData("version")]
+    [InlineData("packageSha256")]
+    [InlineData("providerSha256")]
+    [InlineData("providerAssemblySha512")]
+    public void DoctorCandidateRequiresMatchingSourceAndBothPrivateArchives(string? changed)
+    {
+        using var directory = TestDirectory.Create();
+        var source = Directory.CreateDirectory(TestPathUtils.PathUnder(directory.Path, "source")).FullName;
+        var doctor = Directory.CreateDirectory(TestPathUtils.PathUnder(source, "doctor")).FullName;
+        var feed = Directory.CreateDirectory(TestPathUtils.PathUnder(directory.Path, "private")).FullName;
+        const string version = "0.1.0-ci.1";
+        const string sdk = "10.0.405";
+        var commit = new string('a', 40);
+        var tree = new string('b', 40);
+        byte[] assembly = [1, 2, 3];
+        var manifest = new JsonObject
+        {
+            ["schemaVersion"] = 1, ["commit"] = commit, ["tree"] = tree, ["sdk"] = sdk, ["version"] = version,
+            ["packageSha256"] = WritePackage(source, CliPackageId, "tools"),
+            ["providerSha256"] = WritePackage(doctor, PostgreSqlPackageId, "lib"),
+            ["providerAssemblySha512"] = Convert.ToHexStringLower(SHA512.HashData(assembly)),
+        };
+        if (changed is not null) manifest[changed] = new string('0', manifest[changed]!.GetValue<string>().Length);
+        File.WriteAllText(TestPathUtils.PathUnder(source, "candidate.json"), manifest.ToJsonString());
+        if (changed is not null)
+        {
+            Assert.Throws<Xunit.Sdk.EqualException>(() => CopyDoctorCandidate(source, feed, version, commit, tree, sdk));
+            return;
+        }
+
+        Assert.Equal(Convert.ToHexString(SHA512.HashData(assembly)), CopyDoctorCandidate(source, feed, version, commit, tree, sdk));
+        Assert.Equal(HashFile(FindPackage(source, CliPackageId, version)), HashFile(FindPackage(feed, CliPackageId, version)));
+        Assert.Equal(HashFile(FindPackage(doctor, PostgreSqlPackageId, version)), HashFile(FindPackage(feed, PostgreSqlPackageId, version)));
+
+        string WritePackage(string root, string id, string prefix)
+        {
+            var path = TestPathUtils.PathUnder(root, $"{id}.{version}.nupkg");
+            using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+            {
+                using (var spec = zip.CreateEntry(id + ".nuspec").Open())
+                    new XDocument(new XElement("package", new XElement("metadata", new XElement("id", id),
+                        new XElement("version", version), new XElement("repository", new XAttribute("commit", commit))))).Save(spec);
+                using var library = zip.CreateEntry($"{prefix}/net10.0/{ProviderAssemblyName}").Open();
+                library.Write(assembly);
+            }
+            return Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+        }
+    }
+
+    // A supplied feed is mandatory once selected. Never hide a stale or incomplete producer by rebuilding.
+    private static string CopyDoctorCandidate(
+        string source, string feedPath, string version, string commit, string tree, string sdk)
+    {
+        Assert.True(Path.IsPathFullyQualified(source));
+        Assert.True(version.Length is > 0 and <= 128 &&
+            version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+'));
+        Assert.NotEmpty(sdk);
+        using var document = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(source, "candidate.json")));
+        var manifest = document.RootElement;
+        Assert.Equal(1, manifest.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(commit, manifest.GetProperty("commit").GetString());
+        Assert.Equal(tree, manifest.GetProperty("tree").GetString());
+        Assert.Equal(sdk, manifest.GetProperty("sdk").GetString());
+        Assert.Equal(version, manifest.GetProperty("version").GetString());
+        var providerHash = manifest.GetProperty("providerAssemblySha512").GetString();
+        Assert.NotNull(providerHash);
+        Assert.Equal(128, providerHash.Length);
+        Assert.True(providerHash.All(char.IsAsciiHexDigit));
+
+        var cli = CopyPackage(source, CliPackageId, "packageSha256", "tools/");
+        Assert.DoesNotContain(ReadPackageDependencyIds(cli), id => id.StartsWith("ForgeTrust.", StringComparison.OrdinalIgnoreCase));
+        CopyPackage(TestPathUtils.PathUnder(source, "doctor"), PostgreSqlPackageId, "providerSha256", "lib/");
+        return providerHash.ToUpperInvariant();
+
+        XDocument CopyPackage(string directory, string id, string hashField, string prefix)
+        {
+            var archive = FindPackage(directory, id, version);
+            var copy = TestPathUtils.PathUnder(feedPath, Path.GetFileName(archive));
+            File.Copy(archive, copy);
+            using var stream = File.OpenRead(copy);
+            Assert.Equal(manifest.GetProperty(hashField).GetString(), Convert.ToHexStringLower(SHA256.HashData(stream)));
+            var nuspec = VerifyNupkgIdentity(copy, id, version);
+            var repository = Assert.Single(nuspec.Descendants(), element => element.Name.LocalName == "repository");
+            Assert.Equal(commit, (string?)repository.Attribute("commit"));
+            Assert.Equal(providerHash, HashProviderAssembly(copy, prefix), ignoreCase: true);
+            return nuspec;
+        }
+    }
+
+    private async Task PackCandidateAsync(
         string repositoryRoot,
         string cliProject,
         string artifactsPath,
         string feedPath,
-        string toolPath,
-        string packagesPath,
-        string cliHomePath,
-        string nuGetConfigPath,
+        IReadOnlyDictionary<string, string> baseEnvironment,
         string candidateVersion,
         IReadOnlyDictionary<string, string> packageProjects,
         CancellationToken cancellationToken)
     {
-        var baseEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
         var stage = Stopwatch.StartNew();
         var restore = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
         AddArguments(restore,
@@ -390,6 +492,18 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
             cancellationToken);
 
         ReportStage(stage, "dependency packs");
+    }
+
+    private async Task InstallCandidateAsync(
+        string repositoryRoot,
+        string feedPath,
+        string toolPath,
+        string nuGetConfigPath,
+        IReadOnlyDictionary<string, string> baseEnvironment,
+        string candidateVersion,
+        CancellationToken cancellationToken)
+    {
+        var stage = Stopwatch.StartNew();
         var nugetConfig = new XDocument(
             new XElement("configuration",
                 new XElement("packageSources",
@@ -638,11 +752,22 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
             .ToArray();
     }
 
+    private static string ReadBuiltProviderHash(string artifactsPath)
+    {
+        // Match the SDK's lowercase artifact pivot exactly, even on a case-insensitive host filesystem.
+        var providerBuildRoot = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Durable.PostgreSql");
+        var providerReleaseDirectory = Assert.Single(Directory.EnumerateDirectories(providerBuildRoot),
+            static directory => string.Equals(Path.GetFileName(directory), "release", StringComparison.Ordinal));
+        var builtProviderAssembly = Directory.GetFiles(providerReleaseDirectory, ProviderAssemblyName, SearchOption.AllDirectories)
+            .Single();
+        return HashFile(builtProviderAssembly);
+    }
+
     private static void VerifyInstalledPackageIdentityAndDependencyBytes(
         string feedPath,
         string toolPath,
         string packagesPath,
-        string artifactsPath,
+        string builtProviderHash,
         string candidateVersion)
     {
         var cliPackage = FindPackage(feedPath, CliPackageId, candidateVersion);
@@ -651,13 +776,6 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
         var providerPackage = FindPackage(feedPath, PostgreSqlPackageId, candidateVersion);
         VerifyNupkgIdentity(providerPackage, PostgreSqlPackageId, candidateVersion);
 
-        // Match the SDK's lowercase artifact pivot exactly, even on a case-insensitive host filesystem.
-        var providerBuildRoot = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Durable.PostgreSql");
-        var providerReleaseDirectory = Assert.Single(Directory.EnumerateDirectories(providerBuildRoot),
-            static directory => string.Equals(Path.GetFileName(directory), "release", StringComparison.Ordinal));
-        var builtProviderAssembly = Directory.GetFiles(providerReleaseDirectory, ProviderAssemblyName, SearchOption.AllDirectories)
-            .Single();
-        var builtProviderHash = HashFile(builtProviderAssembly);
         Assert.Equal(builtProviderHash, HashProviderAssembly(cliPackage, "tools/"));
         Assert.Equal(builtProviderHash, HashProviderAssembly(providerPackage, "lib/"));
 

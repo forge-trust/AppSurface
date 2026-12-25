@@ -1516,6 +1516,11 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.False(verifierTests.Children.ContainsKey(new YamlScalarNode("continue-on-error")));
 
         var pack = FindStep(steps, "Pack source and SDK bound candidate CLI");
+        var producer = pack["run"].AsScalar();
+        Assert.Contains("provider_sha512=\"$(sha512sum \"$provider_dll\"", producer);
+        Assert.Contains("dotnet pack \"$provider_root/$provider_id.csproj\" --configuration Release --no-build --no-restore", producer);
+        Assert.Contains("provider_sha256=\"$(sha256sum \"$provider_package\"", producer);
+        Assert.Contains("providerSha256:$provider,providerAssemblySha512:$assembly", producer);
         var upload = FindStep(steps, "Upload same-run candidate CLI package");
         Assert.True(IndexOf(steps, contracts) < IndexOf(steps, verifierTests));
         Assert.True(IndexOf(steps, verifierTests) < IndexOf(steps, pack));
@@ -1706,6 +1711,8 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("if [[ \"$COVERAGE_INCLUDE_KEYCLOAK\" == \"true\" ]]; then\n  args+=(--include-keycloak-native true)", collect["run"].AsScalar());
         Assert.Equal("ubuntu-24.04", collection["runs-on"].AsScalar());
         Assert.False(collection.Children.ContainsKey(new YamlScalarNode("strategy")));
+        Assert.Contains("export APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT=\"$COVERAGE_SOURCE_COMMIT\"", collect["run"].AsScalar());
+        Assert.Contains("export APPSURFACE_DOCTOR_CANDIDATE_FEED=\"$RUNNER_TEMP/$COVERAGE_CLI_CANDIDATE_FEED_NAME\"", collect["run"].AsScalar());
         Assert.Contains("export APPSURFACE_TAMPER_TEST_PACKAGE=\"$RUNNER_TEMP/$COVERAGE_CLI_CANDIDATE_FEED_NAME/ForgeTrust.AppSurface.Cli.$COVERAGE_CLI_CANDIDATE_VERSION.nupkg\"", collect["run"].AsScalar());
         const string timingFile = "\"$RUNNER_TEMP/coverage-schedule/timings.json\"";
         Assert.Matches(

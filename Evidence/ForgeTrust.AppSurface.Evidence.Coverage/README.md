@@ -63,7 +63,11 @@ When [resource capacities](#run-scoped-resource-dispatch) apply, preflight uses 
 inputs for restore and evaluation. Output and runtime switches carry their SDK markers so a conditional
 settings file resolves the same way during discovery and execution. The post-build check refreshes
 reload choices while retaining the original host plan for [output verification](CoverageRunResources.cs).
-Each listing and execution still requires its own grant.
+The resource resolver reads the same fresh MSBuild response for the project and each selected inner
+framework. It checks resource items, target paths, framework selection and host drift before scheduling.
+A missing response gets its own query. Responses belong to a single execution state and are discarded
+after discovery. Passive projections and late inline builds can select different outputs and keep
+their separate queries. Each listing and execution still requires its own grant.
 
 When an implicit build runs separately, it replaces any previous project log. The test child sets
 `CoverageRunProcessRequest.AppendOutput` only after that build succeeds. This keeps both streams in

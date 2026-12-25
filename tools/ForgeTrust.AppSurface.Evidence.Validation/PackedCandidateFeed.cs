@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.PackageIndex;
 using static ForgeTrust.AppSurface.Evidence.Validation.PackedCandidatePackages;
@@ -28,9 +29,13 @@ internal static class PackedCandidateFeed
     internal sealed record Request(string Repository, string Dotnet, string Output, string Version, string SourceCommit,
         Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false)
     {
+        /// <summary>Optional commit of a completed Release solution build in this checkout.</summary>
+        /// <remarks>Only the hosted solution journey supplies this. Every package output must carry the same revision.</remarks>
+        internal string? BuiltReleaseCommit { get; init; }
+
         /// <summary>Orders the projects for a fresh source-built reuse feed, with each build before its dependency packs.</summary>
         /// <param name="projects">The selected catalog entries. Bundled libraries keep their relative order.</param>
-        /// <returns>Pack steps that reuse outputs only after their source project appears in this plan.</returns>
+        /// <returns>Pack steps that reuse a verified solution build or the outputs of an earlier step.</returns>
         /// <remarks>
         /// The CLI supplies its bundled libraries. Aspire builds Readiness via a direct project reference.
         /// Execute in order and stop on the first failure. An existing archive or restore alone proves neither build.
@@ -41,6 +46,13 @@ internal static class PackedCandidateFeed
             {
                 foreach (var project in projects)
                     yield return (project, false);
+                yield break;
+            }
+
+            if (BuiltReleaseCommit is not null)
+            {
+                foreach (var project in projects)
+                    yield return (project, true);
                 yield break;
             }
 
@@ -73,6 +85,9 @@ internal static class PackedCandidateFeed
         {
             ValidationInputs.CandidateVersion(Version);
             ValidationInputs.CandidateCommit(SourceCommit);
+            if (BuiltReleaseCommit is not null && (BuiltReleaseCommit != SourceCommit || !NoRestore
+                || Selection != Mode.Reuse || ToolArchive is not null))
+                throw new ValidationUsageException("A completed Release build requires a fresh reuse feed at the same commit without restore or a supplied archive.");
             DotnetHost.Resolve(Dotnet);
             if (Selection != Mode.ExtendNeutral) ValidationInputs.FreshOutput(Output);
             else if (ToolArchive is not null)
@@ -105,6 +120,18 @@ internal static class PackedCandidateFeed
             _ => throw new ArgumentOutOfRangeException(nameof(request)),
         };
         ValidatePreflight(plan, feed, request.Version);
+        if (request.BuiltReleaseCommit is { } commit)
+        {
+            // Do this before packing. Setting RepositoryCommit at pack time could otherwise stamp stale binaries.
+            foreach (var package in plan.ProjectsToPack)
+            {
+                var project = PathUtils.PathUnder(request.Repository, package.ProjectPath);
+                var assembly = PathUtils.PathUnder(Path.GetDirectoryName(project)!, "bin", "Release", "net10.0", package.Id + ".dll");
+                if (!File.Exists(assembly) || FileVersionInfo.GetVersionInfo(assembly).ProductVersion?.EndsWith(
+                    "+" + commit, StringComparison.Ordinal) != true)
+                    throw new PreparationException($"Missing or stale Release build output for '{package.Id}'.");
+            }
+        }
 
         Directory.CreateDirectory(feed);
         if (plan.ToolArchive is { } suppliedArchive)
@@ -113,7 +140,7 @@ internal static class PackedCandidateFeed
         Directory.CreateDirectory(logs);
         var steps = request.PackSteps(plan.ProjectsToPack);
         foreach (var group in PackageProjectBatch.Group(request.Repository, steps,
-            step => step.NoBuild ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit))
+            step => step.NoBuild && step.Project != Tool ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit))
         {
             await PackAsync(group, request, feed, logs, cancellationToken).ConfigureAwait(false);
         }

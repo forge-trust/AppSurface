@@ -982,6 +982,16 @@ dependency binaries. The test packs the CLI's declared first-party dependencies 
 `--no-build` against those same private outputs and version. When the CLI bundles PostgreSQL, only
 the provider archive is needed to check the bundled DLL against the build and installed tool.
 Its own dependencies enter the feed only when required by the CLI's install graph.
+
+For Linux solution coverage the [candidate job](../../.github/workflows/build.yml) performs the
+locked restore and CLI pack once. It packs the PostgreSQL provider from those Release outputs
+without rebuilding and records the provider DLL's SHA-512 plus both archive SHA-256 values in
+`candidate.json`. Only the collection step exports `APPSURFACE_DOCTOR_CANDIDATE_FEED`. The installed
+test checks the checkout commit and tree, SDK, version, package metadata and hashes before installing
+from a private copy. The installed DLL must match the producer and both packages. A supplied stale
+feed or new first-party install dependency fails the test. Update the producer and consumer together
+if the CLI stops bundling the provider. The tamper fixture override cannot supply this proof.
+
 The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
 serialize real process and pipe checks.
 
@@ -1310,6 +1320,15 @@ then builds its direct Readiness dependency. Readiness packs last with `--no-bui
 stops the sequence. A supplied archive, a neutral feed or a restore alone cannot establish these
 build outputs. The [admission check](./EvidenceReusePackageAdmission.cs) compares the packaged DLLs
 with the bundled bytes before accepting a feed.
+
+During Linux solution coverage, the [packed journey](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs)
+receives `APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT` for the completed Release solution build.
+It sets `PackedCandidateFeed.Request.BuiltReleaseCommit` only for a fresh `Reuse` feed with
+`NoRestore` and no supplied tool. Before writing the feed, preparation compares the commit to HEAD
+and checks the informational version of every project DLL in `bin/Release/net10.0`. Missing or
+stale outputs fail. The tool packs separately, followed by the compatible library batch. Both
+use `--no-build`. An ordinary restore never opts into this path. Prepared native feeds keep their
+existing admission checks.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.
 

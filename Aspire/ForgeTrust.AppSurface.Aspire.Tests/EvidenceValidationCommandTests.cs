@@ -218,6 +218,35 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     }
 
     [Fact]
+    public async Task CandidateFeed_OnlyReusesOutputsOfTheSelectedSolutionCommit()
+    {
+        var feed = TestPathUtils.PathUnder(_root, "release-feed");
+        var commit = new string('a', 40);
+        var request = new PackedCandidateFeed.Request(_root, TestDotnetHost.ResolveExisting(), feed, "1.0.0",
+            commit, PackedCandidateFeed.Mode.Reuse, NoRestore: true) { BuiltReleaseCommit = commit };
+        PackedCandidatePackages.Package[] projects =
+            [PackedCandidatePackages.Tool, .. PackedCandidatePackages.NeutralLibraries, .. PackedCandidatePackages.ReuseLibraries];
+        Assert.Equal(projects, request.PackSteps(projects).Select(step => step.Project));
+        Assert.All(request.PackSteps(projects), step => Assert.True(step.NoBuild));
+        Assert.Throws<ValidationUsageException>((request with { BuiltReleaseCommit = new string('b', 40) }).Validate);
+        Assert.Throws<ValidationUsageException>((request with { NoRestore = false }).Validate);
+        Assert.Throws<ValidationUsageException>((request with { ToolArchive = "cli.nupkg" }).Validate);
+        Assert.Throws<ValidationUsageException>((request with { Selection = PackedCandidateFeed.Mode.Neutral }).Validate);
+
+        await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
+            PackedCandidateFeed.PrepareAsync(request, CancellationToken.None));
+        var project = TestPathUtils.PathUnder(_root, PackedCandidatePackages.Tool.ProjectPath);
+        var output = TestPathUtils.PathUnder(Path.GetDirectoryName(project)!, "bin", "Release", "net10.0");
+        Directory.CreateDirectory(output);
+        File.Copy(typeof(EvidenceValidationCommandTests).Assembly.Location,
+            TestPathUtils.PathUnder(output, PackedCandidatePackages.ToolId + ".dll"));
+        var failure = await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
+            PackedCandidateFeed.PrepareAsync(request, CancellationToken.None));
+        Assert.Contains(PackedCandidatePackages.ToolId, failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(feed));
+    }
+
+    [Fact]
     public async Task CandidateFeed_RunsFourSequentialPacksAndChecksEveryArchive()
     {
         // Real SDK dispatch with tiny Pack targets. The full consumer journey checks package contents.
