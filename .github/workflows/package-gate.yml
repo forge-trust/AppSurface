@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - main
+      - codex/950-pair-debug-base
+      - codex/950-pair-release-base
   push:
     branches:
       - main

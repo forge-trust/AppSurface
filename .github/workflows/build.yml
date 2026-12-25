@@ -15,6 +15,8 @@ on:
   pull_request:
     branches:
       - main
+      - codex/950-pair-debug-base
+      - codex/950-pair-release-base
   workflow_dispatch:
 
 concurrency:
@@ -1419,6 +1421,17 @@ jobs:
       - name: Prepare pinned Aspire CLI bundle for scoped coverage
         if: ${{ needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}
         run: bash ./.github/scripts/setup-pinned-aspire-bundle.sh
+
+      - name: Install pinned Chromium before the Config comparison
+        if: ${{ github.event_name == 'pull_request' && startsWith(github.base_ref, 'codex/950-') && needs.coverage-evidence-plan.outputs.requires_scoped_coverage == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -er '.dependencies["net10.0"]["Microsoft.Playwright"].resolved' Web/ForgeTrust.RazorWire.IntegrationTests/packages.lock.json)
+          cli=$(find "$NUGET_PACKAGES/microsoft.playwright/$version" -type f -path '*/package/cli.js' -print -quit)
+          test -f "$cli"
+          node "$cli" install chromium
+          test -n "$(find "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}" -name chrome-headless-shell -type f -executable -print -quit)"
 
       - name: Run solution coverage and gate
         id: solution-coverage
