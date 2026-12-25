@@ -84,6 +84,7 @@ internal static class PathPolicyStagedPrograms
         Add(["tools", "ForgeTrust.AppSurface.Evidence.Validation", "ForgeTrust.AppSurface.Evidence.Validation.csproj"],
             "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-host/Program.cs");
         Add(["Aspire", "ForgeTrust.AppSurface.Aspire.Tests", "ForgeTrust.AppSurface.Aspire.Tests.csproj"],
+            "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-cli/AlphaDecisionTests.cs",
             "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-cli/OwnedChildTests.cs");
 
         Add(["Web", "ForgeTrust.AppSurface.Docs.Tests", "ForgeTrust.AppSurface.Docs.Tests.csproj"],

@@ -27,6 +27,7 @@ internal static class CollectorPreflightTestData
     {
         var properties = new Dictionary<string, object?>
         {
+            ["Configuration"] = "Release",
             ["TargetFramework"] = targetFramework,
             ["TargetFrameworks"] = targetFrameworks is { Count: > 0 } ? string.Join(";", targetFrameworks) : string.Empty,
         };

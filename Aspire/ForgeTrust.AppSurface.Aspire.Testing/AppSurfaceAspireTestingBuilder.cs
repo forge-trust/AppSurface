@@ -15,6 +15,11 @@ namespace ForgeTrust.AppSurface.Aspire.Testing;
 /// This factory activates the selected profile through AppSurface dependency injection but never starts the activation
 /// host or invokes the AppHost entry point. The selected profile must not declare CliFx option or positional-parameter
 /// bindings because this typed path intentionally has no command-line binding phase.
+/// Both factories load default JSON once in the activation host and Aspire graph unless the invocation
+/// sets <c>DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE</c>. A module's host configuration can override
+/// activation. The profile's <see cref="AspireProfile.PassThroughArgs"/> can override the graph alone
+/// with <c>--hostBuilder:reloadConfigOnChange=true</c> or <c>false</c>. The factory never edits the profile.
+/// Application configuration hooks run after the default JSON sources have chosen their reload behavior.
 /// </remarks>
 public static class AppSurfaceAspireTestingBuilder
 {
@@ -248,7 +253,7 @@ public static class AppSurfaceAspireTestingBuilder
         where TAppHost : class =>
         DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = profile.PassThroughArgs,
+            Args = TestHostConfiguration.Arguments(profile.PassThroughArgs, web: false),
             AssemblyName = typeof(TAppHost).Assembly.GetName().Name,
             ProjectDirectory = projectDirectory,
             DisableDashboard = true

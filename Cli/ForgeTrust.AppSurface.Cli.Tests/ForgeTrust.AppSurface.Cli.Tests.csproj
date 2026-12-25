@@ -16,6 +16,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Seed the offline SDK fixture without importing the MSBuild driver into this collector project. -->
+    <PackageDownload Include="coverlet.msbuild"
+                     Version="[@(PackageVersion->WithMetadataValue('Identity', 'coverlet.msbuild')->'%(Version)')]" />
+    <PackageReference Include="CliWrap" />
     <PackageReference Include="coverlet.collector">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
@@ -36,6 +40,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../../tests/Shared/TestConfigurationReloadTests.cs" Link="TestConfigurationReloadTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

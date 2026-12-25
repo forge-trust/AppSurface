@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading.RateLimiting;
+using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.AppSurface.Web.Push;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
@@ -678,7 +679,7 @@ public sealed class AppSurfaceWebPushEndpointTests
     {
         var vapid = CreateKeyPair(ECDsa.Create);
         var custody = new RecordingCustody();
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddAuthentication("None")
             .AddScheme<AuthenticationSchemeOptions, NoopAuthenticationHandler>("None", _ => { })

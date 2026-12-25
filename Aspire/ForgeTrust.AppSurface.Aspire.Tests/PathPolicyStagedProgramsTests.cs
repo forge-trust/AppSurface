@@ -16,7 +16,7 @@ public sealed class PathPolicyStagedProgramsTests
         PathPolicyStagedPrograms.AddMappings(root, mappings);
 
         Assert.Equal("existing-project", mappings[existingSource]);
-        Assert.Equal(44 + 1, mappings.Count); // Explicit fixtures plus the existing entry.
+        Assert.Equal(45 + 1, mappings.Count); // Explicit fixtures plus the existing entry.
         Assert.Equal(
             TestPathUtils.PathUnder(root, "Durable", "ForgeTrust.AppSurface.Durable.Tests", "ForgeTrust.AppSurface.Durable.Tests.csproj"),
             mappings[TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Adopter", "Program.cs")]);
@@ -41,9 +41,9 @@ public sealed class PathPolicyStagedProgramsTests
         Assert.Equal(
             TestPathUtils.PathUnder(validation, "ForgeTrust.AppSurface.Evidence.Validation.csproj"),
             mappings[TestPathUtils.PathUnder(validation, "fixtures", "packed-host", "Program.cs")]);
-        Assert.Equal(
-            TestPathUtils.PathUnder(root, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests", "ForgeTrust.AppSurface.Aspire.Tests.csproj"),
-            mappings[TestPathUtils.PathUnder(validation, "fixtures", "packed-cli", "OwnedChildTests.cs")]);
+        var aspireTests = TestPathUtils.PathUnder(root, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests", "ForgeTrust.AppSurface.Aspire.Tests.csproj");
+        Assert.Equal(aspireTests, mappings[TestPathUtils.PathUnder(validation, "fixtures", "packed-cli", "AlphaDecisionTests.cs")]);
+        Assert.Equal(aspireTests, mappings[TestPathUtils.PathUnder(validation, "fixtures", "packed-cli", "OwnedChildTests.cs")]);
     }
 
     [Theory]

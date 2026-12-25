@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Aspire;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
@@ -8,6 +9,8 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 public sealed partial class LocalEvidenceFingerprintEdgeTests
 {
+    private static readonly EvidenceProfile NoProducers = new("empty", EvidenceProfileScope.Targeted, [], [], []);
+
     private const long MaximumIgnoredInputBytes = 128L * 1024 * 1024;
     private const string RecheckCoreRuntimeRow = " Microsoft.NETCore.App 10.0.13 [{frameworks}]";
 
@@ -270,7 +273,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         var alias = TestPathUtils.PathUnder(Path.GetDirectoryName(repository.Root)!, "checkout-link");
         Directory.CreateSymbolicLink(alias, repository.Root);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(alias, repository.BaseCommit, repository.BaseCommit,
-            "plan-digest", "policy-digest", "coverage", TestPathUtils.PathUnder(alias, "unused-dotnet"), IncludesPackageChecks: false);
+            "plan-digest", "policy-digest", "coverage", TestPathUtils.PathUnder(alias, "unused-dotnet"), NoProducers);
 
         var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
 
@@ -395,7 +398,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(git, "nuget-config-paths"), config + "\n");
         var dotnet = await WriteStableDotnetAsync(repository);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
-            "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false);
+            "plan-digest", "policy-digest", "coverage", dotnet, NoProducers);
         var before = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
         Assert.NotNull(before.Digest);
         var control = Directory.CreateDirectory(TestPathUtils.PathUnder(git, "appsurface-local-evidence")).FullName;
@@ -521,7 +524,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
             fi
             """);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
-            "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false);
+            "plan-digest", "policy-digest", "coverage", dotnet, NoProducers);
         var before = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(), CancellationToken.None);
         Assert.NotNull(before.Digest);
 
@@ -549,7 +552,7 @@ public sealed partial class LocalEvidenceFingerprintEdgeTests
         RepositoryFixture repository, string? dotnet) =>
         LocalEvidenceInputFingerprint.CaptureAsync(
             new LocalEvidenceInputFingerprint.Inputs(repository.Root, repository.BaseCommit, repository.BaseCommit,
-                "plan-digest", "policy-digest", "coverage", dotnet, IncludesPackageChecks: false),
+                "plan-digest", "policy-digest", "coverage", dotnet, NoProducers),
             new RepositoryCommandSettlement(), CancellationToken.None);
 
     private static async Task<string> WriteStableDotnetAsync(RepositoryFixture repository)

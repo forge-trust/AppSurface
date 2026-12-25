@@ -11,10 +11,13 @@ internal static partial class CoverageFanInEngine
     {
         var inputs = bundles.Select(bundle => bundle.CompositionInput).ToArray();
         var composed = CoverageFanInComposer.Compose(CoverageAsyncPairing.Project(inputs));
-        var primary = new XDocument(inputs[0].Document);
-        CoverageFanInComposer.NormalizePaths(primary, inputs[0].SourceRoot);
+        var reusePrimary = r.Expected.ContractVersion == 3
+            && CoverageFanInComposer.HasNormalizedPaths(inputs[0].Document, inputs[0].SourceRoot);
+        var primary = reusePrimary ? inputs[0].Document
+            : CoverageFanInComposer.NormalizePaths(new XDocument(inputs[0].Document), inputs[0].SourceRoot);
         CoverageFanInIndependentVerifier.VerifyComposition(inputs, composed, primary);
-        var coverage = io.EncodeXml(composed); var primaryBytes = io.EncodeXml(primary);
+        var coverage = io.EncodeXml(composed);
+        var primaryBytes = reusePrimary ? bundles[0].CoverageBytes : io.EncodeXml(primary);
         return new(StringComparer.Ordinal)
         {
             [CoverageName] = coverage,
@@ -54,7 +57,11 @@ internal static partial class CoverageFanInEngine
             if (inputList[i].GetProperty("manifestSha256").GetString() != bundles[i].ManifestHash
                 || inputList[i].GetProperty("producerId").GetString() != bundles[i].Manifest.ProducerId)
                 throw new InvalidDataException("Composition capture identity differs.");
-        var document = io.Xml(coverage); var primaryDocument = io.Xml(primary);
+        var document = io.Xml(coverage);
+        // Both files were read and verified in this invocation. Only identical bytes can share
+        // the already admitted document. A distinct projection needs its own bounded parse.
+        var primaryDocument = r.Expected.ContractVersion == 3 && primary.AsSpan().SequenceEqual(bundles[0].CoverageBytes)
+            ? bundles[0].Document : io.Xml(primary);
         var inputs = bundles.Select(bundle => bundle.CompositionInput).ToArray();
         CoverageFanInIndependentVerifier.VerifyComposition(inputs, document, primaryDocument);
         return (coverage, primary, document, primaryDocument, CoverageFanInIO.Hash(receiptBytes));

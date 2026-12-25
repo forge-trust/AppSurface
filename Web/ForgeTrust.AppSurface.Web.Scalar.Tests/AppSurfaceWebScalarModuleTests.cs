@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.AppSurface.Web.OpenApi;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -187,7 +188,7 @@ public sealed class AppSurfaceWebScalarModuleTests
         var context = CreateContext(module, Environments.Development);
         var services = new ServiceCollection();
         var hostBuilder = Host.CreateDefaultBuilder();
-        var appBuilder = WebApplication.CreateBuilder();
+        var appBuilder = TestHostDefaults.CreateWebBuilder();
         await using var app = appBuilder.Build();
 
         var exception = Record.Exception(() =>
@@ -221,7 +222,7 @@ public sealed class AppSurfaceWebScalarModuleTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -264,7 +265,7 @@ public sealed class AppSurfaceWebScalarModuleTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -311,7 +312,7 @@ public sealed class AppSurfaceWebScalarModuleTests
     {
         var openApiModule = new AppSurfaceWebOpenApiModule();
         var scalarModule = new AppSurfaceWebScalarModule();
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         openApiModule.ConfigureServices(context, builder.Services);
         scalarModule.ConfigureServices(context, builder.Services);
         configureServices?.Invoke(builder.Services);
@@ -329,7 +330,7 @@ public sealed class AppSurfaceWebScalarModuleTests
     {
         var openApiModule = new AppSurfaceWebOpenApiModule();
         var scalarModule = new AppSurfaceWebScalarModule();
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         openApiModule.ConfigureServices(context, builder.Services);
         scalarModule.ConfigureServices(context, builder.Services);
         configureServices?.Invoke(builder.Services);

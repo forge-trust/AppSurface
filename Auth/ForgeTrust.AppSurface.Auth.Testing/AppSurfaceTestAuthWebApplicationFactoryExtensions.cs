@@ -19,6 +19,9 @@ public static class AppSurfaceTestAuthWebApplicationFactoryExtensions
     /// <remarks>
     /// The cloned factory uses the <c>Testing</c> environment and then registers the harness through
     /// <see cref="AppSurfaceTestAuthServiceCollectionExtensions.AddAppSurfaceTestAuth" />.
+    /// Configuration reload remains under application control. A factory running in a managed test
+    /// process can inherit <c>DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE</c>. Supply any host override
+    /// before the application creates its default JSON providers.
     /// </remarks>
     public static WebApplicationFactory<TEntryPoint> WithAppSurfaceTestAuth<TEntryPoint>(
         this WebApplicationFactory<TEntryPoint> factory,

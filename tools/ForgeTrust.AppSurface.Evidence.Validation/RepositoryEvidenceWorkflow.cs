@@ -221,12 +221,11 @@ internal static class RepositoryEvidenceWorkflow
         var managedRun = localExecution?.ManagedRun;
         var policy = Read<EvidencePolicy>(ValidationInputs.Required(request.Policy, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(ValidationInputs.Required(request.ChangedPaths, "--changed-paths"), cancellationToken);
-        var rootPlan = new EvidencePlanner().Resolve(policy, paths);
+        var rootPlan = ResolveRoot(policy, paths);
         var coverageRoute = new CoverageRoute(rootPlan);
         foreach (var profile in policy.Profiles) ValidateProfile(profile);
         var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
-        ValidationProof.Require(EvidenceProducerCatalog.RepositoryIds.All(id =>
-            conservative.Producers.Any(producer => producer.Id == id)), "conservative profile retains all repository checks");
+        ValidationProof.Require(RetainsRepositoryChecks(conservative), "conservative profile retains all repository checks");
         ValidationProof.Require(!paths.Any(path => path.Path == ".github/evidence.policy.json"
                 || path.PreviousPath == ".github/evidence.policy.json")
             || conservative.Producers.All(producer => rootPlan.Profile.Producers.Any(selected => selected.Id == producer.Id)), "policy changes require conservative evidence");
@@ -543,7 +542,70 @@ internal static class RepositoryEvidenceWorkflow
     internal static bool RequiresCoverage(EvidenceProfile profile) =>
         profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId || ScopedCoverageProducer.IsScoped(producer));
 
-    /// <summary>Resolves the shared policy once and projects its plan into one execution lane.</summary>
+    private static bool RetainsRepositoryChecks(EvidenceProfile profile) =>
+        EvidenceProducerCatalog.RepositoryIds.All(id => profile.Producers.Any(producer => producer.Id == id));
+
+    /// <summary>Resolves all paths before projecting a lane, including both names of each rename.</summary>
+    /// <remarks>
+    /// A large union can exceed the host limits before redundant scoped routes are removed. Retry only a
+    /// declaration-limit failure using the planner's conservative multi-profile selection. The retry validates
+    /// every original profile again, so an oversized individual declaration still fails. Bind the original
+    /// policy to the replayable fallback and require all repository gates, including solution coverage.
+    /// </remarks>
+    private static EvidencePlan ResolveRoot(EvidencePolicy policy, IReadOnlyList<NormalizedDiffPath> paths)
+    {
+        var planner = new EvidencePlanner();
+        try
+        {
+            return planner.Resolve(policy, paths);
+        }
+        catch (EvidencePlanningException exception) when (exception.Code == "ASEVD122" && policy.CombineProfiles)
+        {
+            var fallback = planner.Resolve(policy with
+            {
+                Id = "conservative-" + EvidenceDigest.CanonicalSha256(policy)[..32],
+                CombineProfiles = false,
+            }, paths);
+            if (!CoversScopedOverflow(policy, fallback)) throw;
+            return fallback;
+        }
+    }
+
+    /// <summary>Only redundant generated coverage routes may disappear when the producer count overflows.</summary>
+    /// <remarks>
+    /// The planner reports the same limit code for resources, producers and obligations. Its conservative
+    /// retry retains the original matching rule IDs, including rename matches. Include the conservative
+    /// profile as well because unmatched paths can select it without an explicit policy rule.
+    /// </remarks>
+    private static bool CoversScopedOverflow(EvidencePolicy policy, EvidencePlan fallback)
+    {
+        var conservative = fallback.Profile;
+        if (!RetainsRepositoryChecks(conservative)) return false;
+        var matches = fallback.MatchedRuleIds.ToHashSet(StringComparer.Ordinal);
+        var selected = policy.Rules.Where(rule => matches.Contains(rule.Id)).Select(rule => rule.ProfileId)
+            .Append(conservative.Id).ToHashSet(StringComparer.Ordinal);
+        var profiles = policy.Profiles.Where(profile => selected.Contains(profile.Id)).ToArray();
+        if (profiles.Any(profile => profile.Resources.Count != 0 || profile.Scope != EvidenceProfileScope.Targeted))
+            return false;
+
+        var producers = profiles.SelectMany(profile => profile.Producers).DistinctBy(producer => producer.Id).ToArray();
+        var obligations = profiles.SelectMany(profile => profile.Obligations).ToArray();
+        if (producers.Length <= EvidenceProfileLimits.MaximumProducers
+            || obligations.DistinctBy(obligation => obligation.Id).Count() > EvidenceProfileLimits.MaximumObligations)
+            return false;
+
+        var covered = conservative.Obligations.Select(EvidenceDigest.CanonicalSha256).ToHashSet(StringComparer.Ordinal);
+        foreach (var producer in producers)
+        {
+            if (ScopedCoverageProducer.IsScoped(producer))
+                covered.Add(EvidenceDigest.CanonicalSha256(ScopedCoverageRoutes.Obligation(producer.Id)));
+            else if (!conservative.Producers.Any(candidate => candidate.Id == producer.Id))
+                return false;
+        }
+        return obligations.All(obligation => covered.Contains(EvidenceDigest.CanonicalSha256(obligation)));
+    }
+
+    /// <summary>Resolves the shared policy and projects its plan into one execution lane.</summary>
     /// <remarks>
     /// When the shared decision already selects <c>solution-coverage</c>, every scoped coverage producer is dropped:
     /// the repository-wide gate runs every test project and scores every changed line, so a scoped run would only
@@ -561,7 +623,7 @@ internal static class RepositoryEvidenceWorkflow
         bool fullCoverage = false)
     {
         ValidationInputs.FullCoverage(fullCoverage, ValidationInputs.Scope(scope));
-        var root = new EvidencePlanner().Resolve(policy, paths);
+        var root = ResolveRoot(policy, paths);
         return new CoverageRoute(root).ProjectScope(policy, scope, fullCoverage);
     }
 

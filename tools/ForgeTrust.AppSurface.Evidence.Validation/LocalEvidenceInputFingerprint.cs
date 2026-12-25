@@ -34,9 +34,13 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="PolicyDigest">The raw policy snapshot digest.</param>
     /// <param name="Scope">The requested validation lane.</param>
     /// <param name="Dotnet">The selected .NET host, or null when the plan has no producers.</param>
-    /// <param name="IncludesPackageChecks">Whether the plan selects repository package discovery and validation.</param>
+    /// <param name="Profile">The resolved producer selection. Use an empty selection only for plans without producers.</param>
     internal sealed record Inputs(string Repository, string ComparisonRevision, string ComparisonCommit,
-        string PlanDigest, string PolicyDigest, string Scope, string? Dotnet, bool IncludesPackageChecks);
+        string PlanDigest, string PolicyDigest, string Scope, string? Dotnet, EvidenceProfile Profile)
+    {
+        /// <summary>Whether this same selection requires an independent inventory of package projects.</summary>
+        internal bool IncludesPackageChecks => Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.PackageChecksId);
+    }
 
     /// <summary>Describes why current inputs could not be given a reusable identity.</summary>
     internal enum UnavailableReason
@@ -49,6 +53,8 @@ internal static class LocalEvidenceInputFingerprint
         ComparisonChanged,
         SdkUnavailable,
         NuGetConfigurationUnavailable,
+        CoverageIdentityUnavailable,
+        FreshProducerRequired,
     }
 
     /// <summary>Captures the reusable identity and the independently comparable package project inventory.</summary>
@@ -111,6 +117,11 @@ internal static class LocalEvidenceInputFingerprint
             ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
                 ? await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(inputs.Repository, cancellationToken)
                 : null;
+            // Keep disk inventory independent of reuse. A mixed profile containing a fresh-only
+            // producer cannot use an outer archive and must never launch coverage identity probes.
+            if (!EvidenceProducerCatalog.AllowsLocalArchiveReuse(inputs.Profile))
+                return Unavailable(UnavailableReason.FreshProducerRequired);
+
             if (inputs.IncludesPackageChecks)
             {
                 packageProjects = await CapturePackageProjectsAsync(inputs.Repository, cancellationToken, ignoredBuildDirectories);
@@ -147,6 +158,17 @@ internal static class LocalEvidenceInputFingerprint
                     return Unavailable(UnavailableReason.NuGetConfigurationUnavailable);
             }
 
+            string? coverageIdentity = null;
+            if (RepositoryEvidenceWorkflow.RequiresCoverage(inputs.Profile))
+            {
+                if (inputs.Dotnet is null)
+                    return Unavailable(UnavailableReason.CoverageIdentityUnavailable);
+                coverageIdentity = await LocalCoverageReloadIdentity.CaptureAsync(inputs.Repository, inputs.Dotnet,
+                    inputs.Profile, settlement, probeCommand, cancellationToken, sdk?.BasePath);
+                if (coverageIdentity is null)
+                    return Unavailable(UnavailableReason.CoverageIdentityUnavailable);
+            }
+
             // Capture inherited settings without persisting their values. The Codex tool call ID
             // identifies a shell invocation for telemetry and changes even when its inputs are identical.
             var environment = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -159,7 +181,7 @@ internal static class LocalEvidenceInputFingerprint
 
             var digest = EvidenceDigest.CanonicalSha256(new
             {
-                schema = 12,
+                schema = 13,
                 inputs.Repository,
                 inputs.ComparisonCommit,
                 inputs.PlanDigest,
@@ -168,6 +190,7 @@ internal static class LocalEvidenceInputFingerprint
                 inputs.Dotnet,
                 inputs.IncludesPackageChecks,
                 packageProjectDigest = packageProjects.Digest,
+                coverageIdentity,
                 sdk,
                 files,
                 environment,

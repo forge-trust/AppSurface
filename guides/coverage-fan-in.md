@@ -6,6 +6,14 @@ The primary aggregate and composed patch gates remain 95% line / 85% branch with
 
 The [repository validator](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md) applies the shared [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json). The local `local` and `local-plan` commands support `all`, `native`, `coverage` and `packages` scopes. Use `--scope coverage --full-coverage true` to force full-solution coverage on one host. Local coverage cannot replace the CI native matrix.
 
+Each project follows the [coverage test configuration reload policy](../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload). A mixed project can build before launching tests within the same slot. This leaves the fan-in inventory and required reports unchanged.
+
+Tests that observe JSON edits can pass `--hostBuilder:reloadConfigOnChange=true` when constructing
+that host. To enable reload for an entire test run, set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true`
+on the collecting invocation. Apply the same choice on each participating platform. A host argument
+takes precedence. When using [coverage receipts](./evidence-reuse.md#coverage-reload-and-reuse),
+changing the run setting requires fresh evidence.
+
 ## Current CI path
 
 In [build.yml](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml), planning collects changed paths from the event. The `coverage` scope projects the root selection onto full-solution or [scoped patch coverage](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes). Changes confined to a mapped leaf package or test project can use a scoped route. Project files, `packages*.lock.json` and [Keycloak native coverage](#keycloak-native-coverage) require full collection. All non-PR events set `--full-coverage true`.
@@ -133,6 +141,10 @@ For aggregate-and-patch acceptance, `patch-applicability.json` has exactly these
 `empty: true` is valid only when the canonical patch has exactly zero bytes and the pinned-object raw change inventory is also empty. A recognized deletion, metadata-only rename/mode change, or empty new file is `empty: false` with no added ranges; either case can yield N/A only after full validation. `ExpectedPatchSha256` is required even for the exact empty byte sequence and must match the recomputed patch hash. The v3 acceptance receipt hashes the applicability claim, gate reports, patch and diff metadata. A numeric rejection retains measured metrics and a `gate-failed` rejection claim. An invalid-evidence result has no acceptance receipt; a typed unverified claim and `rejection.json` are retained only when all referenced identities were admitted and safe owned staging is available. Otherwise, the operation returns bounded diagnostics/effects without publishing that claim. Verify is read-only and never promotes or repairs a rejected generation.
 
 The operation's `TotalRecords` limit applies across XML readers sharing its v3 invocation budget, before a further document is materialized. Reusing a reader's cached document adds no records; independently materialized documents in separate readers consume the shared allowance. Byte, per-report structure and deadline limits remain separate checks.
+
+Fresh v3 primary captures resolve class filenames relative to the producer's repository and independently check those paths before replacing the original source bases. Composition can then write the captured bytes directly to `primary-paths.cobertura.xml`. Acceptance and verification each read both files, validate their receipts and share the parsed primary only when the bytes match exactly. A different projection needs its own bounded parse and must still agree with the original measurements. Both files count toward byte limits.
+
+The [hosted v3 policy](../tools/shared/NativeCoverageProducerInventory.cs) allows 4,000,000 line and condition records per operation. If an older primary still needs path conversion and exceeds that budget, regenerate the capture from the trusted producer. Keep the original aggregate counters, every native report and the configured limits intact.
 
 ### Deterministic Git policy `appsurface-git-patch-v1`
 
