@@ -141,6 +141,12 @@ internal sealed class RepositoryGitChanges
     internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken)
     {
         var paths = ParseFields(await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"));
+        // TestResults always gets a file-level query below. Checking whether its collapsed directory
+        // is itself ignored cannot affect that inventory and often costs an entire check-ignore process.
+        var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
+        var comparison = RepositoryPackageProjectPaths.PathComparison;
+        var resultsPrefix = resultsDirectory + "/";
+        var inspectResults = paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison)) > 0;
         var directories = paths.Where(path => path.EndsWith('/')).ToArray();
         if (directories.Length > 0)
         {
@@ -154,10 +160,7 @@ internal sealed class RepositoryGitChanges
             paths.RemoveAll(path => path.EndsWith('/') && !ignored.Contains(path));
         }
 
-        var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
-        var comparison = RepositoryPackageProjectPaths.PathComparison;
-        var resultsPrefix = resultsDirectory + "/";
-        if (!paths.Any(path => path.StartsWith(resultsPrefix, comparison)))
+        if (!inspectResults)
             return paths;
 
         // Package discovery can read ignored projects elsewhere in TestResults. Exclude the large
@@ -167,7 +170,6 @@ internal sealed class RepositoryGitChanges
             RepositoryPackageProjectPaths.LocalEvidenceScratchName;
         var testResults = await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
             $":({literal}){resultsDirectory}", $":(exclude,{literal}){scratchPath}");
-        paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison));
         var localPrefix = RepositoryEvidenceOutputLayout.LocalManagedDirectory + "/";
         var retainedArchives = LocalEvidenceArchive.RetainedArchiveFileNames
             .Select(name => localPrefix + name)
@@ -263,9 +265,10 @@ internal sealed class RepositoryGitChanges
     private static async Task<RepositoryChangeSet> CollectCommittedPathPolicyRangeAsync(string repository,
         string target, string head, CancellationToken ct)
     {
-        await GitText(repository, ct, "--no-replace-objects", "cat-file", "-e", target + "^{commit}");
+        // merge-base resolves both inputs as commits and returns the actual base object. Both callers
+        // bind head to the checkout's verified commit. Keep the event check after the diff to catch drift.
         var @base = await UniqueMergeBaseAsync(repository, target, head, ct);
-        var paths = Canonicalize(await Diff(repository, @base, head, ct, ["--no-replace-objects"]));
+        var paths = await ReadNameStatusAsync(repository, ct, [@base, head], "--no-replace-objects");
         return new(head, @base, paths, DigestInventory(head, @base, paths));
     }
 
@@ -591,14 +594,12 @@ internal sealed class RepositoryGitChanges
     internal static Task<string> ReadIdentityAsync(string repository, CancellationToken cancellationToken, params string[] arguments) =>
         GitText(Path.GetFullPath(repository), cancellationToken, arguments);
 
-    private static async Task<IReadOnlyList<NormalizedDiffPath>> Diff(string root, string @base, string head, CancellationToken ct,
-        string[]? gitOptions = null)
+    private static async Task<IReadOnlyList<NormalizedDiffPath>> Diff(string root, string @base, string head, CancellationToken ct)
     {
-        gitOptions ??= [];
-        var actual = await GitText(root, ct, [.. gitOptions, "rev-parse", "--verify", head + "^{commit}"]);
+        var actual = await GitText(root, ct, "rev-parse", "--verify", head + "^{commit}");
         if (!actual.Equals(head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Event head cannot be resolved to the requested commit.");
-        await GitText(root, ct, [.. gitOptions, "cat-file", "-e", @base + "^{commit}"]);
-        return await ReadNameStatusAsync(root, ct, [@base, head], gitOptions: gitOptions);
+        await GitText(root, ct, "cat-file", "-e", @base + "^{commit}");
+        return await ReadNameStatusAsync(root, ct, [@base, head]);
     }
 
     // Use the same rename and copy detection for committed, staged and unstaged files.

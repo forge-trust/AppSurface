@@ -60,7 +60,13 @@ public sealed class AppSurfaceDocsSourceRouteRedirectFixture : IAsyncLifetime
     /// <inheritdoc />
     public async Task InitializeAsync()
     {
-        var host = await AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0");
+        var host = await AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0",
+            [
+                "--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:0", "examples/razorwire-mvc/README.md",
+                "--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:1", "guides/from-program-cs-to-module.md",
+                "--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:2", "Intelligence/ForgeTrust.AppSurface.Intelligence/README.md"
+            ],
+            configureServices: null);
         _host = host;
 
         try
@@ -90,7 +96,7 @@ public sealed class AppSurfaceDocsSourceRouteRedirectFixture : IAsyncLifetime
 
     private static async Task WaitUntilHealthyAsync(HttpClient client)
     {
-        // The first harvest of the repository takes tens of seconds on a busy machine. This is a ceiling, not a wait.
+        // Observe the real harvest before testing canonical redirects.
         var deadline = DateTimeOffset.UtcNow.Add(HarvestReadyTimeout);
         HttpResponseMessage? lastResponse = null;
 

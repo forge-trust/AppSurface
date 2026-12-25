@@ -1052,17 +1052,17 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         private CoverageRunProcessResult BuildMsbuildResponse(IReadOnlyList<string> arguments)
         {
-            if (PostBuildItems is not null && !arguments.Any(a => a.StartsWith("-getItem:PackageReference", StringComparison.Ordinal)))
-            {
-                var properties = new { TargetFramework = "net10.0", TargetFrameworks = "", TargetPath };
-                var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
-                return new CoverageRunProcessResult(0, refreshed, StandardOutput: refreshed);
-            }
             var items = new Dictionary<string, object>
             {
                 ["PackageReference"] = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
             };
-            if (!OmitResourceItems) items["TestHostResource"] = SelectItems?.Invoke(arguments[1]) ?? ResourceItems;
+            if (PostBuildItems is not null)
+            {
+                var changed = JsonSerializer.Deserialize<JsonElement>(PostBuildItems);
+                if (changed.ValueKind == JsonValueKind.Object)
+                    items["TestHostResource"] = changed.GetProperty("TestHostResource");
+            }
+            else if (!OmitResourceItems) items["TestHostResource"] = SelectItems?.Invoke(arguments[1]) ?? ResourceItems;
             var json = JsonSerializer.Serialize(new
             {
                 Properties = new

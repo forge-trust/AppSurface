@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Xml;
+using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Evidence.Coverage;
 
@@ -48,7 +49,8 @@ internal static partial class CoverageFanInEngine
                 return state.Failure("Rejected", "ASCOV301", "noBuild",
                     "Observed collection requires a rebuild; omit noBuild or set it to false.");
             deadline.Token.ThrowIfCancellationRequested();
-            await VerifySourceAsync(request, deadline.Token, collecting: operation == "collect").ConfigureAwait(false);
+            // InitializeAsync just checked v3 metadata. Later boundaries refresh it via VerifySourceAsync.
+            await VerifyCheckoutAsync(request, deadline.Token, collecting: operation == "collect").ConfigureAwait(false);
             if (operation == "collect") return await CollectAsync(request, capture!, writers, state, deadline.Token).ConfigureAwait(false);
             using var io = new CoverageFanInIO(request.Expected.Bounds, deadline.Token, request.Budget);
             var inputs = InputDirectories(operation, request);
@@ -276,6 +278,12 @@ internal static partial class CoverageFanInEngine
     private static async Task VerifySourceAsync(CoverageFanInEngineRequest r, CancellationToken token, bool collecting = false)
     {
         if (r.DiffContext is { } context) await context.VerifyMetadataAsync(token).ConfigureAwait(false);
+        await VerifyCheckoutAsync(r, token, collecting).ConfigureAwait(false);
+    }
+
+    // Only enter after the current boundary's Git metadata check for v3.
+    private static async Task VerifyCheckoutAsync(CoverageFanInEngineRequest r, CancellationToken token, bool collecting)
+    {
         var root = Full(r.RepositoryRoot);
         using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(root, false, false)
             ?? throw new IOException("Source context unavailable.");
@@ -306,7 +314,7 @@ internal static partial class CoverageFanInEngine
         await VerifySourceIndexesAsync(root, projects, r, token, collecting).ConfigureAwait(false);
         foreach (var project in projects)
         {
-            var path = Path.Join(root, project);
+            var path = PathUtils.PathUnder(root, project);
             using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(Path.GetDirectoryName(path)!, false, false)
                 ?? throw new IOException("Declared project unavailable.");
             using var file = parent.OpenArtifactFile(Path.GetFileName(path), false, false);
@@ -333,12 +341,17 @@ internal static partial class CoverageFanInEngine
         {
             using var directory = CoverageRunOutputLease.AcquireArtifactDirectory(checkout.Path, false, false)
                 ?? throw new IOException("Pinned source checkout is unavailable.");
-            if (checkout.Commit is not null
-                && (Full(await IdentityAsync("git", ["rev-parse", "--show-toplevel"], r, deadline.Token, checkout.Path).ConfigureAwait(false)) != checkout.Path
-                    || await IdentityAsync("git", ["rev-parse", "HEAD"], r, deadline.Token, checkout.Path).ConfigureAwait(false) != checkout.Commit
+            if (checkout.Commit is not null)
+            {
+                // As with the root, keep the path last so embedded newlines remain part of the path.
+                var identity = await IdentityAsync("git", ["rev-parse", "HEAD", "--show-toplevel"],
+                    r, deadline.Token, checkout.Path).ConfigureAwait(false);
+                var fields = identity.Split('\n', 2);
+                if (fields.Length != 2 || fields[0].TrimEnd('\r') != checkout.Commit || Full(fields[1]) != checkout.Path
                     || (await IdentityAsync("git", ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
-                        r, deadline.Token, checkout.Path).ConfigureAwait(false)).Length != 0))
-                throw new InvalidDataException("Pinned submodule source or clean state differs.");
+                        r, deadline.Token, checkout.Path).ConfigureAwait(false)).Length != 0)
+                    throw new InvalidDataException("Pinned submodule source or clean state differs.");
+            }
             var entries = await IdentityAsync("git", ["ls-files", "--stage", "-v", "-z"], r, deadline.Token, checkout.Path).ConfigureAwait(false);
             if (r.DiffContext is not null)
             {

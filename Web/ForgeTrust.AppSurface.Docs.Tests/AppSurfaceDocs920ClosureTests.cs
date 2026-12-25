@@ -48,7 +48,8 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
     private const string SourceFileName = "closure-proof.md";
     private const string DetailsPath = "/docs/closure-proof";
     private const string RazorFixturePath = "/_appsurface920/compiled-razor";
-    private static readonly string RepositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+    private static readonly string HostContentRoot = TestPathUtils.PathUnder(
+        AppContext.BaseDirectory, "TestData", "ClosureHost");
     private static readonly string SourceRoot = TestPathUtils.PathUnder(
         AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
     private static readonly string RelativeDetailsViewPath = TestPathUtils.RelativePath(
@@ -384,7 +385,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             new AppSurfaceDocs920RootModule(variant),
             EnvironmentProvider: new DefaultEnvironmentProvider(args));
         var builder = ((IAppSurfaceStartup)new AppSurfaceDocs920Startup()).CreateHostBuilder(context);
-        builder.UseContentRoot(RepositoryRoot);
+        builder.UseContentRoot(HostContentRoot);
         builder.ConfigureWebHost(webBuilder =>
         {
             webBuilder.UseEnvironment(Environments.Development);

@@ -307,7 +307,9 @@ public sealed class AppSurfaceDocsConsumerLayoutFixture : IAsyncLifetime
 
     private static async Task<AppSurfaceDocsInProcessHost> StartReadyConsumerAsync()
     {
-        var appHost = await AppSurfaceDocsInProcessHost.StartConsumerAsync("http://127.0.0.1:0");
+        // Keep search indexing and the theme-navigation destination backed by the same real page.
+        var appHost = await AppSurfaceDocsInProcessHost.StartConsumerAsync("http://127.0.0.1:0",
+            ["--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:0", "start-here/appsurface-evaluator.md"]);
 
         try
         {

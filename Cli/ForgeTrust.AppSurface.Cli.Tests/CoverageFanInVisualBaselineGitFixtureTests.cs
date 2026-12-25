@@ -1,7 +1,7 @@
-using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CliWrap;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Testing;
 
@@ -25,16 +25,20 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     private static readonly byte[] ReplacementPng = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC");
 
-    /// <summary>Provides one committed read-only source image for private visual-baseline checkouts.</summary>
+    /// <summary>Provides immutable visual-baseline histories and a seed for private checkouts.</summary>
     public sealed class SharedGitRepository : IDisposable
     {
         private readonly TestDirectory _temp = TestDirectory.Create();
         private readonly Lazy<Task<CoverageSourceIdentity>> _source;
+        private readonly Lazy<Task<PreparedPatch>> _screenshotOnly;
+        private readonly Lazy<Task<PreparedPatch>> _withSource;
 
         /// <summary>Creates the fixture holder without touching process-wide environment variables.</summary>
         public SharedGitRepository()
         {
             _source = new(InitializeAsync);
+            _screenshotOnly = new(() => PreparePatchAsync(changeSource: false));
+            _withSource = new(() => PreparePatchAsync(changeSource: true));
         }
 
         private string Repository => TestPathUtils.PathUnder(_temp.Path, "repo");
@@ -47,6 +51,21 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             var source = await _source.Value;
             TestGitCommandRunner.CopyFixtureRepository(Repository, repository);
             return source;
+        }
+
+        /// <summary>Returns a read-only committed history for a common replacement shape.</summary>
+        /// <param name="changeSource">Include the measured source edit alongside the screenshot.</param>
+        internal Task<PreparedPatch> GetPatchAsync(bool changeSource) =>
+            (changeSource ? _withSource : _screenshotOnly).Value;
+
+        private async Task<PreparedPatch> PreparePatchAsync(bool changeSource)
+        {
+            var repository = TestPathUtils.PathUnder(_temp.Path, changeSource ? "with-source" : "screenshot-only");
+            var parent = await CopyToAsync(repository);
+            WriteReplacement(repository, changeSource);
+            var source = await CommitTrackedChangesAsync(repository);
+            var hash = await Fixture.ReadPatchHashAsync(repository, parent.Commit, source.Commit);
+            return new(repository, parent.Commit, source, hash);
         }
 
         private async Task<CoverageSourceIdentity> InitializeAsync()
@@ -69,11 +88,32 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         public void Dispose() => _temp.Dispose();
     }
 
+    private static void WriteReplacement(string repository, bool changeSource)
+    {
+        File.WriteAllBytes(TestPathUtils.PathUnder(repository, ScreenshotPath), ReplacementPng);
+        if (changeSource)
+            File.WriteAllText(TestPathUtils.PathUnder(repository, "src", "Example.cs"),
+                "public class Example {\n    public int Added => 1;\n}\n");
+    }
+
+    private static async Task<CoverageSourceIdentity> CommitTrackedChangesAsync(string repository)
+    {
+        await EvidenceGitTestRunner.RunIdentityFixtureAsync(repository, "commit", "--all", "-m",
+            "visual baseline and optional source change");
+        return await CoverageFanInFixtureSource.ReadAsync(repository);
+    }
+
+    /// <summary>Identifies a read-only checkout and its independently computed Git patch hash.</summary>
+    /// <param name="Repository">The prepared checkout shared read-only by equivalent cases.</param>
+    /// <param name="BaseCommit">The parent commit that defines the expected replacement diff.</param>
+    /// <param name="Source">The immutable source identity for the prepared head commit.</param>
+    /// <param name="PatchHash">The expected patch hash computed independently from the coverage API.</param>
+    internal sealed record PreparedPatch(string Repository, string BaseCommit, CoverageSourceIdentity Source, string PatchHash);
+
     [Fact]
     public async Task Visual_baseline_and_measured_source_patch_are_accepted_and_verified()
     {
-        using var fixture = await Fixture.CreateAsync(template);
-        await fixture.CommitReplacementAsync(changeSource: true);
+        using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: true);
         fixture.UseVisualBaselinePolicy();
         await fixture.CaptureAsync(Report(sourceLine: 2, hits: 1));
         await fixture.ComposeAsync();
@@ -100,8 +140,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     [Fact]
     public async Task Screenshot_only_patch_verifies_zero_measured_changes()
     {
-        using var fixture = await Fixture.CreateAsync(template);
-        await fixture.CommitReplacementAsync(changeSource: false);
+        using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseVisualBaselinePolicy();
         await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
         await fixture.ComposeAsync();
@@ -130,8 +169,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     [Fact]
     public async Task Visual_baseline_opt_in_keeps_uncovered_text_below_threshold()
     {
-        using var fixture = await Fixture.CreateAsync(template);
-        await fixture.CommitReplacementAsync(changeSource: true);
+        using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: true);
         fixture.UseVisualBaselinePolicy(minPatchLine: 95, minPatchBranch: 85);
         await fixture.CaptureAsync(Report(sourceLine: 2, hits: 0, aggregateLineCovered: 0, aggregateBranchCovered: 0));
         await fixture.ComposeAsync();
@@ -154,8 +192,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     [Fact]
     public async Task Omitted_visual_baseline_selector_keeps_the_strict_v3_diff_default()
     {
-        using var fixture = await Fixture.CreateAsync(template);
-        await fixture.CommitReplacementAsync(changeSource: false);
+        using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseStrictV3Policy();
         await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
         await fixture.ComposeAsync();
@@ -223,8 +260,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     [Fact]
     public async Task ScreenshotListedAsInstrumentedSourceRejectsAcceptance()
     {
-        using var fixture = await Fixture.CreateAsync(template);
-        await fixture.CommitReplacementAsync(changeSource: false);
+        using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseVisualBaselinePolicy();
         var report = Report(sourceLine: 1, hits: 1).Replace("src/Example.cs", ScreenshotPath, StringComparison.Ordinal);
         await fixture.CaptureAsync(report);
@@ -282,11 +318,9 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         Assert.Contains(expectedPath, patch, StringComparison.Ordinal);
     }
 
-    private sealed class Fixture : CoverageFanInFixture
+    private sealed class Fixture(string? repository = null) : CoverageFanInFixture(repository)
     {
-        private const string SourcePath = "src/Example.cs";
         private const string ProjectPath = "checks/Verification.csproj";
-        private const string ChangedSource = "public class Example {\n    public int Added => 1;\n}\n";
         private const string TimingsJson = """{"configuration":"Release","coverageDriver":"collector","merge":{"exitCode":0},"artifacts":{"coverageFiles":1},"projects":[{"project":"checks/Verification.csproj","exitCode":0,"executionStatus":"completed","coverageArtifactStatus":"produced"}]}""";
 
         internal string Captured => TestPathUtils.PathUnder(Temp.Path, "captured");
@@ -296,18 +330,36 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         internal string TimingsPath => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
         internal string BaseCommit { get; private set; } = null!;
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
+        private string? _preparedHash;
+
+        /// <summary>Uses an immutable replacement history with a case-private artifact store.</summary>
+        internal static async Task<Fixture> CreatePreparedAsync(SharedGitRepository template, bool changeSource)
+        {
+            var patch = await template.GetPatchAsync(changeSource);
+            return await PrepareAsync(new Fixture(patch.Repository), fixture =>
+            {
+                fixture.Initialize(patch.Source, patch.BaseCommit);
+                fixture._preparedHash = patch.PatchHash;
+                return Task.CompletedTask;
+            });
+        }
 
         internal static Task<Fixture> CreateAsync(SharedGitRepository template) =>
             PrepareAsync(new Fixture(), async fixture =>
             {
                 var source = await template.CopyToAsync(fixture.Repository);
-                fixture.Temp.WriteFile("producer/coverage.xml", string.Empty);
-                fixture.Temp.WriteFile("producer/timings.json", TimingsJson);
-                fixture.BaseCommit = source.Commit;
-                fixture.Policy = new(source,
-                    new("local", "visual-baseline-tests", Guid.NewGuid().ToString("N"), 1),
-                    [ProjectPath], [], new(CoverageGateMode.AggregateOnly));
+                fixture.Initialize(source, source.Commit);
             });
+
+        private void Initialize(CoverageSourceIdentity source, string baseCommit)
+        {
+            Temp.WriteFile(TestPathUtils.RelativePath("producer", "coverage.xml"), string.Empty);
+            Temp.WriteFile(TestPathUtils.RelativePath("producer", "timings.json"), TimingsJson);
+            BaseCommit = baseCommit;
+            Policy = new(source,
+                new("local", "visual-baseline-tests", Guid.NewGuid().ToString("N"), 1),
+                [ProjectPath], [], new(CoverageGateMode.AggregateOnly));
+        }
 
         internal void UseVisualBaselinePolicy(decimal minPatchLine = 95, decimal minPatchBranch = 85) =>
             UseV3Policy(VisualBaselineDiffPolicy, minPatchLine, minPatchBranch);
@@ -326,24 +378,19 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             };
         }
 
-        internal Task CommitReplacementAsync(bool changeSource)
+        internal async Task CommitReplacementAsync(bool changeSource)
         {
-            File.WriteAllBytes(TestPathUtils.PathUnder(Repository, ScreenshotPath), ReplacementPng);
-            if (changeSource) Temp.WriteFile(TestPathUtils.RelativePath("repo", SourcePath), ChangedSource);
-            return CommitTrackedChangesAsync();
+            Assert.Null(_preparedHash);
+            WriteReplacement(Repository, changeSource);
+            Policy = Policy with { Source = await CommitTrackedChangesAsync(Repository) };
         }
 
         internal async Task CommitStructuralChangeAsync()
         {
+            Assert.Null(_preparedHash);
             // Only structural cases can introduce paths that commit --all would miss.
             await EvidenceGitTestRunner.RunAsync(Repository, "add", "-A");
-            await CommitTrackedChangesAsync();
-        }
-
-        private async Task CommitTrackedChangesAsync()
-        {
-            await EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "--all", "-m", "visual baseline and optional source change");
-            Policy = Policy with { Source = await CoverageFanInFixtureSource.ReadAsync(Repository) };
+            Policy = Policy with { Source = await CommitTrackedChangesAsync(Repository) };
         }
 
         internal async Task CaptureAsync(string report)
@@ -364,7 +411,12 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
 
         internal CoverageVerifyRequest VerifyRequest() => new(Policy, Repository, Captured, [], Composed, Accepted);
 
-        internal async Task<string> ReadPatchHashAsync()
+        internal Task<string> ReadPatchHashAsync() => _preparedHash is { } hash
+            ? Task.FromResult(hash)
+            : ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
+
+        /// <summary>Computes the expected patch hash with an independent Git invocation.</summary>
+        internal static async Task<string> ReadPatchHashAsync(string repository, string baseCommit, string head)
         {
             var nullDevice = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
             var args = new List<string>
@@ -377,42 +429,37 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
                 "--diff-algorithm=myers", "--no-indent-heuristic", "--ignore-submodules=none", "--submodule=short",
                 "--patch", "--unified=0", "--inter-hunk-context=0", "--full-index", "--src-prefix=a/",
                 "--dst-prefix=b/", "--output-indicator-new=+", "--output-indicator-old=-",
-                "--output-indicator-context= ", Policy.Gate.DiffBase!, Policy.Source.Commit, "--"
+                "--output-indicator-context= ", baseCommit, head, "--"
             };
             // The expected patch is an independent Git invocation against the committed attributes.
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo("git")
-                {
-                    WorkingDirectory = Repository,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                }
-            };
-            foreach (var argument in args) process.StartInfo.ArgumentList.Add(argument);
-            var environment = process.StartInfo.Environment;
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            foreach (var name in environment.Keys.Where(name => name.StartsWith("GIT_", comparison)).ToArray())
-                environment.Remove(name);
+            var environment = Environment.GetEnvironmentVariables().Keys.Cast<string>()
+                .Where(name => name.StartsWith("GIT_", comparison))
+                .ToDictionary(name => name, _ => (string?)null, StringComparer.Ordinal);
 
             environment["GIT_CONFIG_NOSYSTEM"] = "1";
             environment["GIT_CONFIG_GLOBAL"] = nullDevice;
             environment["GIT_CONFIG_SYSTEM"] = nullDevice;
             environment["GIT_ATTR_NOSYSTEM"] = "1";
-            environment["GIT_ATTR_SOURCE"] = Policy.Source.Commit;
+            environment["GIT_ATTR_SOURCE"] = head;
             environment["GIT_TERMINAL_PROMPT"] = "0";
             environment["GIT_OPTIONAL_LOCKS"] = "0";
             environment["GIT_NO_LAZY_FETCH"] = "1";
             environment["LC_ALL"] = "C";
             environment["LANG"] = "C";
-            Assert.True(process.Start());
-            var output = process.StandardOutput.ReadToEndAsync();
-            var error = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            var outputText = await output;
-            Assert.True(process.ExitCode == 0, await error);
-            return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(outputText)));
+            using var output = new MemoryStream();
+            using var error = new MemoryStream();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await CliWrap.Cli.Wrap("git")
+                .WithWorkingDirectory(repository)
+                .WithArguments(args)
+                .WithEnvironmentVariables(environment)
+                .WithStandardOutputPipe(PipeTarget.ToStream(output))
+                .WithStandardErrorPipe(PipeTarget.ToStream(error))
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteAsync(timeout.Token);
+            Assert.True(result.ExitCode == 0, Encoding.UTF8.GetString(error.ToArray()));
+            return Convert.ToHexStringLower(SHA256.HashData(output.ToArray()));
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using CliFx;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -179,17 +180,121 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     }
 
     [Fact]
-    public void CandidateFeed_OnlyReusesTheCliBuildForItsBundledLibraries()
+    public void CandidateFeed_PacksDependenciesOnlyAfterTheirSourceBuild()
     {
         var request = new PackedCandidateFeed.Request(_root, TestDotnetHost.ResolveExisting(),
             TestPathUtils.PathUnder(_root, "feed"), "1.0.0", new string('a', 40), PackedCandidateFeed.Mode.Reuse);
-        var packages = PackedCandidatePackages.RequiredArchives.Concat(PackedCandidatePackages.OptionalArchives).ToArray();
+        PackedCandidatePackages.Package[] projects =
+            [PackedCandidatePackages.Tool, .. PackedCandidatePackages.NeutralLibraries, .. PackedCandidatePackages.ReuseLibraries];
+        var steps = request.PackSteps(projects).ToArray();
 
-        Assert.Equal(new[] { PackedCandidatePackages.ToolId, PackedCandidatePackages.ReadinessId, PackedCandidatePackages.AspireId },
-            packages.Where(package => !request.ReusesToolBuild(package)).Select(package => package.Id));
-        Assert.DoesNotContain(packages, (request with { ToolArchive = "cli.nupkg", NoRestore = true }).ReusesToolBuild);
-        Assert.DoesNotContain(packages, (request with { Selection = PackedCandidateFeed.Mode.ExtendNeutral }).ReusesToolBuild);
-        Assert.DoesNotContain(packages, (request with { Selection = PackedCandidateFeed.Mode.Neutral }).ReusesToolBuild);
+        Assert.Equal(projects.OrderBy(p => p.Id), steps.Select(step => step.Project).OrderBy(p => p.Id));
+        Assert.Equal([PackedCandidatePackages.ToolId, PackedCandidatePackages.AspireId],
+            steps.Where(step => !step.NoBuild).Select(step => step.Project.Id));
+        Assert.Equal(PackedCandidatePackages.Tool, steps[0].Project);
+        Assert.Equal(PackedCandidatePackages.AspireId, steps[^2].Project.Id);
+        Assert.Equal(PackedCandidatePackages.ReadinessId, steps[^1].Project.Id);
+        Assert.Equal(steps, (request with { NoRestore = true }).PackSteps(projects));
+
+        // Moving Aspire and Readiness ahead of the CLI must not split the dependency batch or change its order.
+        var bundled = projects.Where(project => project.Id is not (PackedCandidatePackages.ToolId
+            or PackedCandidatePackages.AspireId or PackedCandidatePackages.ReadinessId)).ToArray();
+        Assert.Equal(steps, request.PackSteps([steps[^1].Project, steps[^2].Project, .. bundled, PackedCandidatePackages.Tool]));
+        Assert.DoesNotContain(request.PackSteps([.. bundled, steps[^1].Project]), step => step.NoBuild);
+        Assert.DoesNotContain((request with { ToolArchive = "cli.nupkg", NoRestore = true }).PackSteps(projects[1..]), step => step.NoBuild);
+        Assert.DoesNotContain((request with { Selection = PackedCandidateFeed.Mode.ExtendNeutral }).PackSteps(PackedCandidatePackages.ReuseLibraries),
+            step => step.NoBuild);
+        Assert.DoesNotContain((request with { Selection = PackedCandidateFeed.Mode.Neutral }).PackSteps(PackedCandidatePackages.NeutralLibraries),
+            step => step.NoBuild);
+
+        // The successful Aspire pack must still build the exact Readiness project used by the last step.
+        var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var aspire = TestPathUtils.PathUnder(repository, steps[^2].Project.ProjectPath);
+        var readiness = TestPathUtils.PathUnder(repository, steps[^1].Project.ProjectPath);
+        var reference = Path.GetRelativePath(Path.GetDirectoryName(aspire)!, readiness).Replace('\\', '/');
+        Assert.Contains(XDocument.Load(aspire).Descendants("ProjectReference"), element =>
+            (string?)element.Attribute("Include") == reference && !element.Elements().Any()
+            && element.AncestorsAndSelf().All(ancestor => ancestor.Attribute("Condition") is null));
+    }
+
+    [Fact]
+    public async Task CandidateFeed_OnlyReusesOutputsOfTheSelectedSolutionCommit()
+    {
+        var feed = TestPathUtils.PathUnder(_root, "release-feed");
+        var commit = new string('a', 40);
+        var request = new PackedCandidateFeed.Request(_root, TestDotnetHost.ResolveExisting(), feed, "1.0.0",
+            commit, PackedCandidateFeed.Mode.Reuse, NoRestore: true)
+        {
+            BuiltReleaseCommit = commit,
+        };
+        PackedCandidatePackages.Package[] projects =
+            [PackedCandidatePackages.Tool, .. PackedCandidatePackages.NeutralLibraries, .. PackedCandidatePackages.ReuseLibraries];
+        Assert.Equal(projects, request.PackSteps(projects).Select(step => step.Project));
+        Assert.All(request.PackSteps(projects), step => Assert.True(step.NoBuild));
+        Assert.Throws<ValidationUsageException>((request with { BuiltReleaseCommit = new string('b', 40) }).Validate);
+        Assert.Throws<ValidationUsageException>((request with { NoRestore = false }).Validate);
+        Assert.Throws<ValidationUsageException>((request with { ToolArchive = "cli.nupkg" }).Validate);
+        Assert.Throws<ValidationUsageException>((request with { Selection = PackedCandidateFeed.Mode.Neutral }).Validate);
+
+        await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
+            PackedCandidateFeed.PrepareAsync(request, CancellationToken.None));
+        var project = TestPathUtils.PathUnder(_root, PackedCandidatePackages.Tool.ProjectPath);
+        var output = TestPathUtils.PathUnder(Path.GetDirectoryName(project)!, "bin", "Release", "net10.0");
+        Directory.CreateDirectory(output);
+        File.Copy(typeof(EvidenceValidationCommandTests).Assembly.Location,
+            TestPathUtils.PathUnder(output, PackedCandidatePackages.ToolId + ".dll"));
+        var failure = await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
+            PackedCandidateFeed.PrepareAsync(request, CancellationToken.None));
+        Assert.Contains(PackedCandidatePackages.ToolId, failure.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(feed));
+    }
+
+    [Fact]
+    public async Task CandidateFeed_RunsFourSequentialPacksAndChecksEveryArchive()
+    {
+        // Real SDK dispatch with tiny Pack targets. The full consumer journey checks package contents.
+        TestSdkSelection.CopyTo(_root);
+        var feed = TestPathUtils.PathUnder(_root, "feed");
+        var request = new PackedCandidateFeed.Request(_root, TestDotnetHost.ResolveExisting(),
+            feed, "1.0.0", new string('a', 40), PackedCandidateFeed.Mode.Reuse, NoRestore: true);
+        var packages = PackedCandidatePackages.RequiredArchives.Concat(PackedCandidatePackages.OptionalArchives).ToArray();
+        foreach (var package in packages)
+        {
+            var path = TestPathUtils.PathUnder(_root, package.ProjectPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var build = package.Id is PackedCandidatePackages.ToolId or PackedCandidatePackages.AspireId;
+            await File.WriteAllTextAsync(path, $$"""
+                <Project>
+                  <Target Name="Pack">
+                    <Error Condition="'$(Configuration)' != 'Release' Or '$(RepositoryCommit)' != '{{request.SourceCommit}}'" Text="Wrong candidate identity" />
+                    <Error Condition="'$(NoBuild)' {{(build ? "==" : "!=")}} 'true'" Text="Unexpected build mode" />
+                    <WriteLinesToFile File="$(PackageOutputPath)/{{package.Id}}.$(PackageVersion).nupkg" Lines="{{package.Id}}" />
+                  </Target>
+                </Project>
+                """);
+        }
+
+        await PackedCandidateFeed.PrepareAsync(request, CancellationToken.None);
+
+        var logs = TestPathUtils.PathUnder(feed, "pack-logs");
+        Assert.Equal(4, Directory.GetFiles(logs, "pack-*.log").Length);
+        Assert.Single(Directory.GetFiles(logs, "pack-*-batch.log"));
+        foreach (var package in packages)
+        {
+            var archive = TestPathUtils.PathUnder(feed, package.ArchiveName(request.Version));
+            Assert.Equal([package.Id], await File.ReadAllLinesAsync(archive));
+        }
+
+        // A successful batch exit cannot hide an absent archive in the middle of the group.
+        var missing = packages.Single(package => package.Id == PackedCandidatePackages.ContractsId);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(_root, missing.ProjectPath),
+            """<Project><Target Name="Pack" /></Project>""");
+        var second = request with { Output = TestPathUtils.PathUnder(_root, "missing") };
+        var failure = await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
+            PackedCandidateFeed.PrepareAsync(second, CancellationToken.None));
+        Assert.Contains(missing.Id, failure.Message, StringComparison.Ordinal);
+        Assert.EndsWith("-batch.log", failure.LogPath, StringComparison.Ordinal);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(second.Output, PackedCandidatePackages.AspireId + ".1.0.0.nupkg")));
     }
 
     [Fact]

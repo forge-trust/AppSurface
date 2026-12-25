@@ -28,11 +28,12 @@ public sealed class PostgreSqlProcessExitIntegrationTests
                     await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, protectedDatabase, true);
                 }));
             Assert.Equal(protectedDatabase, failure.Database.Name);
-            fixture.OnProcessExit(null, EventArgs.Empty);
+            // ProcessExit blocks synchronously. Keep xUnit's synchronization context free for cleanup.
+            await Task.Run(() => fixture.OnProcessExit(null, EventArgs.Empty));
             Assert.True(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
 
             await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, failure.Database.Name, false);
-            fixture.OnProcessExit(null, EventArgs.Empty);
+            await Task.Run(() => fixture.OnProcessExit(null, EventArgs.Empty));
             Assert.False(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
             Assert.Empty((await fixture.CleanupAllAsync()).FreshDatabaseOutcomes);
         }

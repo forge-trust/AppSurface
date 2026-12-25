@@ -4107,7 +4107,7 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     public CoverageReloadPlan Reload { get; } = reload;
 
     private string? _projectEvaluation;
-    private readonly List<string> _frameworkEvaluations = [];
+    private readonly List<(string Framework, string Json)> _frameworkEvaluations = [];
 
     /// <summary>
     /// Gets the immutable schedule entry represented by this state.
@@ -4120,7 +4120,18 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     /// </summary>
     internal IReadOnlyList<string> ResourceEvaluations => _frameworkEvaluations.Count == 0 && _projectEvaluation is not null
         ? [_projectEvaluation]
-        : _frameworkEvaluations;
+        : _frameworkEvaluations.Select(item => item.Json).ToArray();
+
+    /// <summary>Finds the current capability response for the exact outer or inner resource query.</summary>
+    /// <param name="framework">The requested inner framework, or null for the project itself.</param>
+    /// <returns>The response for this state, or null when a separate SDK evaluation is needed.</returns>
+    internal string? FindTargetEvaluation(string? framework)
+    {
+        if (framework is null) return _projectEvaluation;
+        foreach (var (target, json) in _frameworkEvaluations)
+            if (target == framework) return json;
+        return null;
+    }
 
     /// <summary>Records one successful capability evaluation for resource discovery.</summary>
     /// <param name="framework">The inner build's target framework, or null for the project evaluation.</param>
@@ -4128,7 +4139,7 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     internal void RecordTargetEvaluation(string? framework, string json)
     {
         if (framework is null) _projectEvaluation = json;
-        else _frameworkEvaluations.Add(json);
+        else _frameworkEvaluations.Add((framework, json));
     }
 
     /// <summary>Releases the retained MSBuild responses after the final resource discovery pass.</summary>

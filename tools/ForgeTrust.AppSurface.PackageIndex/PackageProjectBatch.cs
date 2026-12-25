@@ -76,24 +76,25 @@ internal static class PackageProjectBatch
     }
 
     /// <summary>
-    /// Creates a traversal for an already built set of ordinary packages. Child Pack targets inherit the
-    /// command's version, output, source and no-build properties. Stop on the first failed target.
+    /// Creates an ordered traversal for ordinary packages. Children inherit the command's version,
+    /// output, restore and build properties. Stop on the first failed target.
     /// </summary>
     /// <param name="root">Absolute repository root.</param>
     /// <param name="projects">Repository-relative projects in manifest order.</param>
-    /// <returns>XML for a temporary project with a sequential Pack target.</returns>
-    internal static string PackDriver(string root, IEnumerable<string> projects)
+    /// <param name="includeRestore">Enable the SDK's separate restore phase for a fresh source snapshot.
+    /// Leave false for existing outputs and pass <c>--no-build</c> or <c>--no-restore</c>.</param>
+    /// <returns>XML for a temporary project with sequential targets.</returns>
+    internal static string PackDriver(string root, IEnumerable<string> projects, bool includeRestore = false)
     {
         var items = new XElement("ItemGroup", projects.Select(project =>
             new XElement("_PackProject", new XAttribute("Include", EscapePath(PathUtils.PathUnder(root, project))))));
-        return $"""
-            <Project>
-              {items}
-              <Target Name="Pack">
-                <MSBuild Projects="@(_PackProject)" Targets="Pack" BuildInParallel="false" StopOnFirstFailure="true" />
-              </Target>
-            </Project>
-            """;
+        return new XElement("Project", items, includeRestore ? Target("Restore") : null, Target("Pack")).ToString();
+
+        static XElement Target(string name) =>
+            new("Target", new XAttribute("Name", name),
+                new XElement("MSBuild", new XAttribute("Projects", "@(_PackProject)"),
+                    new XAttribute("Targets", name), new XAttribute("BuildInParallel", "false"),
+                    new XAttribute("StopOnFirstFailure", "true")));
     }
 
     /// <summary>Escapes literal paths at the MSBuild syntax boundary, before XML encoding.</summary>
