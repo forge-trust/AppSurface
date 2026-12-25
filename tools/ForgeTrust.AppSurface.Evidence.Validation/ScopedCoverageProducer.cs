@@ -190,7 +190,9 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var nested = producer with
         {
             TimeoutSeconds = NestedTimeoutSeconds,
-            CoverageExecution = new(Configuration: "Release", Parallelism: RepositoryCheckSettings.CoverageParallelism)
+            CoverageExecution = new(
+                Configuration: producer.Id is "scoped-config" or "scoped-tests-config-tests" ? "Debug" : "Release",
+                Parallelism: RepositoryCheckSettings.CoverageParallelism)
             {
                 ExclusiveTestProjects = matches.Length == 0 ? null : matches,
             },
