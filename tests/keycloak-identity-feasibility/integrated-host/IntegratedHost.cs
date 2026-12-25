@@ -88,7 +88,7 @@ internal static class IntegratedHost
         })));
 
     /// <summary>Ensure the confidential declaration and database graph compile and register without starting
-    /// workloads. This control uses stock defaults and never returns a runnable supervisor.</summary>
+    /// workloads. This control uses stock defaults and returns only the configuration projection.</summary>
     internal static AppSurfaceKeycloakConfigurationProjection CheckRegistration(IDistributedApplicationBuilder builder,
         CombinedRun input, CombinedBindings bindings) =>
         Register(builder, input, bindings, Execution(input), null).Configuration;
