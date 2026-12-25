@@ -983,7 +983,7 @@ dependency binaries. The test packs the CLI's declared first-party dependencies 
 the provider archive is needed to check the bundled DLL against the build and installed tool.
 Its own dependencies enter the feed only when required by the CLI's install graph.
 
-For Linux solution coverage the [candidate job](../../.github/workflows/build.yml) performs the
+For Linux solution coverage the [candidate job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) performs the
 locked restore and CLI pack once. It packs the PostgreSQL provider from those Release outputs
 without rebuilding and records the provider DLL's SHA-512 plus both archive SHA-256 values in
 `candidate.json`. Only the collection step exports `APPSURFACE_DOCTOR_CANDIDATE_FEED`. The installed

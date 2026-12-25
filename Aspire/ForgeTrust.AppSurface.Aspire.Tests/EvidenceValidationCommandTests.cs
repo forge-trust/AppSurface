@@ -223,7 +223,10 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         var feed = TestPathUtils.PathUnder(_root, "release-feed");
         var commit = new string('a', 40);
         var request = new PackedCandidateFeed.Request(_root, TestDotnetHost.ResolveExisting(), feed, "1.0.0",
-            commit, PackedCandidateFeed.Mode.Reuse, NoRestore: true) { BuiltReleaseCommit = commit };
+            commit, PackedCandidateFeed.Mode.Reuse, NoRestore: true)
+        {
+            BuiltReleaseCommit = commit,
+        };
         PackedCandidatePackages.Package[] projects =
             [PackedCandidatePackages.Tool, .. PackedCandidatePackages.NeutralLibraries, .. PackedCandidatePackages.ReuseLibraries];
         Assert.Equal(projects, request.PackSteps(projects).Select(step => step.Project));

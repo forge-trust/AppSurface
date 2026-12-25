@@ -362,7 +362,11 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
         byte[] assembly = [1, 2, 3];
         var manifest = new JsonObject
         {
-            ["schemaVersion"] = 1, ["commit"] = commit, ["tree"] = tree, ["sdk"] = sdk, ["version"] = version,
+            ["schemaVersion"] = 1,
+            ["commit"] = commit,
+            ["tree"] = tree,
+            ["sdk"] = sdk,
+            ["version"] = version,
             ["packageSha256"] = WritePackage(source, CliPackageId, "tools"),
             ["providerSha256"] = WritePackage(doctor, PostgreSqlPackageId, "lib"),
             ["providerAssemblySha512"] = Convert.ToHexStringLower(SHA512.HashData(assembly)),
@@ -446,12 +450,12 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
     {
         var stage = Stopwatch.StartNew();
         var restore = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
+        // Evaluate shared references once in the isolated restore graph.
         AddArguments(restore,
             "restore", cliProject,
             "--artifacts-path", artifactsPath,
             "--verbosity", "quiet",
             "--locked-mode",
-            // Evaluate shared references once in the isolated restore graph.
             "-p:RestoreUseStaticGraphEvaluation=true",
             "--disable-parallel",
             "-m:1", "-nr:false",
