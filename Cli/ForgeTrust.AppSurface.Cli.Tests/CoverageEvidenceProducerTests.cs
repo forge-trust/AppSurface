@@ -328,9 +328,9 @@ public sealed partial class CoverageEvidenceProducerTests
     public async Task RunAsync_DefaultsToReleaseWithoutManagedTestResults()
     {
         using var directory = TestDirectory.Create();
-        var solutionPath = Path.Join(directory.Path, "sample.slnx");
+        var solutionPath = TestPathUtils.PathUnder(directory.Path, "sample.slnx");
         await File.WriteAllTextAsync(solutionPath, "{}");
-        var projectPath = Path.Join(directory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
+        var projectPath = TestPathUtils.PathUnder(directory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
         Directory.CreateDirectory(Path.GetDirectoryName(projectPath)!);
         await File.WriteAllTextAsync(projectPath, "<Project />");
         var processRunner = new PassingCoverageRunProcessRunner();
@@ -341,7 +341,7 @@ public sealed partial class CoverageEvidenceProducerTests
         var result = await producer.RunAsync(
             CreateDeclaration(),
             solutionPath,
-            Path.Join(directory.Path, "output"),
+            TestPathUtils.PathUnder(directory.Path, "output"),
             null,
             CoverageTextWriters.Create(standardOutput, standardError),
             CancellationToken.None);
