@@ -861,11 +861,13 @@ public sealed partial class PostgreSqlFixtureIntegrationTests
                     await SetDatabaseTemplateFlagAsync(connection, protectedDatabase, true);
                 }));
             Assert.Equal(protectedDatabase, failure.Database.Name);
-            fixture.OnProcessExit(null, EventArgs.Empty);
+            // ProcessExit blocks synchronously. Run it without xUnit's two-slot synchronization
+            // context so the cleanup continuations can complete within the real exit deadline.
+            await Task.Run(() => fixture.OnProcessExit(null, EventArgs.Empty));
             Assert.True(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
 
             await SetDatabaseTemplateFlagAsync(connection, failure.Database.Name, false);
-            fixture.OnProcessExit(null, EventArgs.Empty);
+            await Task.Run(() => fixture.OnProcessExit(null, EventArgs.Empty));
             Assert.False(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
             Assert.Empty((await fixture.CleanupAllAsync()).FreshDatabaseOutcomes);
         }
