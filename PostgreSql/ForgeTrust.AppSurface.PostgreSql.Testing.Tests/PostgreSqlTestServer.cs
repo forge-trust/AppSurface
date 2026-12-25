@@ -159,6 +159,22 @@ internal static class PostgreSqlTestServer
 
     internal static string NewPrefix(string prefix) => $"{prefix}_{Guid.NewGuid():N}";
 
+    /// <summary>Protects a fixture database from DROP or releases that protection so a retry can succeed.</summary>
+    /// <remarks>Use only on the test's own databases. Clear the flag in teardown before final cleanup.</remarks>
+    internal static async Task SetDatabaseTemplateFlagAsync(string connectionString, string databaseName, bool isTemplate)
+    {
+        var maintenanceConnectionString = NonPooledSettings(connectionString, "postgres").ConnectionString;
+
+        await using var connection = new NpgsqlConnection(maintenanceConnectionString);
+        await connection.OpenAsync();
+        using var builder = new NpgsqlCommandBuilder();
+        var quotedDatabaseName = builder.QuoteIdentifier(databaseName);
+        await using var command = new NpgsqlCommand(
+            $"ALTER DATABASE {quotedDatabaseName} WITH IS_TEMPLATE {isTemplate};",
+            connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
     internal static async Task<bool> DatabaseExistsAsync(string connectionString, string databaseName)
     {
         var maintenanceConnectionString = NonPooledSettings(connectionString, "postgres").ConnectionString;

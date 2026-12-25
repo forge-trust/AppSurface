@@ -200,6 +200,36 @@ public sealed class EvidenceRunTestProducerTests
         fixture.AssertNoHiddenName(summary + error + fixture.Console.ReadOutputString());
     }
 
+    [Theory]
+    [InlineData("RunSettingsFilePath")]
+    [InlineData("VSTestSetting")]
+    [InlineData("VSTestCLIRunSettings")]
+    public async Task Settings_ShouldRefuseBeforeRestoreWithoutDisclosingItsValue(string property)
+    {
+        using var fixture = Fixture.Create();
+        var evaluation = JsonSerializer.Serialize(new
+        {
+            Properties = new Dictionary<string, string>
+            {
+                ["TargetFramework"] = "net10.0",
+                [property] = HiddenTestName,
+            },
+        });
+        var runner = new EvaluationRunner(new ChildProcessResult(true, 0, evaluation, ""));
+        var source = new DotnetCliTestRunSource(runner, "dotnet", "Release");
+
+        var exception = await Assert.ThrowsAsync<CommandException>(() => fixture.RunAsync(source: source));
+
+        Assert.StartsWith("ASEVD211", exception.Message, StringComparison.Ordinal);
+        Assert.Equal("msbuild", Assert.Single(runner.Requests).Arguments[0]);
+        var receipt = TestPathUtils.PathUnder(fixture.Output, "artifacts", ProducerId, TestEvidenceProducer.ReceiptRelativePath);
+        Assert.True(TestEvidenceRunSupport.TryReadReceipt(receipt, out var rows));
+        Assert.Equal("RunSettingsUnsupported", Assert.Single(rows).Reason);
+        Assert.Contains($"detail: {property} is set", fixture.Console.ReadErrorString(), StringComparison.Ordinal);
+        Assert.Equal(EvidenceClaimKind.None, (await fixture.VerifyAsync()).ClaimKind);
+        fixture.AssertNoHiddenName(exception.Message + fixture.Console.ReadErrorString() + fixture.Console.ReadOutputString() + await File.ReadAllTextAsync(receipt));
+    }
+
     [Fact]
     public async Task UnknownKind_ShouldStayUnavailableWithTheExistingMessage()
     {
@@ -575,6 +605,27 @@ public sealed class EvidenceRunTestProducerTests
     }
 
     [Fact]
+    public async Task IncompleteEvaluation_UsesTheStepActionOnlyForConsoleGuidance()
+    {
+        using var fixture = Fixture.Create();
+        const string guidance = "Remove conflicting reload aliases and restart.";
+        fixture.Source.Evaluation = new TestRunStep("evaluate", [], TestRunReason.BuildFailed, Detail: "reload choice changed")
+        {
+            NextAction = guidance,
+        };
+
+        await Assert.ThrowsAsync<CommandException>(() => fixture.RunAsync());
+
+        var error = fixture.Console.ReadErrorString();
+        Assert.Contains("  next: " + guidance, error, StringComparison.Ordinal);
+        Assert.DoesNotContain("Rerunning unchanged", error, StringComparison.Ordinal);
+        var receipt = TestPathUtils.PathUnder(fixture.Output, "artifacts", ProducerId, TestEvidenceProducer.ReceiptRelativePath);
+        Assert.True(TestEvidenceRunSupport.TryReadReceipt(receipt, out var rows));
+        Assert.Equal("BuildFailed", Assert.Single(rows).Reason);
+        Assert.DoesNotContain(guidance, await File.ReadAllTextAsync(receipt), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void FormatMinimumNotices_ShouldOnlyFlagUnsetMinimumsWithMoreThanOneTest()
     {
         EvidenceTestProject[] declared = [new("a.csproj"), new("b.csproj") { MinimumTests = 2 }, new("c.csproj")];
@@ -748,8 +799,11 @@ public sealed class EvidenceRunTestProducerTests
 
     private sealed class EvaluationRunner(ChildProcessResult result) : IChildProcessRunner
     {
+        public List<ChildProcessRequest> Requests { get; } = [];
+
         public Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
         {
+            Requests.Add(request);
             Assert.Equal("msbuild", request.Arguments[0]);
             return Task.FromResult(result);
         }
@@ -767,7 +821,10 @@ public sealed class EvidenceRunTestProducerTests
 
         public string? ThrowAt { get; set; }
 
-        public Task<TestRunStep> EvaluateAsync(TestRunProject project, CancellationToken cancellationToken) => Step("evaluate", project);
+        public TestRunStep? Evaluation { get; set; }
+
+        public Task<TestRunStep> EvaluateAsync(TestRunProject project, CancellationToken cancellationToken) =>
+            Evaluation is { } step ? Task.FromResult(step) : Step("evaluate", project);
 
         public Task<TestRunStep> RestoreAsync(TestRunProject project, CancellationToken cancellationToken) => Step("restore", project);
 

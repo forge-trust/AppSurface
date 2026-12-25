@@ -3,9 +3,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using ForgeTrust.AppSurface.Core;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Abstractions;
@@ -310,7 +307,7 @@ public sealed class ConventionalExceptionPageTests
         return request;
     }
 
-    private static async Task<RunningAppHandle> StartHostAsync<TModule>(
+    private static async Task<LoopbackWebApp> StartHostAsync<TModule>(
         TModule module,
         Action<WebOptions> configureOptions,
         string environmentName = "Production")
@@ -325,21 +322,9 @@ public sealed class ConventionalExceptionPageTests
             EnvironmentProvider: new TestEnvironmentProvider(environmentName));
         context.OverrideEntryPointAssembly = typeof(WebApplication).Assembly;
 
-        var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
-        builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
-
-        var host = builder.Build();
-        await host.StartAsync();
-
-        var addresses = host.Services
-            .GetRequiredService<IServer>()
-            .Features
-            .Get<IServerAddressesFeature>()
-            ?.Addresses
-            ?? [];
-
-        var baseUrl = Assert.Single(addresses);
-        return new RunningAppHandle(host, baseUrl);
+        var app = await LoopbackWebApp.StartAsync(startup, context);
+        app.Client.Timeout = TimeSpan.FromSeconds(30);
+        return app;
     }
 
     private static ConventionalExceptionPageRenderer CreateRenderer(
@@ -470,33 +455,6 @@ public sealed class ConventionalExceptionPageTests
                     await httpContext.Response.Body.FlushAsync();
                     throw new InvalidOperationException("response-started-secret-exception");
                 });
-        }
-    }
-
-    private sealed class RunningAppHandle : IAsyncDisposable
-    {
-        public RunningAppHandle(IHost host, string baseUrl)
-        {
-            Host = host;
-            BaseUrl = baseUrl;
-            Client = new HttpClient
-            {
-                BaseAddress = new Uri(baseUrl),
-                Timeout = TimeSpan.FromSeconds(30)
-            };
-        }
-
-        public IHost Host { get; }
-
-        public string BaseUrl { get; }
-
-        public HttpClient Client { get; }
-
-        public async ValueTask DisposeAsync()
-        {
-            Client.Dispose();
-            await Host.StopAsync();
-            Host.Dispose();
         }
     }
 

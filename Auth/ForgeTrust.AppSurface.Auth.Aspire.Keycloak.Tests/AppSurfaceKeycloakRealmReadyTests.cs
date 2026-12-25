@@ -1,6 +1,7 @@
 using System.Net;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
+using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.SyntheticAspireHostFixture;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -257,13 +258,6 @@ public sealed class AppSurfaceKeycloakRealmReadyTests
                 File.WriteAllText(TestPathUtils.PathUnder(path, $"{assemblyName}.{extension}"), string.Empty);
         }
     }
-
-    private static IDistributedApplicationBuilder CreateLocalBuilder() =>
-        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = ["--environment", "Development"],
-            DisableDashboard = true,
-        });
 
     private static (AppSurfaceKeycloakResource Resource, int KeycloakPort) AddWithAvailablePorts(
         IDistributedApplicationBuilder builder,

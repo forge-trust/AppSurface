@@ -1,7 +1,7 @@
-using System.Text.Json;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageCapabilityFixture;
 using CoverageArtifactSettingsResult = ForgeTrust.AppSurface.Evidence.Coverage.CoverageArtifactSettingsResult;
 using CoverageRunProject = ForgeTrust.AppSurface.Evidence.Coverage.CoverageRunProject;
 
@@ -36,8 +36,8 @@ public sealed class CoverageArtifactSettingsEdgeTests
         File.WriteAllText(Path.Join(temp.Path, "selected.runsettings"), EnabledXml);
         var project = Project(temp.Path);
 
-        var notSelected = Observe(project, "net10.0", Capability("net10.0", targetFrameworks: "net8.0;net9.0"), "Debug", []);
-        var singleFrameworkOuter = Observe(project, null, Capability("net10.0", targetFrameworks: ""), "Debug", ["--settings", "selected.runsettings"]);
+        var notSelected = Observe(project, "net10.0", Capability(frameworks: "net8.0;net9.0"), "Debug", []);
+        var singleFrameworkOuter = Observe(project, null, Capability(frameworks: ""), "Debug", ["--settings", "selected.runsettings"]);
 
         Assert.Equal("unknown", notSelected.State);
         Assert.Equal("framework-evaluation-mismatch", notSelected.Cause);
@@ -68,7 +68,7 @@ public sealed class CoverageArtifactSettingsEdgeTests
             .ToArray();
         var originalArguments = arguments.ToArray();
 
-        var result = Observe(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug", arguments);
+        var result = Observe(Project(temp.Path), "net10.0", Capability(), "Debug", arguments);
 
         Assert.Equal("disabled", result.State);
         Assert.Equal("xplat-collector-not-configured-or-disabled", result.Cause);
@@ -83,11 +83,11 @@ public sealed class CoverageArtifactSettingsEdgeTests
         File.WriteAllText(Path.Join(temp.Path, "enabled.runsettings"), EnabledXml);
         File.WriteAllText(Path.Join(temp.Path, "disabled.runsettings"), "<RunSettings />");
         var project = Project(temp.Path);
-        var conflictingArguments = new[] { "--settings", "enabled.runsettings", "/p:RunSettingsFilePath=disabled.runsettings" };
+        var conflictingArguments = new[] { "--settings", "enabled.runsettings", "/p:VSTestSetting=disabled.runsettings" };
         var originalArguments = conflictingArguments.ToArray();
 
-        var conflict = Observe(project, "net10.0", Capability("net10.0", settingsPath: "enabled.runsettings"), "Debug", conflictingArguments);
-        var cleared = Observe(project, "net10.0", Capability("net10.0", settingsPath: "enabled.runsettings"), "Debug", ["-p", "RunSettingsFilePath="]);
+        var conflict = Observe(project, "net10.0", Capability(file: "enabled.runsettings"), "Debug", conflictingArguments);
+        var cleared = Observe(project, "net10.0", Capability(file: "enabled.runsettings"), "Debug", ["-p", "RunSettingsFilePath="]);
 
         Assert.Equal("unknown", conflict.State);
         Assert.Equal("settings-overrides-conflict", conflict.Cause);
@@ -103,7 +103,7 @@ public sealed class CoverageArtifactSettingsEdgeTests
     {
         using var temp = TestDirectory.Create();
         var project = Project(temp.Path);
-        var capability = Capability("net10.0");
+        var capability = Capability();
 
         var oversizedPath = Observe(project, "net10.0", capability, "Debug", ["--settings=" + new string('p', 4097)]);
         var oversizedTotal = Observe(project, "net10.0", capability, "Debug", Enumerable.Repeat(new string('x', 11_000), 6).ToArray());
@@ -122,11 +122,11 @@ public sealed class CoverageArtifactSettingsEdgeTests
     {
         using var temp = TestDirectory.Create();
         var project = Project(temp.Path);
-        var invalidSettingsPath = Observe(project, "net10.0", Capability("net10.0"), "Debug", ["--settings", "bad\0.runsettings"]);
+        var invalidSettingsPath = Observe(project, "net10.0", Capability(), "Debug", ["--settings", "bad\0.runsettings"]);
         var invalidProjectPath = Observe(
             Project(temp.Path, "../Test.csproj"),
             "net10.0",
-            Capability("net10.0"),
+            Capability(),
             "Debug",
             ["--settings", "settings.runsettings"]);
 
@@ -149,7 +149,7 @@ public sealed class CoverageArtifactSettingsEdgeTests
         var path = Path.Join(temp.Path, "settings.runsettings");
         File.WriteAllText(path, xml);
 
-        var result = Observe(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug", ["--settings", "settings.runsettings"]);
+        var result = Observe(Project(temp.Path), "net10.0", Capability(), "Debug", ["--settings", "settings.runsettings"]);
 
         Assert.Equal(state, result.State);
         Assert.Equal(cause, result.Cause);
@@ -163,20 +163,11 @@ public sealed class CoverageArtifactSettingsEdgeTests
         var path = Path.Join(temp.Path, "large.runsettings");
         File.WriteAllText(path, new string(' ', 64 * 1024 + 1));
 
-        var result = Observe(Project(temp.Path), "net10.0", Capability("net10.0"), "Debug", ["-s", "large.runsettings"]);
+        var result = Observe(Project(temp.Path), "net10.0", Capability(), "Debug", ["-s", "large.runsettings"]);
 
         Assert.Equal("unknown", result.State);
         Assert.Equal("settings-file-over-64KiB", result.Cause);
         Assert.Equal(Path.GetFullPath(path), result.EffectivePath);
-    }
-
-    private static string Capability(string? targetFramework, string? targetFrameworks = null, string? settingsPath = null)
-    {
-        var properties = new Dictionary<string, string?> { ["Configuration"] = "Debug" };
-        if (targetFramework is not null) properties["TargetFramework"] = targetFramework;
-        if (targetFrameworks is not null) properties["TargetFrameworks"] = targetFrameworks;
-        if (settingsPath is not null) properties["RunSettingsFilePath"] = settingsPath;
-        return JsonSerializer.Serialize(new { Properties = properties });
     }
 
     private static CoverageArtifactSettingsResult Observe(CoverageRunProject project, string? framework, string json, string configuration, IReadOnlyList<string> arguments) =>

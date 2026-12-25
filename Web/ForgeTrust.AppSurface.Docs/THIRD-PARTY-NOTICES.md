@@ -85,15 +85,19 @@ The bundled `tree-sitter-swift` submodule declares `MIT` in its [pinned package.
 ## MiniSearch
 
 - Package: `minisearch`
-- Version: `7.2.0`
+- Version: `7.3.0`
 - License: MIT
 - Project: https://lucaong.github.io/minisearch/
 - Source package path: `Web/node_modules/minisearch/dist/umd/index.js`
 - Generated asset path: `Web/ForgeTrust.AppSurface.Docs/wwwroot/docs/minisearch.min.js`
 
-MiniSearch provides the real browser search runtime used by the built-in AppSurface Docs search UI. The repository pins the package in `Web/package.json` and `Web/pnpm-lock.yaml`; `pnpm --dir Web run assets:build` minifies the official distributed UMD browser bundle into the committed package asset path.
+AppSurface Docs uses MiniSearch for browser search. The asset build minifies the UMD browser bundle distributed by MiniSearch.
 
-To update MiniSearch, change the pinned `minisearch` version in `Web/package.json`, run `pnpm --dir Web install`, run `pnpm --dir Web run assets:build`, verify this notice still names the correct package version, source path, and license, then run `pnpm --dir Web run assets:verify`.
+To update MiniSearch, pin the same version in the [Web workspace](https://github.com/forge-trust/AppSurface/blob/main/Web/package.json)
+and [Docs assets](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/assets/package.json).
+Run `pnpm --dir Web install` and `pnpm --dir Web run assets:build` from the repository root.
+Check the version, source path and license here and in the [payload inventory](https://github.com/forge-trust/AppSurface/blob/main/packages/third-party-payloads.yml).
+Stage the regenerated assets before running `pnpm --dir Web run assets:verify`, which compares the rebuilt files with the Git index.
 
 Do not replace this asset with a CDN URL. AppSurface Docs search must continue to work in offline static exports and package-embedded hosts.
 

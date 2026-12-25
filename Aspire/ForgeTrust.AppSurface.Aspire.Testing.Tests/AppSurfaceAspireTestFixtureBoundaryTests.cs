@@ -2,6 +2,7 @@ using System.Collections;
 using System.Net;
 using ForgeTrust.AppSurface.Aspire.Testing;
 using ForgeTrust.AppSurface.Evidence.Readiness;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 
@@ -263,7 +264,7 @@ public sealed partial class AppSurfaceAspireTestFixtureTests
         var order = new List<string>();
         var inner = Aspire.Hosting.DistributedApplication.CreateBuilder(new Aspire.Hosting.DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
             AssemblyName = typeof(AppSurfaceAspireTestFixtureTests).Assembly.GetName().Name,
             ProjectDirectory = AppContext.BaseDirectory,
             DisableDashboard = true,

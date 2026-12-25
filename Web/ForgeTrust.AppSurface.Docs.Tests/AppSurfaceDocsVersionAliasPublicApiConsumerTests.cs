@@ -231,7 +231,7 @@ public sealed class AppSurfaceDocsVersionAliasPublicApiConsumerTests
     private static WebApplication BuildNamedAliasHost(IConfiguration configuration)
     {
         var sourceRoot = configuration["AppSurfaceDocs:Public:Source:RepositoryRoot"]!;
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = "Development",
             ApplicationName = typeof(AppSurfaceDocsWebModule).Assembly.FullName,

@@ -9,8 +9,8 @@
     "verify-generated": "node scripts/verify-generated.mjs"
   },
   "devDependencies": {
-    "esbuild": "0.28.1",
-    "minisearch": "7.2.0",
+    "esbuild": "0.28.2",
+    "minisearch": "7.3.0",
     "typescript": "5.9.3"
   }
 }

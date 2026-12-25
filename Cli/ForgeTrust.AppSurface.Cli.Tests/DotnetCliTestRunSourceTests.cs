@@ -1,12 +1,14 @@
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Testing;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class DotnetCliTestRunSourceTests
 {
     private const string Marker = DotnetCliTestRunSource.ListingMarker;
+    private const string InlineDefault = "RunConfiguration.EnvironmentVariables.DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false";
 
     [Fact]
     public void TryParseListing_ShouldReadFourSpaceNamesAfterTheSingleMarker()
@@ -171,7 +173,7 @@ public sealed class DotnetCliTestRunSourceTests
         Assert.Equal(
             TestRunReason.RunSettingsUnsupported,
             (await Evaluate(project, Ok("""{ "Properties": { "TargetFrameworks": "net10.0", "RunSettingsFilePath": "x", "TestingPlatformDotnetTestSupport": "true" } }"""))).Failure);
-        var vsTestSetting = await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0", "RunSettingsFilePath": "", "VSTestSetting": "ci.runsettings", "TestingPlatformDotnetTestSupport": "true" } }"""));
+        var vsTestSetting = await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0", "RunSettingsFilePath": "", "VSTestSetting": "ci.runsettings", "VSTestCLIRunSettings": "private", "TestingPlatformDotnetTestSupport": "true" } }"""));
         Assert.Equal(TestRunReason.RunSettingsUnsupported, vsTestSetting.Failure);
         Assert.Equal("VSTestSetting is set", vsTestSetting.Detail);
         Assert.Null((await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0", "VSTestSetting": "  " } }"""))).Failure);
@@ -186,7 +188,7 @@ public sealed class DotnetCliTestRunSourceTests
             [
                 "dotnet-x", "msbuild", "A.Tests.csproj", "-property:Configuration=Debug",
                 "-getProperty:TargetFrameworks", "-getProperty:TargetFramework", "-getProperty:RunSettingsFilePath",
-                "-getProperty:VSTestSetting", "-getProperty:TestingPlatformDotnetTestSupport",
+                "-getProperty:VSTestSetting", "-getProperty:VSTestCLIRunSettings", "-getProperty:TestingPlatformDotnetTestSupport",
                 "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo",
             ],
             supported.Command);
@@ -195,6 +197,23 @@ public sealed class DotnetCliTestRunSourceTests
         var unsupported = await Evaluate(project, Ok("""{ "Properties": { "TargetFramework": "net10.0" } }"""));
         Assert.Equal(TestRunReason.UnsupportedRunner, unsupported.Failure);
         Assert.Contains("Microsoft.Testing.Platform", unsupported.Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\"RunConfiguration.EnvironmentVariables.PRIVATE=secret\"", true)]
+    [InlineData("\"  \"", false)]
+    [InlineData("\"\"", false)]
+    [InlineData("null", false)]
+    [InlineData("5", false)]
+    public async Task EvaluateAsync_ShouldRefuseNonblankInlineSettingsWithoutDisclosingTheirValue(string value, bool refused)
+    {
+        using var directory = TestDirectory.Create();
+        var project = Project(directory.Path);
+        var result = await Evaluate(project, Ok($$"""{ "Properties": { "TargetFramework": "net10.0", "VSTestCLIRunSettings": {{value}} } }"""));
+
+        Assert.Equal<TestRunReason?>(refused ? TestRunReason.RunSettingsUnsupported : null, result.Failure);
+        Assert.Equal(refused ? "VSTestCLIRunSettings is set" : null, result.Detail);
+        Assert.DoesNotContain("secret", string.Join(' ', result.Command) + result.Detail, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -233,7 +252,8 @@ public sealed class DotnetCliTestRunSourceTests
     {
         using var directory = TestDirectory.Create();
         var project = Project(directory.Path);
-        var runner = new ScriptedRunner(Ok(""), new ChildProcessResult(true, 1, "", ""), Ok(""), new ChildProcessResult(false, -1, "", ""));
+        var runner = new ScriptedRunner(Ok(""), new ChildProcessResult(true, 1, "", ""), Ok(""),
+            Ok("""{ "Properties": { "TargetFramework": "net10.0" } }"""), new ChildProcessResult(false, -1, "", ""));
         var source = new DotnetCliTestRunSource(runner, "dotnet-x", "Release", lockedMode);
 
         Assert.Null((await source.RestoreAsync(project, CancellationToken.None)).Failure);
@@ -241,12 +261,37 @@ public sealed class DotnetCliTestRunSourceTests
         var build = await source.BuildAsync(project, CancellationToken.None);
         Assert.Null(build.Failure);
         Assert.Equal(TestRunReason.BuildFailed, (await source.BuildAsync(project, CancellationToken.None)).Failure);
+        Assert.Equal(["restore", "restore", "build", "msbuild", "build"], runner.Requests.Select(request => request.Arguments[0]));
 
         string[] lockArguments = lockedMode ? ["--locked-mode"] : [];
         Assert.Equal(["restore", "A.Tests.csproj", "-property:Configuration=Release", .. lockArguments, "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], runner.Requests[0].Arguments);
         Assert.Equal(["dotnet-x", "build", "A.Tests.csproj", "-c", "Release", "--no-restore", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], build.Command);
         Assert.All(runner.Requests, request => Assert.Equal(project.Directory, request.WorkingDirectory));
         Assert.All(runner.Requests, static request => Assert.Equal("dotnet-x", request.FileName));
+    }
+
+    [Theory]
+    [InlineData("VSTestSetting")]
+    [InlineData("RunSettingsFilePath")]
+    [InlineData("VSTestCLIRunSettings")]
+    public async Task BuildAsync_RefusesSettingsIntroducedAfterPreflight(string property)
+    {
+        using var directory = TestDirectory.Create();
+        var project = Project(directory.Path) with { Filter = "TestGroup=integration" };
+        var runner = new ScriptedRunner(
+            Ok("""{ "Properties": { "TargetFramework": "net10.0" } }"""), Ok(""), Ok(""),
+            Ok($$"""{ "Properties": { "TargetFramework": "net10.0", "{{property}}": "private-sentinel" } }"""));
+        var source = new DotnetCliTestRunSource(runner, "dotnet-x", "Release");
+
+        Assert.Null((await source.EvaluateAsync(project, CancellationToken.None)).Failure);
+        Assert.Null((await source.RestoreAsync(project, CancellationToken.None)).Failure);
+        var result = await source.BuildAsync(project, CancellationToken.None);
+
+        Assert.Equal(TestRunReason.RunSettingsUnsupported, result.Failure);
+        Assert.Equal("evaluate", result.Phase);
+        Assert.Equal($"{property} is set", result.Detail);
+        Assert.Equal(["msbuild", "restore", "build", "msbuild"], runner.Requests.Select(request => request.Arguments[0]));
+        Assert.Equal(runner.Requests[0].Arguments, runner.Requests[^1].Arguments);
     }
 
     [Fact]
@@ -264,9 +309,12 @@ public sealed class DotnetCliTestRunSourceTests
         var listed = await source.DiscoverAsync(project, CancellationToken.None);
         Assert.Null(listed.Step.Failure);
         Assert.Equal(["A.One"], listed.Identities);
-        Assert.Equal(
-            ["test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo", "--filter", "Name=a b|Name=c&d", "--list-tests"],
-            runner.Requests[0].Arguments);
+        var expected = ExpectedTestArguments("--filter", "Name=a b|Name=c&d", "--list-tests");
+        var request = Assert.Single(runner.Requests);
+        Assert.Equal("dotnet", request.FileName);
+        Assert.Equal(project.Directory, request.WorkingDirectory);
+        Assert.Equal(expected, request.Arguments);
+        Assert.Equal(["dotnet", .. expected], listed.Step.Command);
         Assert.Equal("ExitCode", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
         Assert.Equal("ExitCode", (await source.DiscoverAsync(project, CancellationToken.None)).Step.SubReason);
         var unrecognized = await source.DiscoverAsync(project, CancellationToken.None);
@@ -286,8 +334,6 @@ public sealed class DotnetCliTestRunSourceTests
         var ok = await Run(project, Path.Join(directory.Path, "r1"), 0, Trx(1, passed));
         Assert.Null(ok.Step.Failure);
         Assert.Equal([new TestCaseResult("A.One", TestCaseOutcome.Passed)], ok.Results);
-        Assert.Equal(["dotnet", "test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers", "-nodeReuse:false", "-tl:off", "--nologo"], ok.Step.Command);
-
         Assert.Null((await Run(project, Path.Join(directory.Path, "r2"), 1, Trx(1, failed))).Step.Failure);
         Assert.Equal(TestRunReason.RunAborted, (await Run(project, Path.Join(directory.Path, "r3"), 1, Trx(1, passed))).Step.Failure);
         Assert.Equal(TestRunReason.RunAborted, (await Run(project, Path.Join(directory.Path, "r4"), 134, null)).Step.Failure);
@@ -312,20 +358,47 @@ public sealed class DotnetCliTestRunSourceTests
     private static Task<TestRunStep> Evaluate(TestRunProject project, ChildProcessResult result) =>
         new DotnetCliTestRunSource(new ScriptedRunner(result), "dotnet-x", "Debug").EvaluateAsync(project, CancellationToken.None);
 
-    private static Task<TestRunResults> Run(TestRunProject project, string resultsDirectory, int exitCode, string? trx)
+    private static async Task<TestRunResults> Run(TestRunProject project, string resultsDirectory, int exitCode, string? trx)
     {
         var runner = new ScriptedRunner(new ChildProcessResult(true, exitCode, "", ""))
         {
             OnRun = request =>
             {
-                Assert.Equal(["--logger", "trx;LogFileName=results.trx", "--results-directory", resultsDirectory], request.Arguments.TakeLast(4));
+                Assert.Equal("dotnet", request.FileName);
+                Assert.Equal(project.Directory, request.WorkingDirectory);
+                Assert.Equal(
+                    ExpectedTestArguments("--logger", "trx;LogFileName=results.trx", "--results-directory", resultsDirectory),
+                    request.Arguments);
                 if (trx is not null)
                 {
                     File.WriteAllText(TestPathUtils.PathUnder(resultsDirectory, DotnetCliTestRunSource.ResultsFileName), trx);
                 }
             },
         };
-        return new DotnetCliTestRunSource(runner, "dotnet", "Debug").RunAsync(project, resultsDirectory, CancellationToken.None);
+        var result = await new DotnetCliTestRunSource(runner, "dotnet", "Debug").RunAsync(project, resultsDirectory, CancellationToken.None);
+        Assert.Single(runner.Requests);
+        Assert.Equal(["dotnet", .. ExpectedTestArguments()], result.Step.Command);
+        return result;
+    }
+
+    private static string[] ExpectedTestArguments(params string[] options)
+    {
+        // Read the invocation independently so a missing or extra default fails for either command.
+        var dotNet = ReadInvocationPrefix("DOTNET_");
+        var web = ReadInvocationPrefix("ASPNETCORE_");
+        string[] reload = dotNet is null && web is null ? ["--", InlineDefault] : [];
+        return [
+            "test", "A.Tests.csproj", "-c", "Debug", "--no-build", "--disable-build-servers",
+            "-nodeReuse:false", "-tl:off", "--nologo", .. options, .. reload,
+        ];
+    }
+
+    private static string? ReadInvocationPrefix(string prefix)
+    {
+        var provider = new EnvironmentVariablesConfigurationProvider(prefix);
+        provider.Load();
+        provider.TryGet("hostBuilder:reloadConfigOnChange", out var value);
+        return value;
     }
 
     private static TestRunProject Project(string root)
