@@ -82,14 +82,16 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj", project);
+        // Fail a later member of a real restore/pack traversal.
+        WriteFile(snapshot, "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Auth/ForgeTrust.AppSurface.Auth/ForgeTrust.AppSurface.Auth.csproj", project);
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             PathPolicyFixtureFeed.PrepareDocsAsync(snapshot, scratch.CompilerScratch, TestDotnetHost.ResolveExisting(),
                 "Release", CancellationToken.None));
 
         Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
-        Assert.Contains("ForgeTrust.AppSurface.Core", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ForgeTrust.AppSurface.Auth", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -288,6 +290,11 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync([consumer, likeC4]);
         Assert.Equal(2, contexts.Count);
         Assert.Equal(1, scratch.Stages.Inventory);
+
+        // The nine ordinary dependencies, RazorWire and the two Docs projects have distinct pack settings.
+        var feedRoot = TestPathUtils.PathUnder(scratch.CompilerScratch, nameof(PathPolicyFixturePackages.DocsCandidate));
+        Assert.Equal(3, Directory.GetFiles(feedRoot, "*.log").Length);
+        Assert.Equal(12, Directory.GetFiles(TestPathUtils.PathUnder(feedRoot, "feed"), "*.nupkg").Length);
 
         var docs = Assert.Single(contexts, context => context.Path == consumer);
         Assert.Equal("tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj", docs.Owner.EntryPath);
@@ -778,31 +785,57 @@ public sealed class PathPolicyCompilerContextTests
             error.Message, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData("<ItemGroup><CscCommandLineArgs Include='/nullable:invalid' /></ItemGroup>", "Roslyn could not parse SDK compiler arguments")]
-    [InlineData("<ItemGroup><CscCommandLineArgs Include='/reference:Vanished.dll' /></ItemGroup>", "could not be resolved")]
-    [InlineData("<Delete Files='Input.cs' />", "SDK compiler input is missing")]
-    [InlineData("<PropertyGroup><CompilerGeneratedFilesOutputPath>obj/missing-generated</CompilerGeneratedFilesOutputPath></PropertyGroup>",
-        "did not create the compiler-generated source directory")]
-    public async Task LoadAsync_RejectsIncompleteOrInvalidCapturedCompilerInputs(string outputChange, string diagnostic)
+    [Fact]
+    public async Task LoadAsync_RejectsIncompleteOrInvalidCapturedCompilerInputs()
     {
         using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "Project/Inputs.csproj", $"""
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <Target Name="AmendCompilerOutput" AfterTargets="Build">
-                {outputChange}
-              </Target>
-            </Project>
-            """);
-        WriteFile(snapshot, "Project/Input.cs", "public sealed class CompilerInput { }");
+        var cases = new (string Name, string Change, string Diagnostic)[]
+        {
+            ("Arguments", "<ItemGroup><CscCommandLineArgs Include='/nullable:invalid' /></ItemGroup>",
+                "Roslyn could not parse SDK compiler arguments"),
+            ("Reference", "<ItemGroup><CscCommandLineArgs Include='/reference:Vanished.dll' /></ItemGroup>",
+                "could not be resolved"),
+            ("Source", "<Delete Files='Input.cs' />", "SDK compiler input is missing"),
+            ("Generated", "<PropertyGroup><CompilerGeneratedFilesOutputPath>obj/missing-generated</CompilerGeneratedFilesOutputPath></PropertyGroup>",
+                "did not create the compiler-generated source directory"),
+        };
+        foreach (var (name, change, _) in cases)
+        {
+            WriteFile(scratch.Snapshot, $"{name}/{name}.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <Target Name="AmendCompilerOutput" AfterTargets="Build">
+                    {change}
+                  </Target>
+                </Project>
+                """);
+            WriteFile(scratch.Snapshot, $"{name}/Input.cs", "public sealed class CompilerInput { }");
+        }
 
-        var error = await Record.ExceptionAsync(() =>
-            scratch.LoadAsync(["Project/Input.cs"]));
+        // The SDK writes every response before the first invalid owner stops the public load.
+        var failure = await Record.ExceptionAsync(() =>
+            scratch.LoadAsync(cases.Select(item => $"{item.Name}/Input.cs").ToArray()));
+        Assert.NotNull(failure);
+        Assert.Contains(cases, item => failure.Message.Contains(item.Diagnostic, StringComparison.Ordinal));
+        Assert.Equal(1, scratch.Stages.Inventory);
+        Assert.Equal(1, scratch.Stages.Batches);
+        Assert.Equal(0, scratch.Stages.Individual);
 
-        Assert.NotNull(error);
-        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        // Consume each real response independently so one bad argument cannot mask the other faults.
+        var models = new PathPolicyModelBuilder(scratch.Snapshot, scratch.CompilerScratch);
+        foreach (var (name, _, diagnostic) in cases)
+        {
+            var owner = new PathPolicyOwner($"{name}/{name}.csproj", "net10.0", "Release");
+            var project = TestPathUtils.PathUnder(scratch.Snapshot, owner.EntryPath);
+            var file = Assert.Single(Directory.EnumerateDirectories(scratch.CompilerScratch)
+                .Select(directory => PathPolicyCompilation.CaptureFile(directory, project, owner.TargetFramework)),
+                File.Exists);
+            var capture = Assert.IsType<CompilerCapture>(JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file)));
+            var error = await Record.ExceptionAsync(() =>
+                models.BuildAsync(owner, capture, project, CancellationToken.None));
+            Assert.NotNull(error);
+            Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

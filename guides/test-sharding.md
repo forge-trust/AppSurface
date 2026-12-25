@@ -157,6 +157,11 @@ missing retention index with a live heartbeat, then clear the heartbeat and crea
 index. Compare the database fingerprint after every installed command. Keep unrelated schema,
 privilege and function faults in separate databases.
 
+The installed test reads project references and package IDs in one traversal. Its locked restore
+uses static graph evaluation with a private package directory and HTTP cache. The test hashes
+the inputs again after installation and after running the commands. Check the test output for
+elapsed milliseconds per stage before attributing a slowdown to the build or to PostgreSQL.
+
 For [Docs lifecycle tests](../Web/ForgeTrust.AppSurface.Docs.Tests/AppSurfaceDocs920ClosureTests.cs),
 stage the real Razor sources and settings once under the test output. Each of the 385 Development
 hosts still creates its own file watchers, harvests the source page and serves both requests.
@@ -181,6 +186,8 @@ For reference overrides, give each caller a unique symbol in the shared library.
 call binds to the framework in both configurations so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
 projects. Give the two response files distinct symbols and check that neither reaches the batch.
+When several owners corrupt their compiler output, check each actual capture separately.
+The public load stops on the first invalid owner, which can hide later failures.
 For changes to the compiler input list, batch a directly selected project with an initially empty
 owner. Check that only files in the captured compiler arguments reach each owner, including
 late additions with uppercase extensions. Keep separate Git snapshots for tests that depend on

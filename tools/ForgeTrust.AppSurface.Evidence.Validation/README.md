@@ -169,6 +169,12 @@ When a [Config compatibility fixture](https://github.com/forge-trust/AppSurface/
 
 Without the committed Docs overlay, the [packed Docs concept consumer](https://github.com/forge-trust/AppSurface/blob/main/tests/fixtures/docs-concept-consumer/README.md) and the [native-package consumers](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/docs-native-evidence.yml) use the Docs package and its first-party dependencies built from the compiler snapshot. The direct and transitive consumers share that private feed for the configuration being analyzed. The RazorWire compiler package uses the snapshot’s committed browser assets without running the pack-time freshness check. The [RazorWire runtime contract](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/runtime-contract-pipeline.md#pack-guard) governs verification for regular packages.
 
+The [Docs compiler feed](./PathPolicyFixtureFeed.cs) runs locked restore and pack in manifest order
+using the [sequential traversal](../ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs).
+Each invocation handles up to ten compatible projects under the same three-minute limit. RazorWire
+and projects with their own response files run separately. Check the group log for SDK errors.
+Every expected archive must exist before the next group starts.
+
 The [file-based Console sample](../../examples/file-based-console/README.md) restores its published packages using the version pins in its SDK directives, as it does outside the repository.
 
 Existing approved exceptions apply to one uniquely identified occurrence using its file, containing member, rule, normalized expression, and occurrence anchor. Enclosing branch and guard syntax distinguish otherwise identical occurrences. Line and column are diagnostic locations rather than identity. The validator checks category, reason, optional expiry, uniqueness, and stale entries. Use the rule category printed by the command for new entries. The existing fixture-policy test continues to validate the migrated `DynamicUnderBasePath` entries and honors matching `Path.Combine` and `Path.Join` exceptions for calls in its scope. A changed expression or copied call requires a new review. A separate filesystem use cannot reuse an exception from another occurrence. See the [test helper reference](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#policy-failures) for helper selection and exception examples.

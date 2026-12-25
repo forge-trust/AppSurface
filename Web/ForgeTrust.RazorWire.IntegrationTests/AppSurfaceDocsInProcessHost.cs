@@ -103,12 +103,15 @@ internal sealed class AppSurfaceDocsInProcessHost : IAsyncDisposable
     /// <param name="requestedBaseUrl">
     /// The URL passed to Kestrel, typically <c>http://127.0.0.1:0</c> so tests use a real listener on an available port.
     /// </param>
+    /// <param name="additionalArgs">Optional configuration overrides, such as the layout test's source selection.</param>
     /// <returns>A started host wrapper whose <see cref="BaseUrl"/> contains the resolved listener address.</returns>
-    public static async Task<AppSurfaceDocsInProcessHost> StartConsumerAsync(string requestedBaseUrl)
+    public static async Task<AppSurfaceDocsInProcessHost> StartConsumerAsync(
+        string requestedBaseUrl,
+        IReadOnlyList<string>? additionalArgs = null)
     {
         var repoRoot = PathUtils.FindRepositoryRoot(AppContext.BaseDirectory);
         var builder = AppSurfaceDocsConsumerFixtureHost.CreateBuilder(
-            CreateHostArgs(requestedBaseUrl, repoRoot),
+            CreateHostArgs(requestedBaseUrl, repoRoot, additionalArgs),
             DevelopmentEnvironmentProvider.Instance);
 
         return await StartAsync(ConfigureHostBuilder(builder, repoRoot, requestedBaseUrl).Build());
@@ -245,6 +248,15 @@ internal sealed class AppSurfaceDocsInProcessHost : IAsyncDisposable
 
         return uri.GetLeftPart(UriPartial.Authority);
     }
+
+    /// <summary>Starts a standalone theme host with the real source pages used by the browser checks.</summary>
+    /// <remarks>macOS also compares full-page screenshots, which depend on the complete sidebar and search index.</remarks>
+    /// <param name="configureServices">Applies the theme under test to this host only.</param>
+    /// <returns>A running Development host owned by the caller.</returns>
+    internal static Task<AppSurfaceDocsInProcessHost> StartThemeHostAsync(Action<IServiceCollection> configureServices) =>
+        StartAsync("http://127.0.0.1:0",
+            OperatingSystem.IsMacOS() ? null : ["--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:0", "examples/razorwire-mvc/README.md"],
+            configureServices);
 
     /// <summary>
     /// Creates the default standalone-host arguments and appends test-specific arguments in configuration order.

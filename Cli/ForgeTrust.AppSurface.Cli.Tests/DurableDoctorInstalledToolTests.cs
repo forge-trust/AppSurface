@@ -7,6 +7,7 @@ using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Npgsql;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -20,7 +21,7 @@ public sealed class InstalledCliToolCollection
 /// <summary>Proves the exact candidate CLI tool package against the real PostgreSQL doctor fixture.</summary>
 [Collection(InstalledCliToolCollection.Name)]
 [Trait("TestHost", "evidence-reuse")]
-public sealed class DurableDoctorInstalledToolTests
+public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
 {
     private const string CliPackageId = "ForgeTrust.AppSurface.Cli";
     private const string PostgreSqlPackageId = "ForgeTrust.AppSurface.Durable.PostgreSql";
@@ -62,8 +63,8 @@ public sealed class DurableDoctorInstalledToolTests
         var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var cliProject = TestPathUtils.PathUnder(
             repositoryRoot, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj");
-        var sourceProjects = FindProjectReferenceClosure(repositoryRoot, cliProject);
-        var protectedInputs = CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects);
+        var sourceProjects = FindProjectReferenceClosure(repositoryRoot, cliProject, out var packageProjects);
+        var protectedInputs = CaptureProtectedInputs(repositoryRoot, sourceProjects);
         var temporaryRoot = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-issue801-tool-{Guid.NewGuid():N}");
         var artifactsPath = TestPathUtils.PathUnder(temporaryRoot, "artifacts");
         var feedPath = TestPathUtils.PathUnder(temporaryRoot, "feed");
@@ -90,10 +91,12 @@ public sealed class DurableDoctorInstalledToolTests
                 cliHomePath,
                 nuGetConfigPath,
                 candidateVersion,
-                sourceProjects,
+                packageProjects,
                 testDeadline.Token);
 
-            AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects));
+            var stage = Stopwatch.StartNew();
+
+            AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, sourceProjects));
 
             VerifyInstalledPackageIdentityAndDependencyBytes(
                 feedPath,
@@ -102,6 +105,7 @@ public sealed class DurableDoctorInstalledToolTests
                 artifactsPath,
                 candidateVersion);
 
+            ReportStage(stage, "input and package verification");
             await AssertInstalledCoverageStorageLifecycleAsync(
                 temporaryRoot,
                 toolPath,
@@ -109,6 +113,7 @@ public sealed class DurableDoctorInstalledToolTests
                 cliHomePath,
                 testDeadline.Token);
 
+            ReportStage(stage, "coverage storage commands");
             await using var fixture = await DurableDoctorFixture.CreateAsync();
             await fixture.TrapPruneFunctionBodyAsync(testDeadline.Token);
 
@@ -288,6 +293,7 @@ public sealed class DurableDoctorInstalledToolTests
                     testDeadline.Token);
             }
 
+            ReportStage(stage, "doctor scenarios");
             await AssertInstalledFindingsAsync(
                 matrixRows,
                 installedExecutable,
@@ -297,6 +303,7 @@ public sealed class DurableDoctorInstalledToolTests
                 customEpochName,
                 testDeadline.Token);
 
+            ReportStage(stage, "doctor findings");
             await AssertCallerCancellationAsync(
                 fixture,
                 installedExecutable,
@@ -306,7 +313,8 @@ public sealed class DurableDoctorInstalledToolTests
                 customEpochName,
                 testDeadline.Token);
 
-            AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects));
+            AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, sourceProjects));
+            ReportStage(stage, "cancellation and final input verification");
         }
         finally
         {
@@ -314,7 +322,13 @@ public sealed class DurableDoctorInstalledToolTests
         }
     }
 
-    private static async Task PackAndInstallCandidateAsync(
+    private void ReportStage(Stopwatch timer, string stage)
+    {
+        output.WriteLine($"Installed candidate {stage} took {timer.ElapsedMilliseconds} ms.");
+        timer.Restart();
+    }
+
+    private async Task PackAndInstallCandidateAsync(
         string repositoryRoot,
         string cliProject,
         string artifactsPath,
@@ -324,22 +338,26 @@ public sealed class DurableDoctorInstalledToolTests
         string cliHomePath,
         string nuGetConfigPath,
         string candidateVersion,
-        IReadOnlyList<string> sourceProjects,
+        IReadOnlyDictionary<string, string> packageProjects,
         CancellationToken cancellationToken)
     {
         var baseEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
+        var stage = Stopwatch.StartNew();
         var restore = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
         AddArguments(restore,
             "restore", cliProject,
             "--artifacts-path", artifactsPath,
             "--verbosity", "quiet",
             "--locked-mode",
+            // Evaluate shared references once in the isolated restore graph.
+            "-p:RestoreUseStaticGraphEvaluation=true",
             "--disable-parallel",
             "-m:1", "-nr:false",
             "-p:UseSharedCompilation=false");
         AssertProcessSucceeded(
             "isolated CLI candidate restore",
             await RunProcessAsync(restore, RestoreTimeout, cancellationToken));
+        ReportStage(stage, "locked restore");
 
         var pack = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
         // Build independent project references concurrently within the isolated artifacts directory.
@@ -357,12 +375,13 @@ public sealed class DurableDoctorInstalledToolTests
         AssertProcessSucceeded(
             "isolated CLI candidate pack",
             await RunProcessAsync(pack, PackTimeout, cancellationToken));
+        ReportStage(stage, "build and pack");
 
         var packagePath = FindPackage(feedPath, CliPackageId, candidateVersion);
         var manifest = VerifyNupkgIdentity(packagePath, CliPackageId, candidateVersion);
         await PackRequiredSourcePackagesAsync(
             repositoryRoot,
-            sourceProjects,
+            packageProjects,
             manifest,
             artifactsPath,
             feedPath,
@@ -370,6 +389,7 @@ public sealed class DurableDoctorInstalledToolTests
             candidateVersion,
             cancellationToken);
 
+        ReportStage(stage, "dependency packs");
         var nugetConfig = new XDocument(
             new XElement("configuration",
                 new XElement("packageSources",
@@ -392,14 +412,16 @@ public sealed class DurableDoctorInstalledToolTests
         AssertProcessSucceeded(
             "isolated candidate tool install",
             await RunProcessAsync(install, InstallTimeout, cancellationToken));
+        ReportStage(stage, "tool install");
     }
 
-    private static IReadOnlyList<string> FindProjectReferenceClosure(string repositoryRoot, string rootProject)
+    private static IReadOnlyList<string> FindProjectReferenceClosure(
+        string repositoryRoot, string rootProject, out Dictionary<string, string> packageProjects)
     {
         var visited = new HashSet<string>(PathComparer);
         var pending = new Stack<string>();
         pending.Push(Path.GetFullPath(rootProject));
-        var projects = new List<string>();
+        packageProjects = new Dictionary<string, string>(PathComparer);
 
         while (pending.TryPop(out var project))
         {
@@ -428,13 +450,13 @@ public sealed class DurableDoctorInstalledToolTests
                 pending.Push(reference);
             }
 
-            if (!PathComparer.Equals(project, rootProject))
+            if (!PathComparer.Equals(project, rootProject) && IsPackableSourceProject(project, repositoryRoot, document))
             {
-                projects.Add(project);
+                packageProjects.Add(GetProjectPackageId(project, document), project);
             }
         }
 
-        return projects
+        return visited
             .OrderBy(static project => project, StringComparer.Ordinal)
             .ToArray();
     }
@@ -472,7 +494,7 @@ public sealed class DurableDoctorInstalledToolTests
         return TestPathUtils.PathUnder(repositoryRoot, segments.ToArray());
     }
 
-    private static bool IsPackableSourceProject(string project, string repositoryRoot)
+    private static bool IsPackableSourceProject(string project, string repositoryRoot, XDocument document)
     {
         var relative = Path.GetRelativePath(repositoryRoot, project).Replace('\\', '/');
         if (relative.StartsWith("tests/", StringComparison.OrdinalIgnoreCase)
@@ -483,7 +505,6 @@ public sealed class DurableDoctorInstalledToolTests
             return false;
         }
 
-        var document = XDocument.Load(project);
         var falsePackability = document.Descendants()
             .Where(static element => element.Name.LocalName == "IsPackable")
             .Any(static element => bool.TryParse(element.Value.Trim(), out var isPackable) && !isPackable);
@@ -498,7 +519,7 @@ public sealed class DurableDoctorInstalledToolTests
 
     private static async Task PackRequiredSourcePackagesAsync(
         string repositoryRoot,
-        IReadOnlyList<string> sourceProjects,
+        IReadOnlyDictionary<string, string> packageProjects,
         XDocument cliManifest,
         string artifactsPath,
         string feedPath,
@@ -506,9 +527,6 @@ public sealed class DurableDoctorInstalledToolTests
         string candidateVersion,
         CancellationToken cancellationToken)
     {
-        var packageProjects = sourceProjects
-            .Where(project => IsPackableSourceProject(project, repositoryRoot))
-            .ToDictionary(GetProjectPackageId, PathComparer);
         await PackInstallGraphAsync(cliManifest, PackAsync, cancellationToken);
 
         async Task<XDocument> PackAsync(string packageId)
@@ -601,9 +619,8 @@ public sealed class DurableDoctorInstalledToolTests
             ids.Select(id => new XElement("dependency", new XAttribute("id", id)))));
     }
 
-    private static string GetProjectPackageId(string project)
+    private static string GetProjectPackageId(string project, XDocument document)
     {
-        var document = XDocument.Load(project);
         var packageId = document.Descendants()
             .FirstOrDefault(static element => element.Name.LocalName == "PackageId")
             ?.Value.Trim();
@@ -925,30 +942,21 @@ public sealed class DurableDoctorInstalledToolTests
 
     private static IReadOnlyDictionary<string, string> CaptureProtectedInputs(
         string repositoryRoot,
-        string cliProject,
         IReadOnlyList<string> sourceProjects)
     {
-        var paths = new HashSet<string>(PathComparer) { cliProject };
-        var cliLockFile = TestPathUtils.PathUnder(Path.GetDirectoryName(cliProject)!, "packages.lock.json");
-        if (File.Exists(cliLockFile))
+        var paths = new HashSet<string>(sourceProjects, PathComparer);
+        var scanned = new HashSet<string>(PathComparer);
+        foreach (var project in sourceProjects)
         {
-            paths.Add(cliLockFile);
-        }
-
-        foreach (var project in sourceProjects.Prepend(cliProject))
-        {
-            paths.Add(project);
-            var lockFile = TestPathUtils.PathUnder(Path.GetDirectoryName(project)!, "packages.lock.json");
-            if (File.Exists(lockFile))
-            {
-                paths.Add(lockFile);
-            }
-
+            // The same directory can own several projects. Its JSON inputs include packages.lock.json.
             var projectDirectory = Path.GetDirectoryName(project)!;
             var pendingDirectories = new Stack<string>();
             pendingDirectories.Push(projectDirectory);
             while (pendingDirectories.TryPop(out var directory))
             {
+                if (!scanned.Add(directory))
+                    continue;
+
                 foreach (var child in Directory.EnumerateDirectories(directory))
                 {
                     var name = Path.GetFileName(child);

@@ -111,6 +111,10 @@ A project with a local `MSBuild.rsp` or an inherited `Directory.Build.rsp` runs 
 These files only apply to the SDK entry project. A traversal would otherwise silently lose the project's
 switches. Single projects also run directly. No process shares evaluation state across commands or commits.
 
+The traversal defaults to packing existing outputs. Only the [Docs compiler feed](../ForgeTrust.AppSurface.Evidence.Validation/PathPolicyFixtureFeed.cs)
+sets `includeRestore: true` for a fresh snapshot. This adds a sequential `Restore` target for the
+SDK to run before it reevaluates the projects for `Pack`. Keep the default for previously built packages.
+
 ## Chooser install commands
 
 Set `prerelease_install: true` in the [package manifest](https://github.com/forge-trust/AppSurface/blob/main/packages/package-index.yml) for a public, publishable

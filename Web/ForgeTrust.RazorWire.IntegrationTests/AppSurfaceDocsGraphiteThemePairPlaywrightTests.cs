@@ -315,7 +315,7 @@ public sealed class AppSurfaceDocsGraphitePlaywrightFixture : IAsyncLifetime
         {
             _playwright = await Playwright.CreateAsync();
             Browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
-            _appHost = await AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0", ConfigureGraphiteServices);
+            _appHost = await AppSurfaceDocsInProcessHost.StartThemeHostAsync(ConfigureGraphiteServices);
             DocsUrl = $"{_appHost.BaseUrl}/docs";
             CanonicalDetailUrl = $"{DocsUrl}/examples/razorwire-mvc";
             await WaitForInitialHarvestAsync();

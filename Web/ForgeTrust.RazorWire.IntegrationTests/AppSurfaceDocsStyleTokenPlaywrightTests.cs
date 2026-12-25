@@ -929,7 +929,7 @@ public sealed class AppSurfaceDocsStyleTokenPlaywrightTests : IClassFixture<AppS
 public sealed class AppSurfaceDocsLightHostFixture : IAsyncLifetime
 {
     private readonly Lazy<Task<AppSurfaceDocsInProcessHost>> _host = new(
-        StartAppSurfaceLightHostAsync);
+        () => AppSurfaceDocsInProcessHost.StartThemeHostAsync(ConfigureAppSurfaceLightServices));
 
     /// <summary>Applies the fixed AppSurface Light theme used by the class-scoped style host and release baseline host.</summary>
     internal static void ConfigureAppSurfaceLightServices(IServiceCollection services)
@@ -948,11 +948,6 @@ public sealed class AppSurfaceDocsLightHostFixture : IAsyncLifetime
                 }
             };
         });
-    }
-
-    private static Task<AppSurfaceDocsInProcessHost> StartAppSurfaceLightHostAsync()
-    {
-        return AppSurfaceDocsInProcessHost.StartAsync("http://127.0.0.1:0", ConfigureAppSurfaceLightServices);
     }
 
     /// <inheritdoc />
