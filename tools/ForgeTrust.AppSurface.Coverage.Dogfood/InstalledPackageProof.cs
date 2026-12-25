@@ -162,7 +162,11 @@ internal static class InstalledPackageProof
             throw new InvalidDataException(CandidateNuspecInvalid, exception);
         }
     }
-    private static void RequireReportGeneratorPayload(string outputRoot)
+
+    /// <summary>Checks that a built or published consumer carries the pinned ReportGenerator startup files.</summary>
+    /// <param name="outputRoot">The consumer's build or publish directory.</param>
+    /// <exception cref="InvalidDataException">A required file is missing from the versioned runtime directory.</exception>
+    internal static void RequireReportGeneratorPayload(string outputRoot)
     {
         var payloadRoot = PathUtils.PathUnder(outputRoot, StrictReportGeneratorRuntimeLocator.RelativeRuntimeDirectory);
         foreach (var file in new[] { "runtime-manifest.json", "ReportGenerator.dll", "ReportGenerator.deps.json", "ReportGenerator.runtimeconfig.json" })
