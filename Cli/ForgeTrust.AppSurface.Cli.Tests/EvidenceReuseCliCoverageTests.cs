@@ -288,7 +288,7 @@ public sealed class EvidenceReuseCliCoverageTests
     {
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], [], [], 30)
         {
-            CoverageExecution = new EvidenceCoverageExecutionOptions(Configuration: "Release", Parallelism: 3,
+            CoverageExecution = new EvidenceCoverageExecutionOptions(Parallelism: 3,
                 TestResults: EvidenceCoverageTestResultFormat.Junit)
         };
         var identity = EvidenceReuseExecutionResolver.CreateToolIdentity(producer, "/repo", solutionPath, sdkVersion);

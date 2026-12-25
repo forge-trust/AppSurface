@@ -171,6 +171,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
 
     /// <summary>
     /// Routes every changed path to the selected scope with the shorter <see cref="NestedTimeoutSeconds"/>.
+    /// Pin Release to match solution coverage even when the installed CLI has a different default.
     /// The nested CLI runs the matching exclusive projects alone, then uses the configured concurrency
     /// for the remaining projects. Match the repository list and the Durable PostgreSQL suite
     /// by filename, preserving scope order. Scoped coverage has no PostgreSQL resource reservation.
@@ -189,7 +190,7 @@ internal sealed class ScopedCoverageProducer : IEvidenceProducer
         var nested = producer with
         {
             TimeoutSeconds = NestedTimeoutSeconds,
-            CoverageExecution = new(Parallelism: RepositoryCheckSettings.CoverageParallelism)
+            CoverageExecution = new(Configuration: "Release", Parallelism: RepositoryCheckSettings.CoverageParallelism)
             {
                 ExclusiveTestProjects = matches.Length == 0 ? null : matches,
             },
