@@ -4,16 +4,17 @@ using Npgsql;
 /// <summary>Owns the finite PostgreSQL migration and identity mapping for the mixed fixture.</summary>
 static class FixtureDatabase
 {
-    private const string ApplicationId = "mixed-resource-app-user";
+    internal const string ApplicationId = "mixed-resource-app-user";
     private const int CommandTimeoutSeconds = 6;
 
-    internal static async Task<NpgsqlConnection> ConnectAsync(string password, CancellationToken cancellationToken)
+    internal static async Task<NpgsqlConnection> ConnectAsync(
+        string password, string databaseName, CancellationToken cancellationToken)
     {
         var settings = new NpgsqlConnectionStringBuilder
         {
             Host = "/var/run/postgresql",
             Port = 5432,
-            Database = "postgres",
+            Database = databaseName,
             Username = "postgres",
             Password = password,
             Pooling = false,
@@ -68,9 +69,10 @@ static class FixtureDatabase
         }
         if (step == "timeout")
         {
-            await ExecuteAsync(connection, transaction, "SET LOCAL statement_timeout = '16s'", cancellationToken);
+            // Keep every SQL limit beyond the supervisor's 40-second deadline, even on an immediate release.
+            await ExecuteAsync(connection, transaction, "SET LOCAL statement_timeout = '55s'", cancellationToken);
             await File.WriteAllTextAsync(TestPathUtils.PathUnder("/proof", "state", "sql-wait"), "connected", cancellationToken);
-            await ExecuteAsync(connection, transaction, "SELECT pg_sleep(15)", cancellationToken, timeoutSeconds: 15);
+            await ExecuteAsync(connection, transaction, "SELECT pg_sleep(50)", cancellationToken, timeoutSeconds: 55);
             throw new TimeoutException();
         }
 
@@ -83,7 +85,6 @@ static class FixtureDatabase
                 UNIQUE (app_id)
             );
             REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-            REVOKE CREATE, TEMPORARY ON DATABASE postgres FROM PUBLIC;
             REVOKE ALL ON TABLE public.app_subjects FROM PUBLIC;
             """, cancellationToken);
 
@@ -96,9 +97,13 @@ static class FixtureDatabase
 
         await ExecuteAsync(connection, transaction, """
             DO $role$
-            DECLARE reader_oid oid;
+            DECLARE
+                reader_oid oid;
+                database_name text := current_database();
             BEGIN
-                SELECT oid INTO reader_oid FROM pg_roles WHERE rolname = 'fixture_reader';
+                EXECUTE format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC', database_name);
+
+                SELECT oid INTO reader_oid FROM pg_roles WHERE rolname = 'portal_reader';
                 IF reader_oid IS NOT NULL THEN
                     IF EXISTS (
                         SELECT 1 FROM pg_roles WHERE oid = reader_oid AND
@@ -112,26 +117,27 @@ static class FixtureDatabase
                     ) THEN
                         RAISE EXCEPTION 'Unsafe fixture reader role';
                     END IF;
-                    EXECUTE format('ALTER ROLE fixture_reader PASSWORD %L',
+                    EXECUTE format('ALTER ROLE %I PASSWORD %L', 'portal_reader',
                         current_setting('fixture.reader_password'));
                 ELSE
-                    EXECUTE format('CREATE ROLE fixture_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                    EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                         'NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L',
-                        current_setting('fixture.reader_password'));
+                        'portal_reader', current_setting('fixture.reader_password'));
                 END IF;
+
+                EXECUTE format('REVOKE ALL ON DATABASE %I FROM %I', database_name, 'portal_reader');
+                EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', database_name, 'portal_reader');
             END $role$;
-            REVOKE ALL ON TABLE public.app_subjects FROM fixture_reader;
-            REVOKE ALL ON DATABASE postgres FROM fixture_reader;
-            GRANT CONNECT ON DATABASE postgres TO fixture_reader;
-            GRANT USAGE ON SCHEMA public TO fixture_reader;
-            GRANT SELECT ON TABLE public.app_subjects TO fixture_reader;
+            REVOKE ALL ON TABLE public.app_subjects FROM portal_reader;
+            GRANT USAGE ON SCHEMA public TO portal_reader;
+            GRANT SELECT ON TABLE public.app_subjects TO portal_reader;
             DO $verify$
             BEGIN
-                IF NOT has_table_privilege('fixture_reader', 'public.app_subjects', 'SELECT')
-                    OR has_table_privilege('fixture_reader', 'public.app_subjects',
+                IF NOT has_table_privilege('portal_reader', 'public.app_subjects', 'SELECT')
+                    OR has_table_privilege('portal_reader', 'public.app_subjects',
                         'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-                    OR has_schema_privilege('fixture_reader', 'public', 'CREATE')
-                    OR has_database_privilege('fixture_reader', 'postgres', 'CREATE,TEMPORARY')
+                    OR has_schema_privilege('portal_reader', 'public', 'CREATE')
+                    OR has_database_privilege('portal_reader', current_database(), 'CREATE,TEMPORARY')
                 THEN
                     RAISE EXCEPTION 'Unsafe fixture reader privileges';
                 END IF;
@@ -143,8 +149,12 @@ static class FixtureDatabase
 
     /// <summary>Creates a mapping on first use. Restarts must find the original row without inserting it again.</summary>
     internal static async Task MapAsync(
-        NpgsqlConnection connection, string issuer, string subject, bool requireExisting, CancellationToken cancellationToken)
+        NpgsqlConnection connection, string issuer, string subject, string applicationId, bool requireExisting,
+        bool failBeforeCommit, string runId, CancellationToken cancellationToken)
     {
+        if (string.IsNullOrWhiteSpace(applicationId) || applicationId.Length > 1024)
+            throw new InvalidDataException();
+
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await ExecuteAsync(connection, transaction, """
             SET LOCAL statement_timeout = '4s';
@@ -161,7 +171,7 @@ static class FixtureDatabase
                 """, connection, transaction);
             insert.Parameters.AddWithValue(issuer);
             insert.Parameters.AddWithValue(subject);
-            insert.Parameters.AddWithValue(ApplicationId);
+            insert.Parameters.AddWithValue(applicationId);
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -171,9 +181,16 @@ static class FixtureDatabase
         {
             verify.Parameters.AddWithValue(issuer);
             verify.Parameters.AddWithValue(subject);
-            if (await verify.ExecuteScalarAsync(cancellationToken) is not string actual || actual != ApplicationId)
+            if (await verify.ExecuteScalarAsync(cancellationToken) is not string actual || actual != applicationId)
                 throw new InvalidDataException();
         }
+
+        if (failBeforeCommit)
+        {
+            await ReplayState.WriteRunMarkerAsync("map-failed", runId, cancellationToken);
+            throw new InvalidOperationException();
+        }
+
         await transaction.CommitAsync(cancellationToken);
     }
 

@@ -8,6 +8,9 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// <remarks>Failures are deliberately generic and never include command arguments, daemon output, or inspected JSON.</remarks>
 internal sealed class SupervisedDocker
 {
+    /// <summary>Nonsecret creation receipt for a new Keycloak data volume, independent of later reuse.</summary>
+    internal const string VolumeCreatorLabel = "appsurface.volume-creator";
+
     private const int MaximumOutputBytes = 1024 * 1024;
     private const int MaximumArgumentCount = 128;
     private const int MaximumArgumentBytes = 64 * 1024;
@@ -155,6 +158,15 @@ internal sealed class SupervisedDocker
     /// <exception cref="OperationCanceledException">The caller cancelled an inventory command.</exception>
     /// <exception cref="IOException">The list, inspection, identity, local-volume profile, or mountpoint could not be verified.</exception>
     internal Task<SupervisedVolume?> VolumeAsync(string name, CancellationToken ct) =>
+        VolumeAsync(name, null, ct);
+
+    /// <summary>Additionally requires the creator label on fresh volumes to rule out an idempotent create collision.</summary>
+    /// <param name="name">Exact leased data-volume name.</param>
+    /// <param name="expectedCreator">Run ID for a fresh creation. Omit when inspecting existing data.</param>
+    /// <param name="ct">Cancellation token for each bounded Docker command.</param>
+    /// <returns>The exact local identity, or null for a successful absent snapshot.</returns>
+    /// <exception cref="IOException">Inventory or the expected creator label could not be verified.</exception>
+    internal Task<SupervisedVolume?> VolumeAsync(string name, string? expectedCreator, CancellationToken ct) =>
         ReadInventoryAsync<SupervisedVolume?>(async () =>
         {
             if (!IsSupportedVolumeName(name))
@@ -165,7 +177,7 @@ internal sealed class SupervisedDocker
                 return null;
 
             var json = await RunAsync(ct, "volume", "inspect", name).ConfigureAwait(false);
-            return SupervisedDockerInspectDecoder.Volume(json, name);
+            return SupervisedDockerInspectDecoder.Volume(json, name, expectedCreator);
         });
 
     /// <summary>Lists full native identifiers for all containers attached to the exact named volume.</summary>
@@ -380,14 +392,18 @@ internal sealed class SupervisedDocker
     private static IOException Failure() => new("Docker inventory could not be verified.");
 }
 
-/// <summary>Immutable, locally scoped volume identity returned by <see cref="SupervisedDocker.VolumeAsync"/>.</summary>
+/// <summary>Immutable local volume identity returned by <see cref="SupervisedDocker.VolumeAsync(string, CancellationToken)"/>.</summary>
 /// <param name="Name">Exact Docker volume name from the verified inspect object.</param>
 /// <param name="Driver">Verified volume driver; only <c>local</c> is accepted.</param>
 /// <param name="Scope">Verified volume scope; only <c>local</c> is accepted.</param>
 /// <param name="CreatedAt">Creation timestamp string returned by Docker.</param>
 /// <param name="Mountpoint">Absolute local mountpoint, excluding comma, NUL, and line breaks.</param>
-/// <remarks>Record equality compares all five verified values using their normal ordinal string equality.</remarks>
-internal sealed record SupervisedVolume(string Name, string Driver, string Scope, string CreatedAt, string Mountpoint);
+/// <remarks>Record equality compares all verified fields, including any PostgreSQL binding, using ordinal string equality.</remarks>
+internal sealed record SupervisedVolume(string Name, string Driver, string Scope, string CreatedAt, string Mountpoint)
+{
+    /// <summary>Creation binding on a dedicated supervised application volume. Never accept it as Keycloak data.</summary>
+    public string? PostgresBinding { get; init; }
+}
 
 /// <summary>Typed identity and liveness observation returned by <see cref="SupervisedDocker.ContainerStateAsync"/>.</summary>
 /// <param name="Id">Full native 64-character lowercase hexadecimal container identifier.</param>

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import package_consumer as consumer
 from package_worker import (ADMIN, BROKERS, CHALLENGE, CLIENT, MAPPERS, METADATA, Endpoint, exercise_worker,
@@ -31,6 +32,7 @@ class ConsumerTests(unittest.TestCase):
         self.source = consumer.NUGET
         self.packages = self.root / 'packages'
         self.args = SimpleNamespace(dotnet=self.root / 'dotnet', version=self.version, nuget_org=True,
+                                    source_commit='c' * 40,
                                     pure_sha256='a' * 64, adapter_sha256='b' * 64)
         self.receipt = dict(sources={}, packagesSha512={})
 
@@ -131,6 +133,29 @@ class ConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'output library'):
             consumer.check_output(self.root, self.web, self.receipt)
 
+    def add_manifest(self, path, name):
+        """Describe a synthetic pack from one exact source for the private SDK simulation."""
+        with ZipFile(path, 'a') as package:
+            package.writestr(name + '.nuspec', f'''<package xmlns="urn:nuget">
+              <metadata><id>{name}</id><version>{self.version}</version>
+                <repository type="git" url="https://github.com/forge-trust/AppSurface"
+                  commit="{self.args.source_commit}" />
+              </metadata></package>''')
+
+    def test_exact_package_revision(self):
+        """protects=source identity fails_when=wrong version, commit or nested spec qualifies no_claim=release trust"""
+        path = self.root / 'fixture.nupkg'
+        self.add_manifest(path, consumer.PURE)
+        with ZipFile(path, 'a') as package:
+            verify = consumer.verify_source
+            verify(package, consumer.PURE, self.version, self.args.source_commit)
+            for version, commit in ((self.version, 'd' * 40), ('1.2.4', self.args.source_commit)):
+                with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+                    verify(package, consumer.PURE, version, commit)
+            package.writestr('tools/unexpected.nuspec', '<package/>')
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                verify(package, consumer.PURE, self.version, self.args.source_commit)
+
     def prepare_host(self, rebuild):
         """Simulate SDK file effects in the actual private cache, including the last rebuild."""
         deps = dict(runtimeTarget={'name': 'net'}, targets={'net': {WORKER_ASSEMBLY + '/1': {}}})
@@ -148,6 +173,8 @@ class ConsumerTests(unittest.TestCase):
                 (project / 'obj').mkdir()
                 (project / 'obj/project.assets.json').write_text(json.dumps(self.graph(self.host)))
                 write_candidate_pair(pure, adapter, pure=b'pure', worker_overrides=payload)
+                self.add_manifest(pure, consumer.PURE)
+                self.add_manifest(adapter, consumer.ADAPTER)
                 self.args.pure_sha256 = consumer.digest(pure.read_bytes())
                 self.args.adapter_sha256 = consumer.digest(adapter.read_bytes())
                 write_worker_payload(installed, payload)
@@ -335,6 +362,7 @@ class ConsumerTests(unittest.TestCase):
         """protects=bounded failure fails_when=an invalid pin starts restore or overwrites evidence no_claim=SDK"""
         evidence = self.root / 'evidence'
         argv = ['proof', '--nuget-org', '--dotnet', 'dotnet', '--version', '1.2.*', '--evidence', str(evidence),
+                '--source-commit', self.args.source_commit,
                 '--pure-sha256', 'a' * 64, '--adapter-sha256', 'b' * 64]
         with patch('sys.argv', argv), patch('sys.stderr'), patch('subprocess.run') as run:
             self.assertEqual(1, consumer.main())
@@ -351,6 +379,7 @@ class ConsumerTests(unittest.TestCase):
         """protects=safe failure reason fails_when=raw parser errors are printed or retained no_claim=SDK logs"""
         evidence = self.root / 'failure'
         argv = ['proof', '--nuget-org', '--dotnet', 'dotnet', '--version', self.version, '--evidence', str(evidence),
+                '--source-commit', self.args.source_commit,
                 '--pure-sha256', 'a' * 64, '--adapter-sha256', 'b' * 64]
         with patch('sys.argv', argv), patch('sys.stderr') as stderr, \
                 patch.object(consumer, 'run', side_effect=ValueError('sensitive')):

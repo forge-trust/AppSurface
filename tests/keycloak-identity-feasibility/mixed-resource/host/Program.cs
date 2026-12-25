@@ -12,14 +12,15 @@ using static ForgeTrust.AppSurface.Testing.TestPathUtils;
 
 // protects: actual supervised startup and stop in a mixed AppHost.
 // fails_when: the package starts an undeclared workload or a dependent crosses a failed gate.
-// no_claim: this friend assembly is a local experiment, not a public registration contract.
+// no_claim: local source compilation does not qualify a published package or an arbitrary project graph.
 var input = await JsonSerializer.DeserializeAsync<FixtureInput>(Console.OpenStandardInput()) ?? throw new InvalidDataException();
 var root = input.Root;
 var execution = new AppSurfaceKeycloakSupervisedOptions
 {
     LeaseRoot = PathUnder(root, "leases"),
     RunRoot = PathUnder(root, "runs"),
-    LocalSeedTimeout = TimeSpan.FromSeconds(input.Scenario == "timeout" ? 3 : 30)
+    // CompleteAsync starts at launch. Allow startup and the full 25-second observer wait before the SQL fault.
+    LocalSeedTimeout = TimeSpan.FromSeconds(input.Scenario == "timeout" ? 40 : 60)
 };
 if (input.RecoverOwner is { } owner)
 {
@@ -60,45 +61,53 @@ var run = builder.AddAppSurfaceKeycloak("identity", admin, password, new() { Cli
 AppSurfaceKeycloakSupervisedWorkload DatabaseStep(string name, string step) =>
     new(name, PathUnder(input.Payload, "database", "bin", "Release", "net10.0"), "Database.dll", [])
     {
-        Environment = ImmutableDictionary<string, string>.Empty.Add("FIXTURE_STEP", step),
-        PrivateInputs = ImmutableDictionary<string, IResourceBuilder<ParameterResource>>.Empty
-            .Add("DatabasePassword", database).Add("ReaderPassword", reader)
+        Environment = ImmutableDictionary<string, string>.Empty.Add("FIXTURE_STEP", step)
     };
-run.WithSeed(DatabaseStep("migration", input.Scenario switch
-{
-    "fail" => "fail",
-    "timeout" or "cancel" => "timeout",
-    _ => "migrate"
-}));
 
 run.WithPublicInputs(new Dictionary<string, string> { ["SeedMode"] = input.Scenario == "seed-failure" ? "fail" : "success" });
-run.WithSeed(new("identity-seed", PathUnder(input.Payload, "seed", "bin", "Release", "net10.0"), "MixedSeed.dll",
-    ["/proof/public/config.json", "/proof/private/input.json", "/proof/state/seed-result.json"])
+run.WithPostgres(new()
 {
-    PrivateInputs = ImmutableDictionary<string, IResourceBuilder<ParameterResource>>.Empty
-        .Add("AdminUsername", admin).Add("AdminPassword", password).Add("UserPassword", user)
+    DatabaseName = "school_portal",
+    DataVolume = input.CreatorOwnerId is { } creator
+        ? AppSurfaceKeycloakPostgresVolume.Reuse(input.Volume + "-pg", creator)
+        : AppSurfaceKeycloakPostgresVolume.Create(input.Volume + "-pg"),
+    DatabasePassword = database,
+    ReaderPassword = reader,
+    Migration = DatabaseStep("migration", input.Scenario switch
+    {
+        "fail" => "fail",
+        "timeout" or "cancel" => "timeout",
+        _ => "migrate"
+    }),
+    IdentitySeed = new("identity-seed", PathUnder(input.Payload, "seed", "bin", "Release", "net10.0"), "MixedSeed.dll",
+        ["/proof/public/config.json", "/proof/private/input.json", "/proof/state/seed-result.json"])
+    {
+        PrivateInputs = ImmutableDictionary<string, IResourceBuilder<ParameterResource>>.Empty
+            .Add("AdminUsername", admin).Add("AdminPassword", password).Add("UserPassword", user)
+    },
+    SubjectMapping = DatabaseStep("subject-map", input.Scenario switch
+    {
+        "restart" or "recovered" => "verify-map",
+        "map-failure" => "map-failure",
+        _ => "map"
+    }),
+    Web = new("real-web", PathUnder(input.Payload, "web", "bin", "Release", "net10.0"), "MixedWeb.dll", ["/proof/public/config.json"])
 });
-run.WithSeed(DatabaseStep("subject-map", input.Scenario is "restart" or "recovered" ? "verify-map" : "map"));
-run.WithWeb(new("real-web", PathUnder(input.Payload, "web", "bin", "Release", "net10.0"), "MixedWeb.dll", ["/proof/public/config.json"]));
 
-if (input.Scenario == "reject")
-    builder.AddContainer("app-postgres", "postgres", "16.16").WithImageSHA256(SupervisedPostgresDependency.Digest);
-else
-    run.ComposePostgres();
+if (input.Scenario == "reject") builder.AddContainer("unrelated", "postgres", "16.16");
 
 void Record(string name, string value) => File.WriteAllText(PathUnder(input.Case, name), value);
-Record("owner", run.OwnerId);
-run.LifecycleObservation = async (phase, ct) =>
+Record("owner.pending", run.OwnerId);
+File.Move(PathUnder(input.Case, "owner.pending"), PathUnder(input.Case, "owner"));
+#if INSTRUMENTED
+// Intent is observed before Docker create, including attempts whose containers are removed during stop.
+var intents = new List<string>();
+run.LifecycleObservation = (phase, _) =>
 {
-    Record("phase-" + phase, "observed");
-    if (phase is "worker-completed" or "seeds-completed")
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(25));
-        while (!File.Exists(PathUnder(input.Case, phase + ".release"))) await Task.Delay(50, deadline.Token);
-    }
+    if (phase is "migration-intent" or "real-web-intent") intents.Add(phase);
+    return Task.CompletedTask;
 };
-run.BeforeCleanObservation = async ct =>
+if (input.Scenario == "observed") run.BeforeCleanObservation = async ct =>
 {
     var docker = new SupervisedDocker(execution.DockerEndpoint);
     var ids = await docker.RunAsync(ct, "ps", "-aq", "--no-trunc", "--filter", "label=appsurface.run=" + run.OwnerId);
@@ -110,19 +119,27 @@ run.BeforeCleanObservation = async ct =>
     Record("preclean", states);
 };
 run.InjectUnverifiedStop = input.Scenario == "uncertain";
+#endif
 using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(4));
 using var signal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
 {
     context.Cancel = true;
     cancellation.Cancel();
 });
-var result = await run.RunAsync(builder.Build(), cancellation.Token);
+var completion = run.RunAsync(builder.Build(), cancellation.Token);
+while (!completion.IsCompleted && run.DiagnosticCode == "Pending")
+    await Task.WhenAny(completion, Task.Delay(50));
+if (run.DiagnosticCode == "Ready") Record("phase-ready", run.OwnerId);
+var result = await completion;
+#if INSTRUMENTED
+Record("launch-intents.json", JsonSerializer.Serialize(new { run.OwnerId, Intents = intents }));
+#endif
 Record("result.json", JsonSerializer.Serialize(result));
 return result.ExitCode;
 
 /// <summary>Local driver inputs. Credentials travel only over the child's private stdin.</summary>
 sealed record FixtureInput(string Root, string Case, string Payload, string Volume, int KeycloakPort, int WebPort,
-    string Scenario, string Admin, string Client, string User, string Database, string Reader, string? RecoverOwner);
+    string Scenario, string Admin, string Client, string User, string Database, string Reader, string? RecoverOwner, string? CreatorOwnerId);
 
 /// <summary>The driver requests one measured shutdown through RunAsync using SIGTERM.</summary>
 sealed class ControlledLifetime : IHostLifetime
