@@ -15,6 +15,97 @@ public sealed class AppSurfaceDocsShellPlaywrightTests
     }
 
     [Fact]
+    public async Task VersionSwitchStylesheet_KeepsMobileDrawerUsable_WhenStaticHostRunsShellScript()
+    {
+        // Regression: static hosts send no archive CSP, so the drawer script ran while the version-switch stylesheet
+        // kept the off-screen sidebar in flow and hid its open button. Release pages opened to an empty screen.
+        await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
+        {
+            ViewportSize = new ViewportSize { Width = 390, Height = 844 }
+        });
+        var page = await context.NewPageAsync();
+        await RouteVersionSwitchPageAsync(page, contentSecurityPolicy: null);
+
+        await page.GotoAsync(_fixture.DocsUrl);
+        await Assertions.Expect(page.Locator("#docs-sidebar")).ToHaveAttributeAsync("aria-hidden", "true");
+        await Assertions.Expect(page.Locator("#docs-sidebar")).Not.ToBeInViewportAsync();
+        await Assertions.Expect(page.Locator("#docs-sidebar-open")).ToBeVisibleAsync();
+        Assert.Equal(0, await page.Locator("#main-content").EvaluateAsync<int>("main => Math.round(main.getBoundingClientRect().top)"));
+
+        await page.ClickAsync("#docs-sidebar-open");
+        await Assertions.Expect(page.Locator("#docs-sidebar")).ToHaveAttributeAsync("role", "dialog");
+        await Assertions.Expect(page.Locator("#docs-sidebar")).ToBeInViewportAsync();
+        await Assertions.Expect(page.Locator("#docs-sidebar-overlay")).ToBeVisibleAsync();
+        await Assertions.Expect(page.Locator("#docs-sidebar")).ToHaveCSSAsync("position", "fixed");
+
+        await page.ClickAsync("#docs-sidebar-close");
+        await Assertions.Expect(page.Locator("#docs-sidebar")).Not.ToBeInViewportAsync();
+        await Assertions.Expect(page.Locator("#docs-sidebar-open")).ToBeVisibleAsync();
+    }
+
+    [Fact]
+    public async Task VersionSwitchStylesheet_KeepsMobileNavigationInFlow_WhenArchivePolicyBlocksShellScript()
+    {
+        await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
+        {
+            ViewportSize = new ViewportSize { Width = 390, Height = 844 }
+        });
+        var page = await context.NewPageAsync();
+        await RouteVersionSwitchPageAsync(page, contentSecurityPolicy: "script-src 'none'");
+
+        await page.GotoAsync(_fixture.DocsUrl);
+        await Assertions.Expect(page.Locator("#docs-sidebar")).ToHaveCSSAsync("position", "relative");
+        await Assertions.Expect(page.Locator("#docs-sidebar")).ToBeInViewportAsync();
+        await Assertions.Expect(page.Locator("#docs-sidebar-open")).ToBeHiddenAsync();
+        await Assertions.Expect(page.Locator("#docs-sidebar-close")).ToBeHiddenAsync();
+        Assert.True(await page.EvaluateAsync<bool>(
+            """
+            () => document.getElementById('main-content').getBoundingClientRect().top
+              >= document.getElementById('docs-sidebar').getBoundingClientRect().bottom
+            """));
+    }
+
+    /// <summary>
+    /// Serves the live docs shell as a version-switch page, with the packaged switch stylesheet and an optional policy
+    /// that stands in for the header a live host adds to archived pages.
+    /// </summary>
+    private async Task RouteVersionSwitchPageAsync(IPage page, string? contentSecurityPolicy)
+    {
+        var stylesheet = await File.ReadAllTextAsync(TestPathUtils.PathUnder(
+            TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
+            "Web",
+            "ForgeTrust.AppSurface.Docs",
+            "wwwroot",
+            "docs",
+            "docs-version-switch.css"));
+
+        await page.RouteAsync(
+            _fixture.DocsUrl,
+            async route =>
+            {
+                var response = await route.FetchAsync();
+                var html = await response.TextAsync();
+                Assert.Contains("</head>", html, StringComparison.Ordinal);
+                Assert.Contains("</body>", html, StringComparison.Ordinal);
+                var headers = new Dictionary<string, string>(response.Headers);
+                headers.Remove("content-security-policy");
+                if (contentSecurityPolicy is not null)
+                {
+                    headers["content-security-policy"] = contentSecurityPolicy;
+                }
+
+                await route.FulfillAsync(new RouteFulfillOptions
+                {
+                    Status = response.Status,
+                    Headers = headers,
+                    Body = html
+                        .Replace("</head>", $"<style>{stylesheet}</style></head>", StringComparison.Ordinal)
+                        .Replace("</body>", "<div data-docs-version-switch hidden></div></body>", StringComparison.Ordinal)
+                });
+            });
+    }
+
+    [Fact]
     public async Task MobileSidebarDrawer_OpensCloses_AndRestoresFocus()
     {
         await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions
