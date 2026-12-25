@@ -4,13 +4,14 @@ The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blo
 runs the ordinary N01–N03 baseline from the current checkout. N01 runs the
 root supervisor and authenticated nonroot worker to completion. N02 and N03
 exercise rejection at the entry and peer checks. The worker accepts only the
-empty Observation plan and produces informational evidence on success. Separate
-jobs exercise [occupied and symlinked slots](procedures/slot/README.md#protected-collisions)
+empty Observation plan and produces informational evidence on success. A private
+N04 job exercises [post-READY broker replacement](procedures/slot/README.md#protected-broker-replacement).
+Separate jobs exercise [occupied and symlinked slots](procedures/slot/README.md#protected-collisions)
 in private N05 and N06 builds. Private N07 exercises [parent substitution](procedures/slot/README.md#protected-allocation-lifecycle)
 after descriptor sealing and before READY reaches the worker. Private N08 and N09
 exercise [cancellation before allocation and activation](procedures/slot/README.md#protected-allocation-lifecycle).
 Only the `None` baseline supplies a coverage replay. [#779](https://github.com/forge-trust/AppSurface/issues/779)
-also requires N04 and N10–N16. N07–N09 define protected procedures. Review source-bound
+still requires N10–N16. N04–N09 define protected procedures. Review source-bound
 receipts for the exact revision before claiming qualification.
 
 The workflow checks out the exact source commit with credential persistence
@@ -46,7 +47,7 @@ test, prepared plan, or coverage report cannot close the native qualification.
    existing deadlines.
 
 The driver uses the following interface. Use `None` for the ordinary
-baseline and `N05` through `N09` only with the matching private build receipt. Preparation and native output paths must be fresh. The workflow
+baseline and `N04` through `N09` only with the matching private build receipt. Preparation and native output paths must be fresh. The workflow
 owns invocation of the protected driver.
 
 ```text
@@ -95,11 +96,11 @@ fresh output after a preparation failure.
 
 ## Native coverage and the Build gate
 
-[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) invokes this workflow for N01–N03 and N05–N09 on every pull request.
+[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) invokes this workflow for N01–N09 on every pull request.
 It passes the plan's solution coverage decision as the required boolean
 `requires_solution_coverage`. A scoped or coverage-free plan still runs all
-six qualification jobs and retains their receipts. Only solution collection consumes a replay.
-The five private case jobs produce no coverage reports and cannot supply the `None` baseline receipt.
+seven qualification jobs and retains their receipts. Only solution collection consumes a replay.
+The six private case jobs produce no coverage reports and cannot supply the `None` baseline receipt.
 
 When that input is true and qualification succeeds, the [coverage driver](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/observation-coverage.py)
 runs separate supervisor and worker replays of the same N01–N03 procedure.

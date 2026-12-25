@@ -1,4 +1,4 @@
-"""Verify one source-selected allocation failure against the original joined output."""
+"""Verify a selected worker failure against the original joined output."""
 
 import base64
 import hashlib
@@ -13,12 +13,20 @@ SENTINEL = b"issue779-owned-slot-sentinel\n"
 SENTINEL_HASH = hashlib.sha256(SENTINEL).hexdigest()
 MARKER = b"ASEVDOBS:Allocate:Io\n"
 CANCEL_MARKER = b"ASEVDOBS:Allocate:Cancelled\n"
+BROKER_MARKER = b"ASEVDOBS:Cleanup:Admission\n"
 COLLISIONS = ("N05", "N06")
 CANCELLATIONS = {"N08": ("BeforeAllocation", "None"), "N09": ("BeforeActivation", "Completed")}
+# Keep the readback contract independent of the script renderer.
+EXPECTED_RECEIPTS = {
+    "N04": ("broker", "quarantined", BROKER_MARKER),
+    **{case: ("collision", "quarantined", MARKER) for case in COLLISIONS},
+    "N07": ("lifecycle", "quarantined", MARKER),
+    **{case: ("lifecycle", "removed", CANCEL_MARKER) for case in CANCELLATIONS},
+}
 FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
 WORKER_ERROR = b"ASEVD409: Fresh output allocation or activation failed." + FIX
 ROOT_ERROR = b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX
-# The worker terminates before EXIT. Only this specific server failure can accompany an allocation rejection.
+# The selected worker must terminate before EXIT with this specific server failure.
 CONTROL_FAILURE = {"stage": "WorkerTerminalTaskCompleted", "operation": None,
                    "error_kind": "Unknown", "diagnostic_code": None}
 ROOT_FAILURE = {"schema": "evidence-native-observation-failure-v4", "phase": "ServerRun",
@@ -105,6 +113,10 @@ def _worker_stderr(raw, case):
     stderr = base64.b64decode(data["stderr_base64"], validate=True)
     require(base64.b64encode(stderr).decode("ascii") == data["stderr_base64"]
             and len(stderr) == data["stderr_bytes"], "slot-worker-encoding")
+    return stderr
+
+
+def _require_allocation_output(stderr, case):
     body, terminal, expected = stderr, MARKER + WORKER_ERROR, ALLOCATION
     if case == "N07":
         expected = dict(ALLOCATION, operation="CheckParentIdentity", nativeErrno=None)
@@ -122,15 +134,44 @@ def _worker_stderr(raw, case):
     allocation = decode(failure)
     require(allocation == expected and type(allocation["nativeErrno"]) is type(expected["nativeErrno"]),
             "slot-worker-allocation")
-    return stderr
+
+
+def _broker_pid(stderr):
+    match = re.fullmatch(rb"ASEVDOBS-READY:N04\nASEVDOBS-PEER:([1-9][0-9]{0,9})\n"
+                         + re.escape(BROKER_MARKER + b"ASEVD402: The protected broker identity changed." + FIX), stderr)
+    require(match is not None, "slot-broker-worker")
+    pid = int(match[1])
+    require(pid <= 2**31 - 1, "slot-broker-worker")
+    return pid
+
+
+def _broker_observer(members, run, descriptor, stderr):
+    """Match the PID on the worker's next connection with the observer that saw EOF."""
+    raw = members["logs/observer.stdout"]
+    require(type(raw) is bytes and 0 < len(raw) <= 1024 and raw.endswith(b"\n")
+            and raw.count(b"\n") == 1 and b"\r" not in raw
+            and members["logs/observer.stderr"] == b"", "slot-broker-observer")
+    value = decode(raw)
+    fields = {"schema", "generation", "broker_pid", "broker_uid", "peer_pid", "peer_uid", "peer_gid",
+              "original_inode", "replacement_inode", "request_bytes", "sent_bytes", "eof"}
+    require(type(value) is dict and set(value) == fields
+            and value["schema"] == "issue779-n04-peer-v1" and value["generation"] == run
+            and all(type(value[key]) is int for key in fields - {"schema", "generation", "eof"})
+            and value["eof"] is True, "slot-broker-observer")
+    require(value["broker_pid"] == _broker_pid(stderr)
+            and value["broker_pid"] not in (descriptor["broker_pid"], descriptor["worker_pid"])
+            and value["broker_uid"] == 0 and value["peer_pid"] == descriptor["worker_pid"]
+            and value["peer_uid"] == descriptor["worker_uid"] and value["peer_gid"] == descriptor["worker_gid"]
+            and 0 < value["original_inode"] < 2**64 and 0 < value["replacement_inode"] < 2**64
+            and value["original_inode"] != value["replacement_inode"]
+            and value["request_bytes"] == value["sent_bytes"] == 0, "slot-broker-identity")
 
 
 def _fixture_result(members, *, source, base, generation, case):
-    family = "collision" if case in COLLISIONS else "lifecycle"
-    disposition = "removed" if case in CANCELLATIONS else "quarantined"
-    require(case in (*COLLISIONS, "N07", *CANCELLATIONS) and members["logs/n01.stdout"] == b""
+    require(case in EXPECTED_RECEIPTS and members["logs/n01.stdout"] == b""
             and not {"raw-evidence-plan.json", "raw-evidence-manifest.json", "raw-evidence-summary.json",
                      "final-files.sha256"}.intersection(members), "slot-no-publication")
+    family, disposition, marker = EXPECTED_RECEIPTS[case]
     result = decode(members["fixture-result.json"])
     run, policy = result["generation"], result["policy_sha256"]
     require(re.fullmatch("[0-9a-f]{32}", run) and re.fullmatch("[0-9a-f]{64}", policy)
@@ -151,38 +192,42 @@ def _fixture_result(members, *, source, base, generation, case):
     hashes = members["request-policy.sha256"]
     require(re.fullmatch(rb"[0-9a-f]{64}", hashes[:64]) and hashes[64:] == policy_record, "slot-request-policy")
     validate_n03_archive(members, source=source, expected_hash=result["n03_result_sha256"])
-    return run, policy
+    return run, policy, marker
 
 
-def _root_frames(raw, case):
+def _root_frames(raw, expected_marker):
     require(len(raw) <= 14336 and b"\r" not in raw, "slot-root-bound")
     lines = raw.splitlines(keepends=True)
     require(len(lines) == 7 and all(line.endswith(b"\n") and len(line) <= cap for line, cap in
             zip(lines, (1025, 1025, 4097, 4097, 64, 1024, 512))), "slot-root-framing")
     setup, joined, kernel, worker, marker, failure, error = lines
-    expected_marker = CANCEL_MARKER if case in CANCELLATIONS else MARKER
     require(marker == expected_marker and decode(failure) == ROOT_FAILURE and error == ROOT_ERROR, "slot-root-terminal")
     return decode(setup), decode(joined), kernel, worker
 
 
 def validate(members, *, source, base, generation, case, workflow, entry_sha256):
-    """Require the original private fixture, account, allocator and terminal facts to agree."""
+    """Require the original private fixture, account, worker and terminal facts to agree."""
     try:
-        run, policy = _fixture_result(members, source=source, base=base, generation=generation, case=case)
+        run, policy, marker = _fixture_result(members, source=source, base=base, generation=generation, case=case)
         ids = _accounts(members["negative-account-ids.tsv"])
-        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"], case)
+        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"], marker)
         if case in COLLISIONS:
             _inspection(case, before, after, ids)
         else:
             _checkpoint(case, before, after, ids)
         live = members["worker-live.json"]
         require(len(live) <= 4096, "slot-identity-bound")
+        stderr = _worker_stderr(worker, case)
+        if case != "N04":
+            _require_allocation_output(stderr, case)
         descriptor = require_slot_identity(
             descriptor_raw=members["negative-descriptor.json"], kernel_raw=kernel, generation=run,
             policy_sha256=policy, account_ids=ids, parent=before["parent"], stdout=b"",
-            stderr=_worker_stderr(worker, case), live=decode(live))
+            stderr=stderr, live=decode(live))
         require(descriptor["subject_revision"] == source and descriptor["base_revision"] == base
                 and descriptor["workflow_identity"] == workflow and descriptor["entry_sha256"] == entry_sha256,
                 "slot-source-identity")
+        if case == "N04":
+            _broker_observer(members, run, descriptor, stderr)
     except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, json.JSONDecodeError, UnicodeError):
         raise ValueError("slot-invalid-record") from None

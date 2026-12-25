@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
@@ -179,8 +180,47 @@ public sealed class LinuxSlotNegativeObservationTests
     [Fact]
     public void JoinedOutputRequiresASelectedSlotCaseAndAReceipt()
     {
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N10", Output()));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N04", Output()));
         Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N05", null!));
+    }
+
+    private const string BrokerOutput = "ASEVDOBS-READY:N04\nASEVDOBS-PEER:125\nASEVDOBS:Cleanup:Admission\n"
+        + "ASEVD402: The protected broker identity changed. Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n";
+
+    [Fact]
+    public async Task BrokerFailurePreservesTheJoinedPeerAndOriginalDiagnostic()
+    {
+        using var stream = new MemoryStream();
+        var failure = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 125, new { op = "stop" }, default));
+        Assert.Equal(0, stream.Length);
+        var stderr = LinuxSlotNegativeObservation.BrokerReady + LinuxSlotNegativeObservation.BrokerPeerPrefix
+            + "125\nASEVDOBS:Cleanup:Admission\n" + failure.Message + "\n";
+        Assert.Equal(BrokerOutput, stderr);
+        var output = Output(stderr);
+        Assert.Equal("ASEVDOBS:Cleanup:Admission", LinuxObservationWorkerFailure.Read(output));
+        using var raw = JsonDocument.Parse(LinuxSlotNegativeObservation.EncodeJoinedOutput("N04", output));
+        Assert.Equal("issue779-n04-joined-worker-raw-v1", raw.RootElement.GetProperty("schema").GetString());
+        Assert.Equal(Encoding.ASCII.GetBytes(BrokerOutput), raw.RootElement.GetProperty("stderr_base64").GetBytesFromBase64());
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N07", output));
+    }
+
+    [Theory]
+    [InlineData("125", "")]
+    [InlineData("125", "0")]
+    [InlineData("125", "0125")]
+    [InlineData("125", " 125")]
+    [InlineData("125", "2147483648")]
+    [InlineData("125", "125\nASEVDOBS-PEER:125")]
+    [InlineData("READY:N04", "READY:N03")]
+    [InlineData("Cleanup:Admission", "Allocate:Io")]
+    [InlineData("ASEVD402", "ASEVD409")]
+    [InlineData(".\n", ".")]
+    public void BrokerFailureRejectsIncompleteOrDifferentResults(string original, string replacement)
+    {
+        var stderr = BrokerOutput.Replace(original, replacement, StringComparison.Ordinal);
+        Assert.Throws<InvalidOperationException>(() => LinuxSlotNegativeObservation.EncodeJoinedOutput("N04", Output(stderr)));
     }
 
     [Theory]
@@ -260,6 +300,7 @@ public sealed class LinuxSlotNegativeObservationTests
     private static readonly LinuxRunAccountSnapshot Accounts = new(65010, 65011, 65012, 65013, 65014);
 
     [Theory]
+    [InlineData("N04", null, 0)]
     [InlineData("N07", "replacement", 0)]
     [InlineData("N08", null, 2)]
     [InlineData("N09", "slot", 2)]
@@ -291,6 +332,8 @@ public sealed class LinuxSlotNegativeObservationTests
             LinuxProtectedMetadata? other, int signal = 0) => Assert.Throws<InvalidOperationException>(() =>
                 LinuxSlotNegativeObservation.EncodeCheckpoint(id, phase, accounts, parent, other, signal));
 
+        Reject("N04", "setup", Accounts, Parent, Slot);
+        Reject("N04", "post_join", Accounts, Parent, null, 2);
         Reject("N05", "setup", Accounts, Parent, Slot);
         Reject("N07", "unknown", Accounts, Parent, Slot);
         Reject("N08", "setup", Accounts, Parent, Slot);

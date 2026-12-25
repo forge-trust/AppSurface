@@ -1,15 +1,20 @@
-"""Exercise the protected allocation renderers and detached readback without a privileged process."""
+"""Exercise the worker renderers and detached readback without a privileged process."""
 
 import base64
 import json
 from pathlib import Path
+import shlex
+import stat
 import subprocess
+import struct
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call, patch
 
 from procedures.slot import bridge
 
-from . import REPOSITORY
+from . import REPOSITORY, ROOT, load_script
 from .fixture_test_support import CapturedProcedures, peer_members, retained_archive, write_command_receipts
 from .slot_test_support import slot_identity
 
@@ -18,10 +23,21 @@ MARKER = b"ASEVDOBS:Allocate:Io\n"
 FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
 CANCELLATIONS = {"N08": ("BeforeAllocation", "None"), "N09": ("BeforeActivation", "Completed")}
 LIFECYCLE = ("N07", "N08", "N09")
+CHECKPOINTS = ("N04", *LIFECYCLE)
+SETUP, JOINED, KERNEL, WORKER, TERMINAL, FAILURE, ERROR = range(7)
+OBSERVER_PID = 125
+BROKER_MARKER = b"ASEVDOBS:Cleanup:Admission\n"
 CANCEL_MARKER = b"ASEVDOBS:Allocate:Cancelled\n"
 
 
+def broker_stderr(peer_pid):
+    return (f"ASEVDOBS-READY:N04\nASEVDOBS-PEER:{peer_pid}\n".encode() + BROKER_MARKER
+            + b"ASEVD402: The protected broker identity changed." + FIX)
+
+
 def worker_stderr(case):
+    if case == "N04":
+        return broker_stderr(OBSERVER_PID)
     allocation = dict(schema="evidence-allocation-failure-v1", phase="Allocation", operation="CreateSlot",
                       stageOutcome="Failed", terminalCode="StageFailed", errorClass="Io", nativeErrno=17)
     prefix, tail = b"", MARKER
@@ -39,7 +55,7 @@ def worker_stderr(case):
 
 def inspection(case, data):
     parent = data["parent"]
-    if case in LIFECYCLE:
+    if case in CHECKPOINTS:
         return dict(schema="issue779-slot-lifecycle-inspection-v1", control=case, phase="setup",
                     accounts=list(data["account_ids"]), parent=parent, signal=0,
                     replacement=dict(parent, inode=92) if case == "N07" else None,
@@ -72,9 +88,15 @@ def supervisor_stderr(case, data):
     if case in CANCELLATIONS:
         after["signal"] = 2
     frames = b"".join(map(bridge.canonical, (setup, after, kernel, worker)))
-    marker = CANCEL_MARKER if case in CANCELLATIONS else MARKER
+    marker = BROKER_MARKER if case == "N04" else CANCEL_MARKER if case in CANCELLATIONS else MARKER
     return frames + marker + bridge.canonical(error) + (
         b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX)
+
+
+def replace_frame(members, index, raw):
+    lines = members["logs/n01.stderr"].splitlines(keepends=True)
+    lines[index] = raw
+    return {**members, "logs/n01.stderr": b"".join(lines)}
 
 
 # Exercise the actual jq and shell control flow. These portable observations
@@ -82,6 +104,7 @@ def supervisor_stderr(case, data):
 LIFECYCLE_CONTROLS = r"""
 set -euo pipefail
 private=$1; log=$private; observed=0; launch_pid=; n01=1; defect=$2
+worker_live_stdout=$log/observer.stdout; worker_live_stderr=$log/observer.stderr; output=$private/output
 names=(worker subject results)
 fail() { echo "$1" >&2; exit 1; }
 absolute() { [[ ! -L $1 ]] || fail symlink; }
@@ -113,9 +136,14 @@ bounded() {
     %u:%a:%h) echo 0:440:1 ;;
     %g) echo 65011 ;;
     %u:%g:%a)
-     if [[ $case_id != N07 ]]; then echo 0:0:700
+     if [[ $case_id != N07 && $case_id != N04 ]]; then echo 0:0:700
      elif [[ $4 == "$workspace" ]]; then echo 0:65011:750
      else echo 65010:65011:700; fi ;;
+    %u:%g:%f:%h:%i)
+     local inode=101
+     if [[ $5 == "$workspace/worker/broker/n04.sock" ]]; then inode=102; fi
+     if [[ $defect == substituted ]]; then inode=97; fi
+     echo "0:65011:c1b0:1:$inode" ;;
     %Hd:%Ld:%i:%h:%s)
      local inode=91
      if [[ $5 == "$output" && $case_id == N07 ]]; then inode=92; fi
@@ -135,6 +163,9 @@ def prepare_lifecycle_workspace(root, case, members):
         (root / name).mkdir()
     if case == "N09":
         (root / "output/evidence").mkdir()
+    if case == "N04":
+        for name in ("observer.stdout", "observer.stderr"):
+            (root / name).write_bytes(members["logs/" + name])
     (root / "worker/worker-control.json").write_bytes(members["negative-descriptor.json"])
     (root / "worker-live.json").write_bytes(members["worker-live.json"])
     (root / "n01.stderr").write_bytes(members["logs/n01.stderr"])
@@ -142,10 +173,12 @@ def prepare_lifecycle_workspace(root, case, members):
 
 def lifecycle_verifier(script, case):
     rendered = script.decode()
-    start = rendered.index("case_id='" + case + "'")
-    end = rendered.index('bounded jq -e --arg source "$source_revision"', start)
+    template = (ROOT / "procedures/slot/checkpoint-none.sh.in").read_text()
+    before, after = template.split("@SLOT_VERIFY@\n")
+    start = rendered.index(before.splitlines()[-1])
+    end = rendered.index(after.splitlines()[0], start)
     verify = rendered[start:end].replace("workspace=/run/appsurface-evidence-$G", "workspace=$private")
-    return LIFECYCLE_CONTROLS + verify + "echo peer-checks"
+    return LIFECYCLE_CONTROLS + f"case_id={case}\n" + verify + "echo peer-checks"
 
 
 class SlotCollisionTests(CapturedProcedures):
@@ -171,19 +204,28 @@ class SlotCollisionTests(CapturedProcedures):
         result = subprocess.check_output(["bash", "-c", writer], env=env, timeout=5)
         policy_record = (f"{'5' * 64}  /run/appsurface-evidence-fixture/{gen}/request.json\n"
                          f"{data['policy_sha256']}  /var/lib/appsurface-evidence-fixture/{gen}/tool/fixture-policy.json\n")
-        family = "LIFECYCLE" if case in LIFECYCLE else "COLLISION"
+        family = "BROKER" if case == "N04" else "LIFECYCLE" if case in LIFECYCLE else "COLLISION"
         members = {**peer, "fixture-result.json": result, "worker-live.json": bridge.canonical(data["live"]),
                    "fixture-stdout.log": f"{case}_SLOT_{family}_TERMINAL\n".encode(),
                    "request-policy.sha256": policy_record.encode(),
                    "logs/n01.stdout": b"", "logs/n01.stderr": supervisor_stderr(case, data),
                    "negative-descriptor.json": data["descriptor_raw"],
                    "negative-account-ids.tsv": ("\t".join(map(str, data["account_ids"])) + "\n").encode()}
+        if case == "N04":
+            members["logs/observer.stdout"] = bridge.canonical(dict(
+                schema="issue779-n04-peer-v1", generation=gen, broker_pid=OBSERVER_PID, broker_uid=0,
+                peer_pid=descriptor["worker_pid"], peer_uid=descriptor["worker_uid"],
+                peer_gid=descriptor["worker_gid"], original_inode=101, replacement_inode=102,
+                request_bytes=0, sent_bytes=0, eof=True))
+            members["logs/observer.stderr"] = b""
         identity = dict(source=source, base=base, generation=env["n03_helper_generation"], case=case,
                         workflow=descriptor["workflow_identity"], entry_sha256=descriptor["entry_sha256"])
         return script, members, identity
 
     def test_current_captured_programs_and_full_retained_readback(self):
-        for case in ("N05", "N06", *LIFECYCLE):
+        for case in bridge.CASE_SETS:
+            if case == "None":
+                continue
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp).resolve()
                 script, members, expected = self.members(case)
@@ -261,57 +303,205 @@ class SlotCollisionTests(CapturedProcedures):
             # A locally valid observation of a different object must fail the comparison across the join.
             occupied = ("link", "target") if case == "N06" else ("slot",)
             for node in ("parent", "sentinel") + occupied:
-                after = json.loads(lines[1])
+                after = json.loads(lines[JOINED])
                 after[node]["inode"] += 100
-                changed = lines.copy()
-                changed[1] = bridge.canonical(after)
+                changed = replace_frame(members, JOINED, bridge.canonical(after))
                 with self.subTest(case=case, replaced=node), self.assertRaises(ValueError) as caught:
-                    records.validate({**members, "logs/n01.stderr": b"".join(changed)}, **identity)
+                    records.validate(changed, **identity)
                 self.assertEqual("slot-substitution", caught.exception.category)
-            for index, key, wrong in ((0, "phase", "post_join"), (1, "sha256", "f" * 64),
-                                      (2, "native_authority", True), (3, "stderr_base64", "ZmFrZQ=="),
-                                      (5, "phase", "CleanupCustody")):
-                changed = lines.copy()
-                changed[index] = bridge.canonical({**json.loads(lines[index]), key: wrong})
+            for index, key, wrong in ((SETUP, "phase", "post_join"), (JOINED, "sha256", "f" * 64),
+                                      (KERNEL, "native_authority", True), (WORKER, "stderr_base64", "ZmFrZQ=="),
+                                      (FAILURE, "phase", "CleanupCustody")):
+                changed = replace_frame(members, index, bridge.canonical({**json.loads(lines[index]), key: wrong}))
                 with self.subTest(case=case, field=key), self.assertRaises(ValueError):
-                    records.validate({**members, "logs/n01.stderr": b"".join(changed)}, **identity)
+                    records.validate(changed, **identity)
             for changes in ({"operation": "OpenSlot"}, {"nativeErrno": 13}, {"nativeErrno": None}):
-                worker = json.loads(lines[3])
+                worker = json.loads(lines[WORKER])
                 allocation, rest = base64.b64decode(worker["stderr_base64"]).split(b"\n", 1)
                 wrong = bridge.canonical({**json.loads(allocation), **changes}) + rest
                 worker.update(stderr_base64=base64.b64encode(wrong).decode(), stderr_bytes=len(wrong))
-                changed = lines.copy()
-                changed[3] = bridge.canonical(worker)
+                changed = replace_frame(members, WORKER, bridge.canonical(worker))
                 with self.subTest(case=case, failure=changes), self.assertRaises(ValueError) as caught:
-                    records.validate({**members, "logs/n01.stderr": b"".join(changed)}, **identity)
+                    records.validate(changed, **identity)
                 self.assertEqual("slot-worker-allocation", caught.exception.category)
 
-    def test_lifecycle_requires_exact_names_disposition_and_original_join(self):
-        for case in LIFECYCLE:
+    def test_checkpoints_require_exact_names_disposition_and_original_join(self):
+        for case in CHECKPOINTS:
             _, members, identity = self.members(case)
             records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
             records.validate(members, **identity)
             result = json.loads(members["fixture-result.json"])
-            result["account_disposition"] = "removed" if case == "N07" else "quarantined"
+            result["account_disposition"] = "quarantined" if case in CANCELLATIONS else "removed"
             for name, bad in (("fixture-result.json", bridge.canonical(result)),
                               ("raw-evidence-summary.json", b"{}"), ("logs/n01.stdout", b"ok"),
                               ("negative-account-ids.tsv", b"65010\t65011\t65012\t65013\t65015\n")):
                 with self.subTest(case=case, member=name), self.assertRaises(ValueError):
                     records.validate({**members, name: bad}, **identity)
             lines = members["logs/n01.stderr"].splitlines(keepends=True)
-            joined = json.loads(lines[1])
+            joined = json.loads(lines[JOINED])
             parent = joined["parent"]
-            for field, wrong in (("phase", "setup"), ("control", "N01"), ("signal", False),
-                                 ("signal", 2 if case == "N07" else 0), ("parent", dict(parent, inode=99)),
+            for field, wrong in (("phase", "setup"), ("control", "N07" if case == "N04" else "N01"),
+                                 ("signal", False), ("signal", 0 if case in CANCELLATIONS else 2),
+                                 ("parent", dict(parent, inode=99)),
                                  ("accounts", [*joined["accounts"][:4], 0]), ("extra", False),
                                  ("slot", dict(parent, inode=101)), ("replacement", dict(parent, inode=102)),
                                  ("slot", parent), ("replacement", parent)):
-                changed = lines.copy()
-                changed[1] = bridge.canonical({**joined, field: wrong})
+                changed = replace_frame(members, JOINED, bridge.canonical({**joined, field: wrong}))
                 with self.subTest(case=case, field=field), self.assertRaises(ValueError):
-                    records.validate({**members, "logs/n01.stderr": b"".join(changed)}, **identity)
+                    records.validate(changed, **identity)
             with self.assertRaises(ValueError):
-                records.validate({**members, "logs/n01.stderr": b"".join(lines[:4] + lines[5:])}, **identity)
+                records.validate(replace_frame(members, TERMINAL, b""), **identity)
+
+    def test_only_n04_embeds_the_captured_observer_in_the_existing_shell(self):
+        source = (ROOT / "procedures/slot/observe-broker.py").read_bytes()
+        for case in bridge.CASE_SETS:
+            script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
+            self.assertEqual(case == "N04", b"N04_PEER" in script)
+            if case == "N04":
+                quoted = script.split(b"\"$(remaining)\" bash -c ", 1)[1].split(b"' -- \"$work_end\"", 1)[0] + b"'"
+                (command,) = shlex.split(quoted.decode())
+                body = command.encode()
+                subprocess.run(["bash", "-n"], input=body, check=True, timeout=5)
+                self.assertIn(b"   /usr/bin/python3.12 -I -S -B - ", body)
+                self.assertEqual(source, body.split(b"<<\\N04_PEER\n", 1)[1].split(b"N04_PEER\n", 1)[0])
+
+    def test_broker_observer_requires_matching_worker_and_immediate_eof(self):
+        observer = load_script("procedures/slot/observe-broker.py")
+        ids = (123, 65010, 65011)
+        with patch.object(observer.socket, "SO_PEERCRED", 17, create=True):
+            for peer, data in ((ids, b""), (ids, b"x"), ((124, *ids[1:]), b"")):
+                with self.subTest(peer=peer, data=data):
+                    connection = Mock(spec=["getsockopt", "recv"])
+                    connection.getsockopt.return_value = struct.pack("iII", *peer)
+                    connection.recv.return_value = data
+                    if peer == ids and not data:
+                        self.assertEqual(ids, observer.observe_connection(connection, ids))
+                        connection.getsockopt.assert_called_once_with(observer.socket.SOL_SOCKET, 17, 12)
+                        connection.recv.assert_called_once_with(1)
+                    else:
+                        with self.assertRaises(ValueError):
+                            observer.observe_connection(connection, ids)
+                    if peer != ids:
+                        connection.recv.assert_not_called()
+
+    def test_broker_observer_output_matches_readback_and_rechecks_both_names(self):
+        _, members, identity = self.members("N04")
+        observer = load_script("procedures/slot/observe-broker.py")
+        descriptor = json.loads(members["negative-descriptor.json"])
+        ids = (descriptor["worker_pid"], descriptor["worker_uid"], descriptor["worker_gid"])
+        with patch.object(observer, "os") as os_api, patch.object(observer, "socket") as sockets:
+            def observe(*inodes):
+                os_api.fstat.side_effect = [
+                    SimpleNamespace(st_uid=0, st_gid=ids[2], st_mode=stat.S_IFDIR | mode)
+                    for mode in (0o755, 0o750, 0o710, 0o710)]
+                os_api.lstat.side_effect = [
+                    SimpleNamespace(st_uid=0, st_gid=ids[2], st_mode=stat.S_IFSOCK | 0o660, st_nlink=1, st_ino=inode)
+                    for inode in inodes]
+                return observer.observe(descriptor["socket_path"], *ids)
+
+            os_api.getpid.return_value = OBSERVER_PID
+            os_api.getuid.return_value = os_api.geteuid.return_value = 0
+            listener = sockets.socket.return_value.__enter__.return_value
+            connection = MagicMock()
+            connection.getsockopt.return_value = struct.pack("iII", *ids)
+            connection.recv.return_value = b""
+            listener.accept.return_value = (connection, None)
+            observed = observe(101, 102, 101, 102)
+            listener.bind.assert_called_once_with("n04.sock")
+            self.assertEqual(os_api.lstat.call_args_list, [call("control.sock"), call("n04.sock")] * 2)
+            self.assertEqual(json.loads(members["logs/observer.stdout"]), observed)
+            records = bridge.load_records("N04", self.capture, REPOSITORY, deadline=self.deadline)
+            records.validate({**members, "logs/observer.stdout": bridge.canonical(observed)}, **identity)
+            for samples in ([101, 101], [101, 102, 103], [101, 102, 101, 103]):
+                with self.subTest(samples=samples), self.assertRaises(ValueError):
+                    observe(*samples)
+
+    def test_broker_requires_independent_peer_identity_and_no_io(self):
+        _, members, identity = self.members("N04")
+        records = bridge.load_records("N04", self.capture, REPOSITORY, deadline=self.deadline)
+        records.validate(members, **identity)
+        observer = json.loads(members["logs/observer.stdout"])
+        descriptor = json.loads(members["negative-descriptor.json"])
+        for field, wrong in (
+            ("schema", "issue779-n04-peer-v2"), ("generation", "2" * 32),
+            ("broker_pid", OBSERVER_PID + 1), ("broker_uid", 1),
+            ("peer_pid", descriptor["worker_pid"] + 1), ("peer_uid", descriptor["worker_uid"] + 1),
+            ("peer_gid", descriptor["worker_gid"] + 1), ("original_inode", 0),
+            ("replacement_inode", observer["original_inode"]), ("replacement_inode", 2**64),
+            ("request_bytes", 1), ("sent_bytes", 1), ("request_bytes", False),
+            ("eof", False), ("eof", 1), ("unexpected", 0),
+        ):
+            raw = bridge.canonical({**observer, field: wrong})
+            with self.subTest(field=field, value=wrong), self.assertRaises(ValueError):
+                records.validate({**members, "logs/observer.stdout": raw}, **identity)
+        original = members["logs/observer.stdout"]
+        for raw in (b"", original[:-1], original + b"\n", original.replace(b"\n", b"\r\n"),
+                    original + b" " * 1024, b'{"schema":1,"schema":2}\n',
+                    b'{"schema":NaN}\n', b"\xff\n", b"[]\n"):
+            with self.subTest(raw=raw[:40]), self.assertRaises(ValueError):
+                records.validate({**members, "logs/observer.stdout": raw}, **identity)
+        with self.assertRaises(ValueError):
+            records.validate({**members, "logs/observer.stderr": b"unexpected\n"}, **identity)
+
+    def test_matching_records_still_require_a_distinct_observer(self):
+        _, members, identity = self.members("N04")
+        records = bridge.load_records("N04", self.capture, REPOSITORY, deadline=self.deadline)
+        descriptor = json.loads(members["negative-descriptor.json"])
+        observer = json.loads(members["logs/observer.stdout"])
+        for pid in (descriptor["broker_pid"], descriptor["worker_pid"]):
+            changed = {**members, "logs/n01.stderr": supervisor_stderr("N04", slot_identity(broker_stderr(pid))),
+                       "logs/observer.stdout": bridge.canonical(dict(observer, broker_pid=pid))}
+            with self.subTest(pid=pid), self.assertRaises(ValueError) as caught:
+                records.validate(changed, **identity)
+            self.assertEqual("slot-broker-identity", caught.exception.category)
+
+    def test_broker_requires_exact_worker_frames_and_matching_peer(self):
+        _, members, identity = self.members("N04")
+        records = bridge.load_records("N04", self.capture, REPOSITORY, deadline=self.deadline)
+        original = worker_stderr("N04")
+        for wrong in (broker_stderr(0), broker_stderr(f"0{OBSERVER_PID}"), broker_stderr(2**31),
+                      original.replace(b"READY:N04", b"READY:N05"),
+                      original.replace(BROKER_MARKER, MARKER),
+                      original.replace(BROKER_MARKER, BROKER_MARKER * 2),
+                      original.replace(b"broker identity changed", b"control peer unavailable"),
+                      original + b"extra\n"):
+            bad = supervisor_stderr("N04", slot_identity(wrong))
+            with self.subTest(stderr=wrong), self.assertRaises(ValueError) as caught:
+                records.validate({**members, "logs/n01.stderr": bad}, **identity)
+            self.assertEqual("slot-broker-worker", caught.exception.category)
+
+        mismatch = supervisor_stderr("N04", slot_identity(broker_stderr(OBSERVER_PID + 1)))
+        with self.assertRaises(ValueError) as caught:
+            records.validate({**members, "logs/n01.stderr": mismatch}, **identity)
+        self.assertEqual("slot-broker-identity", caught.exception.category)
+
+    def test_broker_requires_original_markers_join_and_no_publication(self):
+        _, members, identity = self.members("N04")
+        records = bridge.load_records("N04", self.capture, REPOSITORY, deadline=self.deadline)
+        lines = members["logs/n01.stderr"].splitlines(keepends=True)
+        for index, replacement in ((TERMINAL, MARKER), (TERMINAL, b"ASEVDOBS:Cleanup:Io\n"),
+                                   (FAILURE, bridge.canonical({"phase": "CleanupCustody"})),
+                                   (ERROR, b"ASEVD410: failed\n")):
+            changed = replace_frame(members, index, replacement)
+            with self.subTest(frame=index), self.assertRaises(ValueError):
+                records.validate(changed, **identity)
+        for field, wrong in (("owned_process_groups_joined", False), ("trusted_enabled", True),
+                             ("native_acceptance", True), ("root_exit", False),
+                             ("schema", "issue779-slot-lifecycle-v1")):
+            result = json.loads(members["fixture-result.json"])
+            result[field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                records.validate({**members, "fixture-result.json": bridge.canonical(result)}, **identity)
+        for name in ("raw-evidence-plan.json", "raw-evidence-manifest.json",
+                     "raw-evidence-summary.json", "final-files.sha256"):
+            with self.subTest(publication=name), self.assertRaises(ValueError):
+                records.validate({**members, name: b"{}"}, **identity)
+        for field in ("server", "pumps"):
+            kernel = json.loads(lines[KERNEL])
+            kernel["joins"][field] = False
+            changed = replace_frame(members, KERNEL, bridge.canonical(kernel))
+            with self.subTest(kernel_join=field), self.assertRaises(ValueError):
+                records.validate(changed, **identity)
 
     def test_rehashed_wrong_worker_reason_delay_or_missing_close_never_qualifies(self):
         for case in LIFECYCLE:
@@ -336,11 +526,13 @@ class SlotCollisionTests(CapturedProcedures):
                                                           "slot-worker-allocation"})
 
     def test_lifecycle_shell_reaches_shared_peer_checks_only_after_terminal_verification(self):
-        for case in LIFECYCLE:
+        for case in CHECKPOINTS:
             script, members, _ = self.members(case)
             verifier = lifecycle_verifier(script, case)
             defects = {"none": None, "substituted": "slot-identity",
                        "occupied": "slot-unexpected-output" if case == "N09" else "slot-nonempty"}
+            if case == "N04":
+                defects.update(substituted="n04-peer-identity", occupied="n04-publication")
             if case in CANCELLATIONS:
                 defects["reused"] = "slot-lifecycle-nss"
             for defect, expected in defects.items():

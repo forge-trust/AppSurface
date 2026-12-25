@@ -2,6 +2,9 @@
   "None": {
     "scriptSha256": "6bea4883a8a9225dec12eb20f5522b28d53b31274f25c0092ed7e5c81c83093f"
   },
+  "N04": {
+    "scriptSha256": "4db536d59f41f46b828777e6d55677bb52c8c6cef2c4fdd6308f7201a0de43b3"
+  },
   "N05": {
     "scriptSha256": "c3452a4ea7bdefe6ec1fe44937072db7d24b405927776552a4b155a34715dfa8"
   },
