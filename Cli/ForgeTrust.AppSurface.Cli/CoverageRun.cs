@@ -4125,9 +4125,13 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     /// <summary>Finds the current capability response for the exact outer or inner resource query.</summary>
     /// <param name="framework">The requested inner framework, or null for the project itself.</param>
     /// <returns>The response for this state, or null when a separate SDK evaluation is needed.</returns>
-    internal string? FindTargetEvaluation(string? framework) => framework is null
-        ? _projectEvaluation
-        : _frameworkEvaluations.Find(item => item.Framework == framework).Json;
+    internal string? FindTargetEvaluation(string? framework)
+    {
+        if (framework is null) return _projectEvaluation;
+        foreach (var (target, json) in _frameworkEvaluations)
+            if (target == framework) return json;
+        return null;
+    }
 
     /// <summary>Records one successful capability evaluation for resource discovery.</summary>
     /// <param name="framework">The inner build's target framework, or null for the project evaluation.</param>

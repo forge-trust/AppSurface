@@ -119,19 +119,7 @@ internal static class PackedCandidateFeed
             Mode.ExtendNeutral => new FeedPlan(ReuseLibraries, [Tool, .. NeutralLibraries]),
             _ => throw new ArgumentOutOfRangeException(nameof(request)),
         };
-        ValidatePreflight(plan, feed, request.Version);
-        if (request.BuiltReleaseCommit is { } commit)
-        {
-            // Do this before packing. Setting RepositoryCommit at pack time could otherwise stamp stale binaries.
-            foreach (var package in plan.ProjectsToPack)
-            {
-                var project = PathUtils.PathUnder(request.Repository, package.ProjectPath);
-                var assembly = PathUtils.PathUnder(Path.GetDirectoryName(project)!, "bin", "Release", "net10.0", package.Id + ".dll");
-                if (!File.Exists(assembly) || FileVersionInfo.GetVersionInfo(assembly).ProductVersion?.EndsWith(
-                    "+" + commit, StringComparison.Ordinal) != true)
-                    throw new PreparationException($"Missing or stale Release build output for '{package.Id}'.");
-            }
-        }
+        ValidatePreflight(plan, feed, request);
 
         Directory.CreateDirectory(feed);
         if (plan.ToolArchive is { } suppliedArchive)
@@ -146,12 +134,13 @@ internal static class PackedCandidateFeed
         }
     }
 
-    // Keep the tool first. Only a successful CLI pack can supply the following dependency packs.
+    // For a fresh source build the CLI supplies the bundled dependency outputs.
     private static FeedPlan FreshFeed(IReadOnlyList<Package> libraries, string? toolArchive)
         => toolArchive is null ? new([Tool, .. libraries], []) : new(libraries, [], toolArchive);
 
-    private static void ValidatePreflight(FeedPlan plan, string feed, string version)
+    private static void ValidatePreflight(FeedPlan plan, string feed, Request request)
     {
+        var version = request.Version;
         foreach (var package in plan.RequiredNeutralArchives)
             if (!IsRegularArchive(PathUtils.PathUnder(feed, package.ArchiveName(version))))
                 throw new PreparationException($"Missing or nonregular neutral archive for '{package.Id}'.");
@@ -166,6 +155,19 @@ internal static class PackedCandidateFeed
         foreach (var package in plan.ProjectsToPack)
             if (Path.Exists(PathUtils.PathUnder(feed, package.ArchiveName(version))))
                 throw new PreparationException($"The feed already contains '{package.Id}'.");
+
+        if (request.BuiltReleaseCommit is { } commit)
+        {
+            // Do this before packing. Setting RepositoryCommit at pack time could otherwise stamp stale binaries.
+            foreach (var package in plan.ProjectsToPack)
+            {
+                var project = PathUtils.PathUnder(request.Repository, package.ProjectPath);
+                var assembly = PathUtils.PathUnder(Path.GetDirectoryName(project)!, "bin", "Release", "net10.0", package.Id + ".dll");
+                if (!File.Exists(assembly) || FileVersionInfo.GetVersionInfo(assembly).ProductVersion?.EndsWith(
+                    "+" + commit, StringComparison.Ordinal) != true)
+                    throw new PreparationException($"Missing or stale Release build output for '{package.Id}'.");
+            }
+        }
     }
 
     /// <summary>Runs a single project or a sequential group of already built libraries, then checks every archive.</summary>

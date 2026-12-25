@@ -1393,7 +1393,8 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(snapshot, "Fourth/Source.cs", "public class Fourth { }");
 
         var progress = new List<string>();
-        var contexts = await scratch.LoadAsync(["First/Source.cs", "Second/Source.cs", "Third/Source.cs", "Fourth/Source.cs"],
+        string[] responseFileSources = ["First/Source.cs", "Second/Source.cs"];
+        var contexts = await scratch.LoadAsync([.. responseFileSources, "Third/Source.cs", "Fourth/Source.cs"],
             reportProgress: progress.Add);
 
         foreach (var sibling in siblings)
@@ -1401,9 +1402,8 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(Enumerable.Range(1, 4).Select(index => $"captured project context {index}"),
             progress.Where(message => message.StartsWith("captured project context ", StringComparison.Ordinal)));
         Assert.Equal(["First", "Fourth", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
-        foreach (var path in new[] { "First/Source.cs", "Second/Source.cs" })
+        foreach (var context in responseFileSources.Select(path => Assert.Single(contexts, item => item.Path == path)))
         {
-            var context = Assert.Single(contexts, item => item.Path == path);
             var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(context), CancellationToken.None));
             Assert.Equal("Path.Combine", finding.Rule);
         }

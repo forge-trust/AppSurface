@@ -1,21 +1,5 @@
-using System.Diagnostics;
 using AngleSharp.Html.Parser;
-using ForgeTrust.AppSurface.Caching;
-using ForgeTrust.AppSurface.Docs.Controllers;
 using ForgeTrust.AppSurface.Docs.Models;
-using ForgeTrust.AppSurface.Docs.Services;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Abstractions;
-using Microsoft.AspNetCore.Mvc.Infrastructure;
-using Microsoft.AspNetCore.Mvc.ModelBinding;
-using Microsoft.AspNetCore.Mvc.ViewFeatures;
-using Microsoft.AspNetCore.Routing;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.FileProviders;
-using Microsoft.Extensions.Hosting;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
@@ -24,7 +8,8 @@ public sealed class AppSurfaceDocsVersionArchiveUiTests
     [Fact]
     public async Task Versions_ShouldRenderEncodedEditorialAliasRowsInApprovedDomOrder()
     {
-        using var services = CreateServiceProvider();
+        using var services = DocsViewTestHost.CreateServices(
+            nameof(AppSurfaceDocsVersionArchiveUiTests), useRepositoryContentRoot: true);
         var model = new AppSurfaceDocsVersionArchiveViewModel
         {
             Heading = "Documentation versions",
@@ -65,7 +50,7 @@ public sealed class AppSurfaceDocsVersionArchiveUiTests
             ]
         };
 
-        var html = await RenderViewAsync(services, model);
+        var html = await DocsViewTestHost.RenderAsync(services, "/Views/Docs/Versions.cshtml", model);
         var document = new HtmlParser().ParseDocument(html);
 
         Assert.Equal("Documentation versions", document.QuerySelector("h1")?.TextContent.Trim());
@@ -115,90 +100,5 @@ public sealed class AppSurfaceDocsVersionArchiveUiTests
         Assert.Empty(exactReleaseCard.QuerySelectorAll("h2"));
         Assert.Equal("Release 1.2.3", exactReleaseCard.QuerySelector("h3")?.TextContent.Trim());
         Assert.Equal("/docs/v/1.2.3", exactReleaseCard.QuerySelector("a")?.GetAttribute("href"));
-    }
-
-    private static ServiceProvider CreateServiceProvider()
-    {
-        var repoRoot = FindRepoRoot();
-        var webRoot = TestPathUtils.PathUnder(repoRoot, "Web", "ForgeTrust.AppSurface.Docs");
-        // The layout still harvests the sidebar on demand even with background startup disabled.
-        var sidebarRoot = TestPathUtils.PathUnder(AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(
-                new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
-                {
-                    ["AppSurfaceDocs:Source:RepositoryRoot"] = sidebarRoot,
-                    ["AppSurfaceDocs:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled)
-                })
-            .Build();
-
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton<DiagnosticListener>(_ => new DiagnosticListener("AppSurfaceDocsVersionArchiveUiTests"));
-        services.AddSingleton<DiagnosticSource>(provider => provider.GetRequiredService<DiagnosticListener>());
-        services.AddSingleton<IWebHostEnvironment>(new TestWebHostEnvironment(repoRoot, webRoot));
-        services.AddSingleton<IConfiguration>(_ => configuration);
-        services.AddMemoryCache();
-        services.AddSingleton<IMemo, Memo>();
-        services.AddAppSurfaceDocs();
-        services.AddSingleton(
-            AppSurfaceDocsAssetPathResolver.CreateForRootModule(typeof(AppSurfaceDocsWebModule).Assembly));
-        services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-        return services.BuildServiceProvider();
-    }
-
-    private static async Task<string> RenderViewAsync(
-        ServiceProvider services,
-        AppSurfaceDocsVersionArchiveViewModel model)
-    {
-        using var scope = services.CreateScope();
-        var scopedServices = scope.ServiceProvider;
-        var httpContext = new DefaultHttpContext
-        {
-            RequestServices = scopedServices
-        };
-        httpContext.Response.Body = new MemoryStream();
-
-        var result = new ViewResult
-        {
-            ViewName = "/Views/Docs/Versions.cshtml",
-            ViewData = new ViewDataDictionary(new EmptyModelMetadataProvider(), new ModelStateDictionary())
-            {
-                Model = model
-            }
-        };
-        var actionContext = new ActionContext(httpContext, new RouteData(), new ActionDescriptor());
-        var executor = scopedServices.GetRequiredService<IActionResultExecutor<ViewResult>>();
-        await executor.ExecuteAsync(actionContext, result);
-
-        httpContext.Response.Body.Position = 0;
-        using var reader = new StreamReader(httpContext.Response.Body);
-        return await reader.ReadToEndAsync();
-    }
-
-    private static string FindRepoRoot()
-    {
-        var directory = new DirectoryInfo(Directory.GetCurrentDirectory());
-        while (directory is not null && !File.Exists(Path.Join(directory.FullName, "AGENTS.md")))
-        {
-            directory = directory.Parent;
-        }
-
-        return directory?.FullName ?? throw new DirectoryNotFoundException("Could not locate the AppSurface repository root.");
-    }
-
-    private sealed class TestWebHostEnvironment(string contentRoot, string webRoot) : IWebHostEnvironment
-    {
-        public string ApplicationName { get; set; } = typeof(AppSurfaceDocsWebModule).Assembly.GetName().Name!;
-
-        public IFileProvider WebRootFileProvider { get; set; } = new PhysicalFileProvider(webRoot);
-
-        public string WebRootPath { get; set; } = webRoot;
-
-        public string EnvironmentName { get; set; } = Environments.Development;
-
-        public string ContentRootPath { get; set; } = contentRoot;
-
-        public IFileProvider ContentRootFileProvider { get; set; } = new PhysicalFileProvider(contentRoot);
     }
 }

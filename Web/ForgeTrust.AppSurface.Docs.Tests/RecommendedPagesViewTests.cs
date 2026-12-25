@@ -1,23 +1,9 @@
 using System.Diagnostics;
 using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
-using ForgeTrust.AppSurface.Caching;
-using ForgeTrust.AppSurface.Docs.Controllers;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
-using ForgeTrust.AppSurface.Docs.ViewComponents;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Abstractions;
-using Microsoft.AspNetCore.Mvc.Infrastructure;
-using Microsoft.AspNetCore.Mvc.ModelBinding;
-using Microsoft.AspNetCore.Mvc.ViewFeatures;
-using Microsoft.AspNetCore.Routing;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.FileProviders;
-using Microsoft.Extensions.Hosting;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
@@ -340,65 +326,11 @@ public sealed class RecommendedPagesViewTests
         };
     }
 
-    private static ServiceProvider CreateServiceProvider()
-    {
-        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var webRoot = TestPathUtils.PathUnder(repoRoot, "Web", "ForgeTrust.AppSurface.Docs");
-        // The layout still harvests the sidebar on demand even with background startup disabled.
-        var sidebarRoot = TestPathUtils.PathUnder(AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(
-                new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
-                {
-                    ["AppSurfaceDocs:Source:RepositoryRoot"] = sidebarRoot,
-                    ["AppSurfaceDocs:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled)
-                })
-            .Build();
+    private static ServiceProvider CreateServiceProvider() =>
+        DocsViewTestHost.CreateServices(nameof(RecommendedPagesViewTests), useRepositoryContentRoot: false);
 
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton<DiagnosticListener>(_ => new DiagnosticListener(nameof(RecommendedPagesViewTests)));
-        services.AddSingleton<DiagnosticSource>(provider => provider.GetRequiredService<DiagnosticListener>());
-        services.AddSingleton<IWebHostEnvironment>(_ => new TestWebHostEnvironment(webRoot));
-        services.AddSingleton<IConfiguration>(_ => configuration);
-        services.AddMemoryCache();
-        services.AddSingleton<IMemo, Memo>();
-        services.AddAppSurfaceDocs();
-        services.AddSingleton(
-            AppSurfaceDocsAssetPathResolver.CreateForRootModule(typeof(AppSurfaceDocsWebModule).Assembly));
-        services.AddControllersWithViews().AddApplicationPart(typeof(DocsController).Assembly);
-
-        return services.BuildServiceProvider();
-    }
-
-    private static async Task<string> RenderDetailsViewAsync(ServiceProvider services, DocDetailsViewModel model)
-    {
-        using var scope = services.CreateScope();
-        var scopedServices = scope.ServiceProvider;
-        var httpContext = new DefaultHttpContext
-        {
-            RequestServices = scopedServices
-        };
-        httpContext.Response.Body = new MemoryStream();
-
-        var viewData = new ViewDataDictionary(new EmptyModelMetadataProvider(), new ModelStateDictionary())
-        {
-            Model = model
-        };
-        var viewResult = new ViewResult
-        {
-            ViewName = DetailsViewPath,
-            ViewData = viewData
-        };
-        var executor = scopedServices.GetRequiredService<IActionResultExecutor<ViewResult>>();
-        var actionContext = new ActionContext(httpContext, new RouteData(), new ActionDescriptor());
-
-        await executor.ExecuteAsync(actionContext, viewResult);
-
-        httpContext.Response.Body.Position = 0;
-        using var reader = new StreamReader(httpContext.Response.Body);
-        return await reader.ReadToEndAsync();
-    }
+    private static Task<string> RenderDetailsViewAsync(ServiceProvider services, DocDetailsViewModel model) =>
+        DocsViewTestHost.RenderAsync(services, DetailsViewPath, model);
 
     private sealed class DiagnosticCompletionObserver : IObserver<KeyValuePair<string, object?>>
     {
@@ -409,26 +341,5 @@ public sealed class RecommendedPagesViewTests
         public void OnError(Exception error) { }
 
         public void OnNext(KeyValuePair<string, object?> value) { }
-    }
-
-    private sealed class TestWebHostEnvironment(string contentRootPath) : IWebHostEnvironment, IDisposable
-    {
-        public string ApplicationName { get; set; } = typeof(DocsController).Assembly.GetName().Name ?? "DocsTests";
-
-        public IFileProvider ContentRootFileProvider { get; set; } = new PhysicalFileProvider(contentRootPath);
-
-        public string ContentRootPath { get; set; } = contentRootPath;
-
-        public string EnvironmentName { get; set; } = Environments.Development;
-
-        public IFileProvider WebRootFileProvider { get; set; } = new PhysicalFileProvider(contentRootPath);
-
-        public string WebRootPath { get; set; } = contentRootPath;
-
-        public void Dispose()
-        {
-            (ContentRootFileProvider as IDisposable)?.Dispose();
-            (WebRootFileProvider as IDisposable)?.Dispose();
-        }
     }
 }
