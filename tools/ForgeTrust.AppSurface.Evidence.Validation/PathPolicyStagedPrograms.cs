@@ -69,7 +69,8 @@ internal static class PathPolicyStagedPrograms
     }
 
     /// <summary>
-    /// Adds the known staged program sources for one snapshot to the explicit fixture mappings.
+    /// Registers all explicit source-to-project mappings for one snapshot. Fixtures declared by
+    /// MSBuild are handled separately by <see cref="PathPolicyFixturePlan"/>.
     /// </summary>
     /// <param name="snapshotRoot">The absolute root of the head or merge-base snapshot.</param>
     /// <param name="fixtures">The source-to-project map. Existing entries must have distinct source paths.</param>
@@ -78,6 +79,19 @@ internal static class PathPolicyStagedPrograms
     internal static void AddMappings(string snapshotRoot, Dictionary<string, string> fixtures)
     {
         ArgumentNullException.ThrowIfNull(fixtures);
+
+        // The packed host uses the validator's references. Its child tests need the Aspire test project.
+        Add(["tools", "ForgeTrust.AppSurface.Evidence.Validation", "ForgeTrust.AppSurface.Evidence.Validation.csproj"],
+            "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-host/Program.cs");
+        Add(["Aspire", "ForgeTrust.AppSurface.Aspire.Tests", "ForgeTrust.AppSurface.Aspire.Tests.csproj"],
+            "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-cli/OwnedChildTests.cs");
+
+        Add(["Web", "ForgeTrust.AppSurface.Docs.Tests", "ForgeTrust.AppSurface.Docs.Tests.csproj"],
+            "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/ApiFixtures.cs",
+            "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/ChildFixtures.cs");
+        Add(["Web", "ForgeTrust.RazorWire.IntegrationTests", "ForgeTrust.RazorWire.IntegrationTests.csproj"],
+            "Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi/ApiFixtures.cs",
+            "Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi/ChildFixtures.cs");
 
         // The adopter uses the linked TypedWorkDefinitionProof in the Durable test project.
         Add(["Durable", "ForgeTrust.AppSurface.Durable.Tests", "ForgeTrust.AppSurface.Durable.Tests.csproj"],

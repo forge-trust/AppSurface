@@ -16,7 +16,7 @@ public sealed class PathPolicyStagedProgramsTests
         PathPolicyStagedPrograms.AddMappings(root, mappings);
 
         Assert.Equal("existing-project", mappings[existingSource]);
-        Assert.Equal(39, mappings.Count);
+        Assert.Equal(44 + 1, mappings.Count); // Explicit fixtures plus the existing entry.
         Assert.Equal(
             TestPathUtils.PathUnder(root, "Durable", "ForgeTrust.AppSurface.Durable.Tests", "ForgeTrust.AppSurface.Durable.Tests.csproj"),
             mappings[TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Adopter", "Program.cs")]);
@@ -27,6 +27,23 @@ public sealed class PathPolicyStagedProgramsTests
         Assert.DoesNotContain(TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Adopter", "NewProgram.cs"), mappings.Keys);
         Assert.DoesNotContain(TestPathUtils.PathUnder(root, "tests", "config-package-consumer", "NewProof.cs"), mappings.Keys);
         Assert.DoesNotContain(TestPathUtils.PathUnder(root, "Durable", "packed-consumers", "Negative", "unknown", "Positive.cs"), mappings.Keys);
+    }
+
+    [Fact]
+    public void AddMappings_AssignsPackedHostAndChildTestsToTheirRespectiveProjects()
+    {
+        var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+        var validation = TestPathUtils.PathUnder(root, "tools", "ForgeTrust.AppSurface.Evidence.Validation");
+        var mappings = new Dictionary<string, string>();
+
+        PathPolicyStagedPrograms.AddMappings(root, mappings);
+
+        Assert.Equal(
+            TestPathUtils.PathUnder(validation, "ForgeTrust.AppSurface.Evidence.Validation.csproj"),
+            mappings[TestPathUtils.PathUnder(validation, "fixtures", "packed-host", "Program.cs")]);
+        Assert.Equal(
+            TestPathUtils.PathUnder(root, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests", "ForgeTrust.AppSurface.Aspire.Tests.csproj"),
+            mappings[TestPathUtils.PathUnder(validation, "fixtures", "packed-cli", "OwnedChildTests.cs")]);
     }
 
     [Theory]

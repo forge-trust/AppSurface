@@ -171,7 +171,8 @@ internal static partial class PathPolicyCompilation
                 scriptSelections.Add(scriptPath);
         }
 
-        var fixtures = ExplicitFixtureMappings(snapshotRoot);
+        var fixtures = new Dictionary<string, string>(PathComparer);
+        PathPolicyStagedPrograms.AddMappings(snapshotRoot, fixtures);
         var fixturePlan = new PathPolicyFixturePlan(snapshotRoot, fixtures, requestedByFullPath.ContainsKey,
             graph.Projects, expandedProjectPaths);
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
@@ -568,36 +569,6 @@ internal static partial class PathPolicyCompilation
             else if (isExpanded && snapshotSources.Contains(path))
                 yield return (path, RelativePath(snapshotRoot, path));
         }
-    }
-
-    private static IReadOnlyDictionary<string, string> ExplicitFixtureMappings(string snapshotRoot)
-    {
-        var validationProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation",
-            "ForgeTrust.AppSurface.Evidence.Validation.csproj");
-        var aspireTestsProject = PathUtils.PathUnder(snapshotRoot, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests",
-            "ForgeTrust.AppSurface.Aspire.Tests.csproj");
-        var docsTestsProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests",
-            "ForgeTrust.AppSurface.Docs.Tests.csproj");
-        var razorIntegrationProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests",
-            "ForgeTrust.RazorWire.IntegrationTests.csproj");
-
-        var fixtures = new Dictionary<string, string>(PathComparer)
-        {
-            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-host", "Program.cs")]
-                = validationProject,
-            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-cli", "OwnedChildTests.cs")]
-                = aspireTestsProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "Issue164CSharpApi", "ApiFixtures.cs")]
-                = docsTestsProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "Issue164CSharpApi", "ChildFixtures.cs")]
-                = docsTestsProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests", "TestData", "Issue164CSharpApi", "ApiFixtures.cs")]
-                = razorIntegrationProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests", "TestData", "Issue164CSharpApi", "ChildFixtures.cs")]
-                = razorIntegrationProject,
-        };
-        PathPolicyStagedPrograms.AddMappings(snapshotRoot, fixtures);
-        return fixtures;
     }
 
     private static async Task AddExplicitFixtureContextsAsync(CompilerWorkspace workspace, PathPolicyFixturePlan plan,
