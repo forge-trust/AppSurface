@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 import fcntl
+import hashlib
 from http.client import HTTPException
 import importlib.util
 import json
@@ -153,6 +154,7 @@ class HostRun:
     preclean_acceptance: Optional[PrecleanAcceptance] = None
     stopped_observation: Optional[dict] = None
     seed_receipt: Optional[JsonReceiptSnapshot] = field(default=None, init=False)
+    managed_sha256: Optional[str] = field(default=None, init=False)
     browser_run: Optional[dict] = field(default=None, init=False)
     stop_stage: Optional[str] = field(default=None, init=False)
     _stop_started_at: Optional[float] = field(default=None, init=False)
@@ -180,6 +182,8 @@ class HostRun:
         fields = {'exit': exit_code, 'result': result, 'preclean': self.stopped_observation}
         if self.seed_receipt is not None:
             fields['seedReceiptSha256'] = self.seed_receipt.sha256
+        if self.managed_sha256 is not None:
+            fields['managedSha256'] = self.managed_sha256
         if self.browser_run is not None:
             fields['browserHarness'] = self.browser_run
         return fields
@@ -334,10 +338,13 @@ def run_browser(browser_root: Path, case: Path, evidence: Path, browser_input: d
     return observation
 
 
-def read_passing_browser_receipt(path: Path, *, cold: bool, tunnel: bool) -> Optional[dict]:
+def read_passing_browser_receipt(path: Path, *, cold: bool, tunnel: bool, harness=None) -> Optional[dict]:
     """Read a copied schema-1 receipt and qualify the fields used by this replay mode."""
     try:
-        receipt = json.loads(path.read_bytes())
+        snapshot = read_json_receipt(path)
+        receipt = snapshot.value
+        if harness is not None:
+            harness['receiptSha256'] = snapshot.sha256
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(receipt, dict):
@@ -641,7 +648,10 @@ def observe_stopped_owner(
                 owner_fence_established=marker.get('OwnerFenceEstablished'), volume_name=volume_name,
                 volume_mountpoint=volume_mountpoint, check=check,
             )
-        stopped.append({'role': role, 'id': observed_id, 'pid': 0})
+        record = {'role': role, 'id': observed_id, 'pid': 0}
+        if 'Image' in item:
+            record['imageId'] = item['Image']
+        stopped.append(record)
     owner_census = stopped_command(
         'ps', '-aq', '--no-trunc', '--filter', 'label=appsurface.run=' + owner_id,
     ).stdout.split()
@@ -662,7 +672,7 @@ def check_google_broker(brokers: dict, check: Callable[[str, bool], None], *, ph
           and isinstance(google.get('config'), dict) and google['config'].get('clientId') == 'synthetic-proof-client')
     config = google['config']
     issuer = config.get('googleIssuerState')
-    if issuer not in ('omitted', 'canonical'):
+    if issuer not in ('omitted', 'canonical') or google.get('directIssuerState') != issuer:
         issuer = 'invalid'
     check(f'google-issuer-{phase}-{issuer}', issuer != 'invalid')
     overrides = config.get('managedEndpointOverridesSet')
@@ -687,14 +697,17 @@ def assert_acceptance_declaration(
     if not identity.public_client:
         origins.add('https://app-dev.getskoolit.com')
     check('fixture-mode-and-ids', baseline['realm']['realm'] == identity.realm and client['clientId'] == identity.client_id
-          and client['publicClient'] == identity.public_client)
+          and client['publicClient'] is identity.public_client)
     if expectation.tunnel_proof:
         check('theme-selected-by-real-keycloak', baseline['realm']['loginTheme'] == 'acceptance')
-    check('exact-callback-origin-logout', set(client['redirectUris']) == {origin + identity.callback_path for origin in origins}
-          and set(client['logout'].split('##')) == {origin + identity.signed_out_callback_path for origin in origins}
-          and set(client['webOrigins']) == origins)
+    check('exact-callback-origin-logout',
+          sorted(client['redirectUris']) == sorted(origin + identity.callback_path for origin in origins)
+          and sorted(client['logout'].split('##')) == sorted(
+              origin + identity.signed_out_callback_path for origin in origins)
+          and sorted(client['webOrigins']) == sorted(origins))
     check('no-alternate-client-grants', client['standardFlowEnabled'] is True
-          and not any(client[key] for key in ('implicitFlowEnabled', 'directAccessGrantsEnabled', 'serviceAccountsEnabled')))
+          and all(client[key] is False
+                  for key in ('implicitFlowEnabled', 'directAccessGrantsEnabled', 'serviceAccountsEnabled')))
     if not identity.public_client:
         subject = baseline['mappers']['skoolit app user id']
         provider = baseline['mappers']['skoolit identity provider alias']
@@ -724,19 +737,22 @@ def verify_post_seed_readback(
     """Validate the independent observation and bind its evidence to the same seed receipt used by the browser."""
     managed_state = observed.copy()
     seed = managed_state.pop('seed') if acceptance_realm is not None else None
-    if seed is not None:
+    if acceptance_realm is not None:
         check('independent-seeded-subject-readback',
-              seed['id'] == receipt.value['expectedSubject'] and seed['username'] == 'seeded-user' and seed['enabled'])
+              isinstance(seed, dict) and isinstance(seed['id'], str) and bool(seed['id'].strip())
+              and seed['id'] == receipt.value['expectedSubject'] and seed['username'] == 'seeded-user'
+              and seed['enabled'] is True)
         if acceptance_realm == 'skoolit':
             check('independent-skoolit-subject-schema-readback',
-                  seed['applicationAttribute'] == [receipt.value['expectedAppSubject']]
+                  receipt.value['expectedAppSubject'] == 'skoolit-proof-app-user'
+                  and seed['applicationAttribute'] == [receipt.value['expectedAppSubject']]
                   and seed['applicationAttributeMultivalued'] is False
                   and seed['applicationAttributePermissions'] == {'view': ['admin'], 'edit': ['admin']})
     if scenario == 'skoolit-google' or scenario in POST_SEED_CASES:
         check_google_broker(managed_state['brokers'], check, phase='after')
     expected = readback.expected_after(baseline, scenario)
     check('single-declared-change' if drift else 'managed-state-unchanged',
-          managed_state == expected and (managed_state != baseline) == drift)
+          readback.same_state(managed_state, expected) and (not readback.same_state(managed_state, baseline)) == drift)
     return {'before': baseline, 'after': managed_state, 'seed': seed,
             'seedCode': receipt.value['code'], 'seedReceiptSha256': receipt.sha256}
 
@@ -885,9 +901,14 @@ def observe_startup(
                 baseline, worker_seconds, first_identity = observe_worker(
                     host_run, registration, data, timing, first_identity,
                 )
+                check('seed-and-web-withheld-through-worker-read',
+                      not any((case / name).exists() for name in ('lifecycle-required-seed-intent.json',
+                              'lifecycle-seeds-completed.json', 'lifecycle-real-web-intent.json')))
                 publish_checkpoint_release(case / 'worker-completed.release', 'unchanged')
             if not post_seed_verified and (case / 'lifecycle-seeds-completed.json').exists():
+                check('observed-worker-before-seed-completion', baseline is not None)
                 observe_seeds(host_run, data, baseline, drift=drift, timing=timing, launch_time=launch_time)
+                check('web-withheld-through-seed-read', not (case / 'lifecycle-real-web-intent.json').exists())
                 if drift:
                     rejection_started = time.monotonic()
                 publish_checkpoint_release(case / 'seeds-completed.release', 'drift' if drift else 'unchanged')
@@ -1062,7 +1083,7 @@ class NormalReplay:
     def read_state(self, inputs, data, *, seed=False):
         return readback.observe(inputs['KeycloakPort'], data/'public/server.crt', self.fixture_secrets['admin'],
                                 realm_name=self.identity.realm, client_id=self.identity.client_id, seed=seed,
-                                legacy_users=self.legacy)
+                                legacy_users=self.legacy, managed=True)
 
     def observe_worker_checkpoint(self, host_run, registration, data, timing, first_identity):
         """Qualify the worker and return the baseline, reconciliation duration, and first realm/client identity."""
@@ -1129,6 +1150,12 @@ class NormalReplay:
         host_run.seed_receipt = seed_receipt
         self.check('real-seed-completed',
               seed_receipt.value['code'] == ('FixtureDriftWritten' if drift else 'Seeded'))
+        if self.acceptance:
+            issuer = ('https://auth-dev.getskoolit.com' if host_run.expectation.tunnel_proof
+                      else f"https://localhost:{host_run.inputs['KeycloakPort']}")
+            readback.require_seed_identity(seed_receipt.value, owner=data.name, realm=self.identity.realm,
+                                           client_id=self.identity.client_id,
+                                           issuer=issuer + '/realms/' + self.identity.realm)
         timing['seedCompleted'] = time.monotonic() - launch_time
         observed = self.read_state(host_run.inputs, data, seed=self.acceptance is not None)
         projection = json.dumps(verify_post_seed_readback(
@@ -1137,7 +1164,9 @@ class NormalReplay:
         ), indent=2)
         self.check('secret-free-readback', not any(value in projection for value in self.fixture_secrets.values()))
         name = scenario + '-managed-readback.json' if self.acceptance else 'managed-readback.json'
-        (self.options.evidence / name).write_text(projection + '\n')
+        contents = (projection + '\n').encode()
+        publish_bytes_exclusive(self.options.evidence / name, contents)
+        host_run.managed_sha256 = hashlib.sha256(contents).hexdigest()
 
     def theme_container(self, host_run, registration):
         inputs = host_run.inputs
@@ -1177,7 +1206,8 @@ class NormalReplay:
         self.check('browser-within-watchdog', not browser['timedOut'])
         self.check('browser-exited-successfully', browser['exit'] == 0)
         self.check('browser-artifacts-copied', browser['artifactsCopied'])
-        receipt = read_passing_browser_receipt(browser_evidence / 'receipt.json', cold=self.cold_login, tunnel=tunnel)
+        receipt = read_passing_browser_receipt(browser_evidence / 'receipt.json', cold=self.cold_login, tunnel=tunnel,
+                                               harness=browser)
         self.check('real-oidc-browser:' + scenario, receipt is not None)
         timing['loginLogoutVerified'] = time.monotonic() - launch_time
         if self.cold_login:

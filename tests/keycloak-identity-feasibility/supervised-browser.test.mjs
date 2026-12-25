@@ -116,7 +116,9 @@ for (const [name, fields, accepted] of inputCases) {
 for (const [name, override, linked, accepted] of [
     ['explicit edit for the staged stylesheet', {}, false, true],
     ['unknown brand', { Brand: 'other' }, false, false],
+    ['harbor brand is allowlisted', { Brand: 'harbor' }, false, true],
     ['ambiguous brand', { Brand: 'orchard', brand: 'orchard' }, false, false],
+    ['ambiguous harbor brand', { Brand: 'harbor', brand: 'harbor' }, false, false],
     ['missing edited marker', { EditedMarker: undefined }, false, false],
     ['matching markers', { EditedMarker: 'before-edit' }, false, false],
     ['marker with comment delimiters', { EditedMarker: 'after*/body' }, false, false],
@@ -586,16 +588,19 @@ module.exports.chromium = {
                         if (selector === 'link[rel=stylesheet]') return {
                             evaluateAll: async fn => fn([{ href: new URL(config.Authority).origin + '/css/acceptance.css' }])
                         };
-                        if (selector === '.orchard-footer a:visible') return {
+                        if (selector === process.env.FIXTURE_LINK_SELECTOR) return {
                             evaluateAll: async fn => fn(JSON.parse(process.env.FIXTURE_LINKS))
                         };
                         return {
                             async waitFor() {},
                             async isVisible() { return true; },
                             async getAttribute() { return protocol + '/auth'; },
-                            async fill() {},
+                            async fill() {
+                                if (process.env.FIXTURE_TRACE_CREDENTIALS) process.stderr.write('credential-input\n');
+                            },
                             async click() {
                                 if (selector !== '#kc-login') throw new Error('unexpected fixture click');
+                                if (process.env.FIXTURE_TRACE_CREDENTIALS) process.stderr.write('credential-submit\n');
                                 authenticated = true;
                                 navigate(web + '/signin-oidc?code=fixture-code&state=fixture-state');
                             }
@@ -825,41 +830,56 @@ for (const secondAuthorization of ['missing', 'background', 'navigation']) {
 // protects: exact rendered public links and the no-navigation rule before live CSS edits or credential entry.
 // fails_when: a missing or changed link passes, the stylesheet changes on rejection, or a URL leaks into evidence.
 // no_claim: this is a synthetic browser and proxy, not a real Keycloak token or provider exchange.
-for (const variation of ['approved', 'missing', 'changed', 'stale-css']) {
-    test(`Orchard rendered links: ${variation}`, { timeout: 15_000 }, async t => {
-        const port = await startRouteTarget(t);
-        const fixture = await prepareDriver(t, routedLoginFlow, {
-            WebBaseAddress: `http://localhost:${port}/`, Authority: `https://localhost:${port}/realms/sample`
+for (const [brand, selector, legal, support] of [
+    ['orchard', '.orchard-footer a:visible', 'https://orchard.example', 'https://help.orchard.example'],
+    ['harbor', '.harbor-links a:visible', 'https://legal.harbor.example', 'https://desk.harbor.example']
+]) {
+    for (const variation of ['approved', 'missing', 'extra', 'changed-label', 'changed', 'stale-css']) {
+        test(`${brand} rendered links: ${variation}`, { timeout: 15_000 }, async t => {
+            const port = await startRouteTarget(t);
+            const fixture = await prepareDriver(t, routedLoginFlow, {
+                WebBaseAddress: `http://localhost:${port}/`, Authority: `https://localhost:${port}/realms/sample`
+            });
+            const originalCss = '/* before-edit */\n';
+            const cssPath = await writeThemeFixture(fixture, originalCss, brand);
+            const links = [
+                { textContent: 'Privacy', href: legal + '/privacy/' },
+                { textContent: 'Terms', href: legal + '/terms/' },
+                { textContent: 'Support', href: support + '/support/' }
+            ];
+            if (variation === 'missing') links.pop();
+            if (variation === 'extra') links.push({ textContent: 'Contact', href: support + '/contact/' });
+            if (variation === 'changed-label') links[0].textContent = 'Legal';
+            if (variation === 'changed') links[1].href += '?sensitive';
+            const child = spawn(process.execPath, fixture.args, {
+                env: {
+                    ...process.env, FIXTURE_SECOND_AUTHORIZATION: 'navigation', FIXTURE_LINKS: JSON.stringify(links),
+                    FIXTURE_TRACE_CREDENTIALS: 'true', FIXTURE_LINK_SELECTOR: selector,
+                    FIXTURE_STALE_STYLESHEET: variation === 'stale-css' ? 'true' : ''
+                },
+                signal: AbortSignal.timeout(10_000), stdio: ['ignore', 'ignore', 'pipe']
+            });
+            let trace = '';
+            child.stderr.setEncoding('utf8').on('data', chunk => { trace += chunk; });
+            const [code, signal] = await once(child, 'close');
+            const text = await readFile(fixture.receipt, 'utf8');
+            const approved = variation === 'approved';
+            assert.equal(signal, null);
+            assert.equal(code, approved ? 0 : 1, text);
+            assert.equal(trace.includes('credential-input'), approved);
+            assert.equal(trace.includes('credential-submit'), approved);
+            assert.ok(!text.includes('sensitive'));
+            assert.ok(!text.includes(legal) && !text.includes(support));
+            const receipt = JSON.parse(text);
+            assert.equal(receipt.stage, approved ? 'post-logout-login-challenge' : 'live-theme-edit');
+            assert.equal(receipt.safeNavigation.some(item => item.origin === legal || item.origin === support), false);
+            const linksValid = approved || variation === 'stale-css';
+            assert.deepEqual(receipt.assertions.filter(entry => entry.name === brand + '-rendered-public-links')
+                .map(entry => entry.passed), [linksValid]);
+            assert.deepEqual(receipt.assertions.filter(entry => entry.name === 'theme-edited-stylesheet-served-live-without-restart')
+                .map(entry => entry.passed), linksValid ? [approved] : []);
+            assert.equal(await readFile(cssPath, 'utf8'), linksValid ? '/* after-edit */\n' : originalCss);
+            assert.equal(receipt.resourcesClosed, true);
         });
-        const originalCss = '/* before-edit */\n';
-        const cssPath = await writeThemeFixture(fixture, originalCss, 'orchard');
-        const links = [
-            { textContent: 'Privacy', href: 'https://orchard.example/privacy/' },
-            { textContent: 'Terms', href: 'https://orchard.example/terms/' },
-            { textContent: 'Support', href: 'https://help.orchard.example/support/' }
-        ];
-        if (variation === 'missing') links.pop();
-        if (variation === 'changed') links[1].href += '?sensitive';
-        const child = spawn(process.execPath, fixture.args, {
-            env: {
-                ...process.env, FIXTURE_SECOND_AUTHORIZATION: 'navigation', FIXTURE_LINKS: JSON.stringify(links),
-                FIXTURE_STALE_STYLESHEET: variation === 'stale-css' ? 'true' : ''
-            },
-            signal: AbortSignal.timeout(10_000), stdio: 'ignore'
-        });
-        const [code, signal] = await once(child, 'close');
-        const text = await readFile(fixture.receipt, 'utf8');
-        const approved = variation === 'approved';
-        assert.equal(signal, null);
-        assert.equal(code, approved ? 0 : 1, text);
-        assert.ok(!text.includes('sensitive'));
-        const receipt = JSON.parse(text);
-        const linksValid = approved || variation === 'stale-css';
-        assert.deepEqual(receipt.assertions.filter(entry => entry.name === 'orchard-rendered-public-links')
-            .map(entry => entry.passed), [linksValid]);
-        assert.deepEqual(receipt.assertions.filter(entry => entry.name === 'theme-edited-stylesheet-served-live-without-restart')
-            .map(entry => entry.passed), linksValid ? [approved] : []);
-        assert.equal(await readFile(cssPath, 'utf8'), linksValid ? '/* after-edit */\n' : originalCss);
-        assert.equal(receipt.resourcesClosed, true);
-    });
+    }
 }

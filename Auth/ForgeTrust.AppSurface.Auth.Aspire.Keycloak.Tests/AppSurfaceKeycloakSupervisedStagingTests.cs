@@ -46,6 +46,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
     [SupportedOSPlatform("macos")]
     [InlineData("seed-missing", "ASKEYC028", 0, 0)]
     [InlineData("web-missing", "ASKEYC028", 0, 0)]
+    [InlineData("undeclared-postgres", "ASKEYC028", 0, 0)]
     [InlineData("foreign-executable", "ASKEYC028", 0, 0)]
     [InlineData("public-input-collision", "ASKEYC028", 0, 0)]
     [InlineData("image-missing", "ASKEYC028", 1, 0)]
@@ -56,6 +57,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
     [InlineData("existing-owner", "ASKEYC029", 1, 0)]
     [InlineData("already-attached", "ASKEYC034", 1, 2)]
     [InlineData("create-vanished", "ASKEYC034", 1, 3)]
+    [InlineData("create-collision", "ASKEYC034", 1, 3)]
     public async Task StartupRefusesInvalidGraphOrUnownedVolumeBeforeResolvingInputs(
         string scenario, string expectedCode, int expectedDaemonReads, int expectedVolumeLists)
     {
@@ -63,7 +65,8 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
         const string volumeName = "fixture-existing-data";
         const string dataTarget = "/opt/keycloak/data";
         var leaseOwner = "{\"owner\":\"prior-verified-fixture\"}"u8.ToArray();
-        var reservationRetained = scenario is "already-attached" or "create-vanished";
+        var createAttempt = scenario is "create-vanished" or "create-collision";
+        var reservationRetained = scenario == "already-attached" || createAttempt;
         var root = TestPathUtils.PathUnder("/private/tmp", "issue888-prestart-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         try
@@ -86,10 +89,11 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                     ["image", "inspect", var image] when image == AppSurfaceKeycloakSupervisedOptions.TaggedQualifiedKeycloakImage => "[{\"Id\":\"fixture-keycloak-image\"}]",
                     ["image", "inspect", var image] when image == supervised.RuntimeImage => "[{\"Id\":\"fixture-runtime-image\"}]",
                     ["volume", "ls", ..] => (++volumeLists == 1 && scenario == "legacy-volume-vanished") || scenario == "already-attached"
+                        || scenario == "create-collision" && volumeLists > 1
                         ? volumeName : "",
                     ["volume", "inspect", volumeName] => SyntheticDockerVolumeInspection.Serialize(
                         volumeName, "/fixture/volumes/fixture-existing-data/_data"),
-                    ["volume", "create", volumeName] when scenario == "create-vanished" => volumeName,
+                    ["volume", "create", "--label", _, volumeName] when createAttempt => volumeName,
                     ["ps", ..] when scenario == "already-attached" => new string('a', 64),
                     _ => throw new InvalidOperationException("Unexpected Docker operation during startup refusal.")
                 });
@@ -130,6 +134,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
                 resource.Resource.WithVolume(volumeName, dataTarget);
                 resource.Resource.WithVolume("another-fixture-volume", dataTarget);
             }
+            if (scenario == "undeclared-postgres") builder.AddContainer("app-postgres", "postgres", "16.16");
             if (scenario == "foreign-executable") builder.AddExecutable("foreign", "/usr/bin/false", root);
             var run = Assert.IsType<AppSurfaceKeycloakSupervisedRun>(resource.SupervisedRun);
             if (scenario == "image-missing")
@@ -164,9 +169,9 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
             Assert.Equal(expectedVolumeLists, volumeLists);
             Assert.All(calls, call => Assert.True(call is ["info", ..] or ["image", "inspect", ..] or ["volume", "ls" or "inspect", ..]
                 || scenario == "already-attached" && call is ["ps", ..]
-                || scenario == "create-vanished" && call is ["volume", "create", volumeName]));
+                || createAttempt && call is ["volume", "create", "--label", _, volumeName]));
             Assert.Equal(scenario == "already-attached" ? 1 : 0, calls.Count(call => call[0] == "ps"));
-            Assert.Equal(scenario == "create-vanished" ? 1 : 0, calls.Count(call => call is ["volume", "create", ..]));
+            Assert.Equal(createAttempt ? 1 : 0, calls.Count(call => call is ["volume", "create", ..]));
             if (scenario == "existing-owner")
             {
                 using var prior = SupervisedVolumeLease.Acquire(leaseRoot, daemonId, volumeName);

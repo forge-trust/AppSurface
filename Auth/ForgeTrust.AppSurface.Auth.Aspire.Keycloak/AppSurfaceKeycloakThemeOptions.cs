@@ -13,7 +13,10 @@ namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 /// </remarks>
 public sealed class AppSurfaceKeycloakThemeOptions
 {
-    private static readonly Regex ThemeNamePattern = new("^[a-z][a-z0-9-]{2,62}$", RegexOptions.CultureInvariant);
+    private static readonly Regex ThemeNamePattern = new(@"\A[a-z][a-z0-9-]{2,62}\z", RegexOptions.CultureInvariant);
+
+    /// <summary>Checks the canonical name shared by reviewed image destinations and mounted themes.</summary>
+    internal static bool IsValidThemeName(string? name) => name is not null && ThemeNamePattern.IsMatch(name);
 
     /// <summary>
     /// Creates a login-theme configuration.
@@ -122,7 +125,7 @@ public sealed class AppSurfaceKeycloakThemeOptions
         string sourceBaseDirectory,
         AppSurfaceKeycloakSupervisedOptions? supervisedExecution)
     {
-        if (!ThemeNamePattern.IsMatch(Name))
+        if (!IsValidThemeName(Name))
         {
             throw Invalid(nameof(Name), "name must match ^[a-z][a-z0-9-]{2,62}$ and is never normalized silently.");
         }
@@ -162,10 +165,11 @@ public sealed class AppSurfaceKeycloakThemeOptions
         }
 
         var sourceDirectory = ResolveDirectory(SourceDirectory, sourceBaseDirectory, nameof(SourceDirectory));
-        var manifest = AppSurfaceKeycloakThemeManifest.Create(Name, sourceDirectory);
+        var branded = supervisedExecution?.BrandedImage;
+        var manifest = AppSurfaceKeycloakThemeManifest.Create(Name, sourceDirectory, branded?.IncludesAssetCatalog == true);
         var developmentOnlyResourcePaths = ValidateRequirements(manifest, sourceDirectory);
         var baseline = ValidateTemplateBaseline(manifest, sourceBaseDirectory);
-        supervisedExecution?.BrandedImage?.ValidateTheme(BaseImage, manifest, baseline);
+        branded?.ValidateTheme(BaseImage, manifest, baseline);
         return new AppSurfaceKeycloakThemeRegistrationState(
             sourceDirectory,
             manifest,

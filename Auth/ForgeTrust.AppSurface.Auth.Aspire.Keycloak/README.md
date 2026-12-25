@@ -78,7 +78,7 @@ The direct generator raises `ASKEYC001` for these declarations before producing 
 
 ## Supervised identity-readiness candidate
 
-The [mixed PostgreSQL fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/mixed-resource/README.md) tests a private composition experiment. The public supervised graph still rejects extra host workloads.
+For a local confidential client with application data, use [WithPostgres](../../docs/supervised-keycloak-execution.md#compose-a-postgresql-application) once to declare migration, identity seed, subject mapping and web. The [compiled AppHost](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/mixed-resource/host/Program.cs) uses an explicit application database and a dedicated PostgreSQL 16 volume. Existing host projects and unrelated containers remain outside this profile.
 
 The local #888 candidate adds public PKCE and typed confidential-client modes with `SupervisedExecution` to the normal
 `AddAppSurfaceKeycloak` entry point. Its [registration and recovery guide](../../docs/supervised-keycloak-execution.md)
@@ -89,7 +89,11 @@ Aspire exposes completion and diagnostic handles while the package supervises Do
 record the tested profiles and source commit, including heartbeat fencing and launch uncertainty controls.
 The legacy host-project seed API has its own lifecycle contract.
 
-The [branded server fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md) exercises an internal inspection binding, public theme links and historical user selection. The stock supervised defaults remain unchanged.
+For an independently reviewed 26.8.2 test image, call
+[`SupervisedExecution.UseBrandedImage(review, plan, evidence, repair)`](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#register-through-the-public-adapter)
+before registration and supply its matching Linux ARM64 login theme and upstream baseline.
+The adapter checks the captured plan and local manifest, derives only three public links and requires separate
+approval for existing test data. Stock defaults remain unchanged. Live image qualification is pending.
 
 ## Ordered Local Seed Projects
 
@@ -328,6 +332,8 @@ The source root contains `login/theme.properties` and is mounted read-only at `/
 ## Source Policy
 
 A theme source is a bounded regular-file tree rooted at `login/theme.properties`. The validator rejects missing roots, symbolic links/reparse points, traversal, unsupported files, more than 256 files or directories, individual files larger than 1 MiB, and trees larger than 8 MiB. Allowed files are Keycloak theme resources: `.properties`, `.ftl`, CSS, JavaScript, standard image formats, and common font formats.
+
+For [reviewed branded runs](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#review-the-complete-profile) only, an inspected plan can also pin the exact public asset catalog at `login/resources/img/assets.json`. Other JSON paths and unreviewed catalogs are rejected.
 
 The manifest sorts slash-normalized relative paths ordinally and records each file's byte length and SHA-256 digest; its digest is independent of machine-local source paths and file enumeration order. `RequiredThemeProperties` checks only property names, never serializes their values. `RequiredResourcePaths` and `DevelopmentOnlyResourcePaths` must resolve inside the manifest. The complete source manifest retains development-only assets as local evidence, while `AppSurfaceKeycloakThemeBuildContract.PackagedManifest` excludes them from the immutable image context and packaged-content proof. `login/theme.properties` cannot be development-only because a packaged Keycloak theme requires it.
 
