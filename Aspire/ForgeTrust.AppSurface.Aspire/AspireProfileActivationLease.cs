@@ -217,9 +217,12 @@ internal static class AspireProfileActivator
             ILogger? cleanupLogger = null;
             try
             {
-                cleanupLogger = host?.Services
-                    .GetRequiredService<ILoggerFactory>()
-                    .CreateLogger(typeof(AspireProfileActivator));
+                if (host is not null)
+                {
+                    cleanupLogger = host.Services
+                        .GetRequiredService<ILoggerFactory>()
+                        .CreateLogger(typeof(AspireProfileActivator));
+                }
             }
             catch (Exception)
             {
