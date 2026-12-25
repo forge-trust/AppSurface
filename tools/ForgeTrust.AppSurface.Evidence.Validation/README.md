@@ -344,11 +344,17 @@ The [per-run journal](./LocalEvidenceLifecycle.cs) lives in the worktree Git met
 `appsurface-local-evidence/evidence-workspace-<id>.jsonl`. Its first record identifies the operation,
 workspace, process ID and start time. Later records track packing, host settlement, publication, disposal
 and retention as applicable. Publication records include a verified archive digest when captured for reuse.
-The validator retires the record after it removes its own workspace. Journal and cleanup marker removal
-check the identity of the original open file. If a path has been replaced, preserve the replacement and
-inspect the reported control directory before retrying. A crash can leave a partial line or an
-orphan record. A journal, an absent retry marker or a newer ZIP cannot establish that an older run is safe
-to remove. Never replay a partial proof as a passing claim.
+The validator retires the record after it removes its own workspace. A crash can leave a partial line
+or an orphan record. A journal, an absent retry marker or a newer ZIP cannot establish that an older
+run is safe to remove. Never replay a partial proof as a passing claim.
+
+[Journal and cleanup marker retirement](./LocalEvidenceLifecycle.cs) checks the original open file's
+identity. Windows deletes by handle. On macOS and Linux the validator moves the file to a fresh name
+under the private `appsurface-local-evidence/retired/` directory, verifies its identity again and empties
+it through the original handle. Deleting by name could remove another process's replacement even after
+that check. Each successful retirement leaves one empty file that consumes filesystem metadata. The
+validator never scans or reuses those files, and they do not block the next run. If retirement fails,
+preserve both the active and retired entries and inspect the reported paths before retrying.
 
 A managed execution checks for a reusable pass before admitting fresh producers. The
 [storage checks](./LocalEvidenceDiskBudget.cs) apply the following defaults.

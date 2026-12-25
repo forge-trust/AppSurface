@@ -207,6 +207,75 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
     }
 
     [Fact]
+    public void ControlFileRetirement_LeavesOnlyEmptyInactiveEntriesOnUnix()
+    {
+        Directory.CreateDirectory(Control);
+        var pending = PathUnder(Control, "run.pending-cleanup");
+        for (var i = 0; i < 2; i++)
+        {
+            using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            marker.Write("output"u8);
+            marker.Flush();
+            LocalEvidenceLifecycle.RetireControlFile(pending, marker);
+        }
+
+        Assert.False(File.Exists(pending));
+        var retired = PathUnder(Control, "retired");
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.False(Directory.Exists(retired));
+            return;
+        }
+
+        var files = Directory.GetFiles(retired);
+        Assert.Equal(2, files.Length);
+        Assert.All(files, file => Assert.Equal(0, new FileInfo(file).Length));
+    }
+
+    [Fact]
+    public void ControlFileRetirement_PreservesAReplacementAfterUnixQuarantineVerification()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        Directory.CreateDirectory(Control);
+        var pending = PathUnder(Control, "run.pending-cleanup");
+        var displaced = PathUnder(Control, "displaced");
+        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        marker.Write("output"u8);
+        marker.Flush();
+
+        LocalEvidenceLifecycle.RetireControlFile(pending, marker, inactive =>
+        {
+            Assert.Equal("output", File.ReadAllText(inactive));
+            File.Move(inactive, displaced);
+            File.WriteAllText(inactive, "replacement");
+            File.WriteAllText(pending, "new guard");
+        });
+
+        Assert.Equal("new guard", File.ReadAllText(pending));
+        Assert.Equal("replacement", File.ReadAllText(Assert.Single(Directory.GetFiles(PathUnder(Control, "retired")))));
+        Assert.Equal(0, new FileInfo(displaced).Length);
+    }
+
+    [Fact]
+    public void ControlFileRetirement_RefusesALinkedUnixRetirementDirectoryBeforeMovingTheMarker()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        Directory.CreateDirectory(Control);
+        var outside = Directory.CreateDirectory(PathUnder(_repository, "outside")).FullName;
+        Directory.CreateSymbolicLink(PathUnder(Control, "retired"), outside);
+        var pending = PathUnder(Control, "run.pending-cleanup");
+        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        marker.Write("output"u8);
+        marker.Flush();
+
+        Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
+        Assert.Equal("output", File.ReadAllText(pending));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+    }
+
+    [Fact]
     public void JournalCreationFailure_PreservesTheExistingPath()
     {
         Directory.CreateDirectory(Control);

@@ -94,17 +94,43 @@ internal sealed class LocalEvidenceLifecycle : IDisposable
 
     /// <summary>Retires one journal or cleanup marker while the original file is still open.</summary>
     /// <param name="path">Absolute per-worktree control file path under a plain directory.</param>
-    /// <param name="original">The invocation's retained file. On Windows it must allow delete sharing.</param>
-    /// <remarks>Use after any marker content checks. The artifact lease verifies the identity during
-    /// cleanup, including after quarantine on Unix. A replacement never authorizes its own removal.</remarks>
+    /// <param name="original">The invocation's writable file. On Windows it must allow delete sharing.</param>
+    /// <param name="afterUnixVerification">Optional per-call race observation at the verified inactive path, before truncation.</param>
+    /// <remarks>Call under the worktree lock after any marker content checks. Windows deletes by handle.
+    /// Unix has no conditional unlink by file identity, so move to a fresh private name, check the move
+    /// and empty only the retained file. Never unlink or reuse the inactive name, even after verification.</remarks>
     /// <exception cref="IOException">The control entry is missing, unsafe or no longer belongs to this run.</exception>
-    internal static void RetireControlFile(string path, FileStream original)
+    internal static void RetireControlFile(string path, FileStream original, Action<string>? afterUnixVerification = null)
     {
-        using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(Path.GetDirectoryName(path)!,
+        var control = Path.GetDirectoryName(path)!;
+        using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(control,
             createMissing: false, requirePrivate: false)
             ?? throw new IOException("The local evidence control directory disappeared.");
-        parent.DeleteArtifactEntry(Path.GetFileName(path), maximumEntries: 1,
-            expectedIdentity: CoverageRunOutputLease.GetArtifactObjectIdentity(original.SafeFileHandle));
+        var name = Path.GetFileName(path);
+        var identity = CoverageRunOutputLease.GetArtifactObjectIdentity(original.SafeFileHandle);
+        if (OperatingSystem.IsWindows())
+        {
+            parent.DeleteArtifactEntry(name, maximumEntries: 1, expectedIdentity: identity);
+            return;
+        }
+
+        using var retired = parent.OpenOrCreateArtifactChildDirectory("retired", requirePrivate: true);
+        var inactiveName = Guid.NewGuid().ToString("N");
+        var inactivePath = PathUtils.PathUnder(control, "retired", inactiveName);
+        try
+        {
+            parent.MoveArtifactEntry(name, retired, inactiveName, replaceFile: false, expectedSourceIdentity: identity);
+            using var moved = retired.OpenArtifactFile(inactiveName, createNew: false, requirePrivate: false);
+            if (CoverageRunOutputLease.GetArtifactObjectIdentity(moved.SafeFileHandle) != identity)
+                throw new IOException("The control file changed during retirement.");
+
+            afterUnixVerification?.Invoke(inactivePath);
+            original.SetLength(0);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Could not retire {path}. Inspect both that path and {inactivePath}. {error.Message}", error);
+        }
     }
 
     /// <summary>Closes the journal and retires only the current record following confirmed workspace disposal.</summary>
