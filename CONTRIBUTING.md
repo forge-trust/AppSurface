@@ -201,7 +201,26 @@ The validator keeps the latest compact proof and latest failure diagnostics in `
 
 The separate [repository path-policy check](#git-aware-pull-request-check) compares committed `HEAD` with a target ref and does not include working-tree edits. Run it after committing the intended source changes when you need the same changed-source comparison used by PR CI.
 
-The C# repository evidence tool uses the shared [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json) and compares the working tree with `origin/main` by default. `local-plan` prints the selected profile, producers, and obligations; `local` executes and verifies the selected evidence on the current OS. Add `--base <revision>` to select another comparison base, or `--scope all|native|coverage|packages` to plan or run one lane. Use `all` for the complete local policy selection; a scoped pass closes only its selected lane. `selection.json` exposes `requiresNativeCoverage` from the root policy selection. Changes confined to a mapped leaf package or one test project take a [scoped patch coverage route](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes) that runs only the affected test projects, usually in about a minute instead of a full-solution pass. Project files and `packages*.lock.json` files in those directories are the exception: changing one runs full-solution coverage. Add `--scope coverage --full-coverage true` to run the repository-wide gate that every push to `main` runs. After adding a project or a project reference, regenerate the routes with `scoped-routes --mode write`. Other non-Keycloak test-only changes outside those scoped routes use the direct patch gate; Keycloak test-only changes that select repository-wide PR coverage retain the required ARM64 supplements. Source-code changes combine coverage and package checks, with native fan-in on PRs. Package checks may still be affected by ignored local artifacts in inspected paths; ignore status does not skip a package failure. See the [coverage fan-in guide](./guides/coverage-fan-in.md) and the [validation tool reference](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md) for coverage gates, evidence output, and CI behavior. The standalone `coverage-solution.sh` remains an unconditional compatibility command; it is not the current `build.yml` evidence path.
+The [repository validator](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#local-development)
+uses the [evidence policy](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json)
+to compare the working tree with `origin/main`. Use `--base <revision>` to change the comparison base.
+Run `local-plan` to see the selected profile, producers and obligations. Run `local` to execute and
+verify them on the current OS. The `--scope all|native|coverage|packages` option selects a lane for
+either command. Only `all` checks the complete local selection.
+
+[Scoped patch coverage](./tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes)
+runs the affected tests for mapped source areas and test projects. Changes to project files or
+`packages*.lock.json` and combinations that would repeat the Aspire or CLI suite select full coverage.
+Use `--scope coverage --full-coverage true` to run the repository-wide gate used on every push to `main`.
+After adding a project or changing a project reference, regenerate the routes with `scoped-routes --mode write`.
+
+Source changes also require package checks. Ignored local artifacts in inspected paths can still fail them.
+For pull requests, `selection.json` reports the root plan’s native coverage decision in `requiresNativeCoverage`.
+Full source coverage includes [native fan-in](./guides/coverage-fan-in.md). Test-only changes outside scoped
+routes use the direct patch gate except when [Keycloak coverage](./guides/coverage-fan-in.md#keycloak-native-coverage)
+requires ARM64 supplements. The standalone [coverage script](https://github.com/forge-trust/AppSurface/blob/main/scripts/coverage-solution.sh) always runs
+full coverage. The [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
+uses the validator.
 
 ### Documentation publishing and recovery
 

@@ -8,7 +8,7 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Captures the coverage reload inputs that the worktree archive must independently verify.</summary>
 /// <remarks>
 /// The local plan owns the selected producers. Solution coverage uses the solution's test inventory and Release.
-/// Scoped coverage uses its declared projects and the coverage execution configuration, which defaults to Debug.
+/// Scoped coverage uses its declared projects and the coverage execution configuration, which defaults to Release.
 /// Each selection must be inside the same plain worktree and present in the Git-visible inventory.
 /// </remarks>
 internal static class LocalCoverageReloadIdentity

@@ -16,7 +16,7 @@ changing the run setting requires fresh evidence.
 
 ## Current CI path
 
-In [build.yml](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml), planning collects changed paths from the event. The `coverage` scope projects the root selection onto full-solution or [scoped patch coverage](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes). Changes confined to a mapped leaf package or test project can use a scoped route. Project files, `packages*.lock.json` and [Keycloak native coverage](#keycloak-native-coverage) require full collection. All non-PR events set `--full-coverage true`.
+In [build.yml](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml), planning collects changed paths from the event. The `coverage` scope projects the root selection onto full-solution or [scoped patch coverage](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes). Changes confined to mapped source areas or test projects can use scoped routes. If multiple claims would run Aspire.Tests or Cli.Tests twice, the validator selects one full collection. Project files, `packages*.lock.json` and [Keycloak native coverage](#keycloak-native-coverage) require full collection. All non-PR events set `--full-coverage true`.
 
 | Event and selection | Repository gate | Coverage report for Codecov |
 | --- | --- | --- |
