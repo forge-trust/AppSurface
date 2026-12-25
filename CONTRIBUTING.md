@@ -18,6 +18,12 @@ Avoid broad requests such as "improve the docs" without a concrete page, task, o
 
 ## Local setup
 
+For [Codex Cloud](https://github.com/forge-trust/AppSurface/blob/main/.github/codex-cloud.md), use
+`APPSURFACE_PROFILE=core bash ./agent-setup.sh` for focused .NET and configuration tasks or
+`APPSURFACE_PROFILE=full bash ./agent-setup.sh` for the solution, Web and Aspire. The
+[installer](https://github.com/forge-trust/AppSurface/blob/main/agent-setup.sh) defaults to Full.
+For a workstation with your own SDK, follow the steps below.
+
 Install **.NET SDK 10.0.405 or a newer .NET 10 SDK**, as selected by the repository's [`global.json`](https://github.com/forge-trust/AppSurface/blob/main/global.json), then restore and build from the repository root before opening a pull request. The `latestFeature` roll-forward policy picks the newest installed stable 10.0 SDK at or above the pin, so routine SDK updates need no repository change. It does not accept .NET 11: moving to a new major version is a deliberate change to CI, tests and docs. Prerelease SDKs are not selected. See Microsoft's [SDK selection reference](https://learn.microsoft.com/dotnet/core/tools/global-json) when diagnosing a missing SDK.
 
 ```bash

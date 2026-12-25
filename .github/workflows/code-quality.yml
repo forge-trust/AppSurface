@@ -29,6 +29,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test agent setup without downloading tools
+        run: python3 -B scripts/tests/test_agent_setup.py
+
       - name: Setup .NET SDK
         id: setup-dotnet
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
