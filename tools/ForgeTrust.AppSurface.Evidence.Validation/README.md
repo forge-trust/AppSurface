@@ -11,6 +11,7 @@ The validator is built on [`ForgeTrust.AppSurface.Console`](../../Console/ForgeT
 | Command | Use it to |
 | --- | --- |
 | [`local-plan`, `local`](#local-development) | Plan or run the evidence selected for working-tree changes. |
+| [`local-recover`](#recover-an-interrupted-validation) | Release a single abandoned reservation after verifying all writers have stopped. |
 | [`path-policy`](#repository-filesystem-path-policy) | Check filesystem paths in committed C# changes. |
 | `collect` | Snapshot a GitHub event's changed paths for `plan`. |
 | [`plan`, `run`, `verify`](#policy-backed-evidencehost-manifests-and-claims) | Resolve policy, execute its producers, and check the retained manifest in separate CI jobs. |
@@ -237,13 +238,205 @@ Both `local` and `local-plan` record their output path in `appsurface-local-evid
 when there is no earlier marker. It lives beside `run.lock`, relative to `git rev-parse --absolute-git-dir`.
 If writing the new marker fails before validation starts, the validator tries to remove the partial marker
 and reports the original write error.
-A crash or unconfirmed cleanup leaves the marker in place and blocks execution even with an explicit
+A crash during execution or unconfirmed child cleanup leaves the marker in place and blocks execution even with an explicit
 `--output`. After the prior validator exits, `local-plan` remains available and preserves any earlier
 marker. Remove the printed marker only after confirming all earlier validation processes have stopped,
 and keep any scratch needed for investigation. Run recovery
 planning with `--no-build --no-restore` to avoid rebuilding the validator during diagnosis. The private
 `.scratch/package-restore/` cache keeps package discovery out of restored fixtures and keeps the package-gate build warm and its worktree restore metadata usable
 between runs. Installed-consumer and cold-cache proofs still have their own isolated restores and feeds.
+
+### Machine-wide local validation
+
+Run [`task evidence`](../../CONTRIBUTING.md#local-verification) once per checkout. The
+[producer queue](./LocalEvidenceProducerGate.cs) admits **up to four fresh local validations**
+across cooperating checkouts. All producer scopes, `--fresh true` and explicit `--output` share
+the limit. Each checkout keeps its own restore metadata, isolated feeds and worktree lock.
+Another writer in the same checkout still fails busy. Planning, zero-producer selections and
+a verified retained pass in another checkout can complete while all slots are occupied.
+See the [implementation status](../../docs/designs/issue-1017-local-validation-queue.md#implementation-status)
+for the eight-worktree rehearsal results and remaining rollout checks.
+
+A fifth caller waits automatically. An example status line is
+`Waiting for local validation ticket 5: 4/4 reserved, position 1. Elapsed 00:01:00.`
+The oldest live ticket has the next turn. A smaller job cannot jump ahead. Progress appears
+when the position, capacity, affected volume or required space changes and once a minute while
+waiting. The message carries the latest free bytes. Fluctuating readings alone do not trigger
+extra messages. After 24 hours the elapsed time includes a day count, for example `1.00:01:01`.
+Waiting consumes no producer timeout.
+Ctrl+C or Unix SIGTERM cancels the request. The worktree lock stays held. The validator suspends
+only its own [cleanup marker](#local-development) during the command-free wait and restores it
+before rechecking the requested revision, source, plan and execution inputs. It checks source,
+policy and revision again after the SDK and package probes. If anything changed, rerun against
+current inputs. Pre-start refusal preserves prior proof and failure archives, even if planning fails.
+An explicit output directory can already contain a plan. Keep it and use a fresh path on retry.
+The [output claim](./LocalEvidenceOutputClaim.cs) creates a private sibling, retains its identity,
+then renames it to the requested path without replacing an existing entry. It verifies the same
+empty directory before writing. If publication fails, cleanup can remove only the original empty
+staging directory. Unix uses mode 0700. Windows uses the [protected directory ACL](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunOutputLease.Artifacts.cs)
+for the current user and Local System. Arrange access to verified artifacts separately for other accounts.
+
+Once production starts, the comparison commit is pinned. A background fetch in another
+worktree can advance `origin/main` without interrupting the run. Source and policy checks
+continue against the admitted comparison. If the requested revision points elsewhere at
+completion, the archive still describes the original comparison and cannot authorize
+[reuse](#local-development) for the new tip.
+
+The [queue store](./LocalEvidenceQueueStore.cs) uses a private `ForgeTrust.AppSurface.LocalEvidence`
+directory under `/Users/Shared` on macOS, `/var/tmp` on Linux or the ProgramData known folder on
+Windows. The first account creates it. Other accounts, unsafe paths, unreadable state and incompatible
+versions fail closed. A participant needs write access to that location and to worktree Git metadata.
+The private sibling file `ForgeTrust.AppSurface.LocalEvidence.identity` records the queue directory's
+physical identity. A missing or replaced queue with an existing identity file blocks admission.
+Preserve both objects. Losing both leaves no record to distinguish first use from data loss.
+Do not delete the queue or change its permissions to obtain a slot. Drain pre-queue validators before
+switching. Settle outstanding reservations with the compatible version before a format migration.
+The first write upgrades an empty version 1 queue to version 2, retaining its next ticket number.
+A nonempty older queue has no per-run byte counts and must drain with its original validator.
+Use the updated validator across all participating worktrees after the upgrade.
+Older validators, separate OS lock namespaces, CI, builds and standalone test commands can still
+consume resources independently.
+
+#### Rehearse the queue
+
+Run the [process tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceQueueProcessTests.cs)
+with Git and the repository SDK on the target OS. They create eight linked worktrees in a private
+repository, use a private queue and report a trace of producer entries and exits in the test results.
+
+```sh
+dotnet test Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj -c Release \
+  --filter 'FullyQualifiedName~LocalEvidenceQueueProcessTests' --logger trx
+```
+
+With 1–4 held, cancelling 6 must let 5, 7 and 8 start in order. Moving 5's comparison ref in
+a separate run must stop it before production and let 6, 7 and 8 start. The crash cases cover
+an idle waiter and a parent with a child that continues writing. The tests use controlled producers
+and simulated free space. Use the [byte-boundary tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceQueueTests.cs)
+to check admission under disk pressure.
+
+Before rollout, compare one, two and four fresh [full validations](#local-development) on matching
+inputs with normal shared caches. Record the selected obligations, queue and execution times,
+overlap, memory pressure, timeouts, peak additional bytes and minimum free space. Separately measure
+eight cold `task evidence:plan` launches, including their initial restores and builds. Revisit the
+[storage allowances](#retained-workspaces-and-disk-pressure) if a run exceeds its own reservation
+or combined startup exceeds 2.5 GiB. A controlled handoff alone cannot establish host throughput.
+
+#### Recover an interrupted validation
+
+A dead waiter loses its turn automatically. A granted slot stays charged through verification,
+publication and cleanup. If the validator dies, children can still write. When only uncertain owners
+block progress, the next caller reports the slot and owner instead of waiting indefinitely.
+Inspect the exact run's [journal and workspace](#retained-workspaces-and-disk-pressure) and verify
+the validator and **all** its children have stopped. Only then use the reported values in this command.
+
+```sh
+dotnet run --no-build --no-restore --project tools/ForgeTrust.AppSurface.Evidence.Validation -c Release -- local-recover --slot <1-4> --owner <run-id>
+```
+
+[`local-recover`](./Commands/LocalCommands.cs) accepts one slot and the run's GUID. It rejects a live
+lease, another owner or a repeated repair. It never clears a worktree marker or deletes evidence.
+If the queue cannot confirm release, the validator reports the affected slot and owner. An archive
+may already exist, but the command reports success only after release. If execution already failed
+or was cancelled, the original failure or cancellation remains the result.
+Follow the [separate checkout recovery procedure](#local-development) when needed. The validator exits
+with 0 on success, 1 for failed validation or recovery, 2 for invalid arguments and 130 on cancellation.
+
+#### Recover damaged queue storage
+
+Keep the [machine queue and its identity file](#machine-wide-local-validation) out of automatic cleanup, especially
+under `/var/tmp` on Linux. Removing `queue.json` or an owner directory destroys information
+needed to prove a safe release. Neither age nor a missing lease proves that children stopped.
+The validator refuses damaged state. Use the matching validator for an older format and
+[`local-recover`](#recover-an-interrupted-validation) for an intact abandoned grant.
+
+If a cleanup tool removed required files, coordinate a maintenance window with the queue owner.
+
+1. Pause new launches on the entire host, including automation. Drain all validators and waiters.
+   Verify that **every** child in every participating checkout has stopped. Check running processes,
+   open files and the [worktree journals and markers](#retained-workspaces-and-disk-pressure).
+   If ownership, path identity or shutdown is uncertain, stop and keep the remaining state intact.
+2. With launches still paused, have the owner rename the damaged private queue directory and
+   its sibling identity file, if present, in place to unique, unused names for inspection.
+   Preserve their permissions, all evidence,
+   worktree markers and journals. Never edit individual queue entries or copy leases into a new queue.
+3. Allow one fresh validator to initialize the shared location. Check the reported slot and owner
+   and verify normal release before resuming other worktrees. Worktree guards still require their
+   [own recovery checks](#local-development).
+
+### Retained workspaces and disk pressure
+
+[Managed local output](./LocalEvidenceOutput.cs) inventories earlier `evidence-workspace-<id>`
+directories under the worktree lock before allocating new scratch. Both managed commands report retained
+paths and logical byte counts, including older runs without journals. A compressed file can occupy less disk
+space than its logical length. The private warm restore cache and caller-owned output are outside the count.
+
+For diagnosis, use the already built validator from the affected checkout. This produces a compact plan
+and reports prior workspace sizes without starting the selected producers.
+
+```sh
+dotnet run --no-build --no-restore --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- local-plan
+```
+
+The [per-run journal](./LocalEvidenceLifecycle.cs) lives in the worktree Git metadata directory under
+`appsurface-local-evidence/evidence-workspace-<id>.jsonl`. Its first record identifies the operation,
+workspace, process ID and start time. Later records track packing, host settlement, publication, disposal
+and retention as applicable. Publication records include a verified archive digest when captured for reuse.
+The validator retires the record after it removes its own workspace. A crash can leave a partial line
+or an orphan record. A journal, an absent retry marker or a newer ZIP cannot establish that an older
+run is safe to remove. Never replay a partial proof as a passing claim.
+
+[Journal and cleanup marker retirement](./LocalEvidenceLifecycle.cs) checks the original open file's
+identity. Windows deletes by handle. On macOS and Linux the validator moves the file to a fresh name
+under the private `appsurface-local-evidence/retired/` directory, verifies its identity again and empties
+it through the original handle. Deleting by name could remove another process's replacement even after
+that check. Each successful retirement leaves one empty file that consumes filesystem metadata. The
+validator never scans or reuses those files, and they do not block the next run. If retirement fails,
+preserve both the active and retired entries and inspect the reported paths before retrying.
+
+A managed execution checks for a reusable pass before admitting fresh producers. The
+[storage checks](./LocalEvidenceDiskBudget.cs) apply the following defaults.
+
+- At **2.5 GiB of retained logical data per checkout**, defer another fresh producer run.
+  Incomplete inventory, links inside retained trees, more than 100,000 entries or
+  excessive nesting also defer production. Planning and pass reuse remain available subject to their
+  normal lock, cleanup and [workspace requirements](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceWorkspace.cs).
+  Managed planning lists retained paths before creating a workspace, which requires 256 MiB free.
+- Fresh runs reserve **7–15 GiB each**. Start with 7 GiB. Add 5 GiB unless Git-ignored
+  `bin/Release/net10.0` trees contain at least 5 GiB of binaries (`.dll`, `.so`, `.dylib`, `.exe`).
+  Add 3 GiB unless the managed private restore cache contains at least 2 GiB of files. Explicit
+  output always includes that 3 GiB. This read-only survey uses logical lengths, inspects at most
+  100,000 entries to depth 64 and grants no credit for linked directories. An unavailable or
+  over-limit inventory uses 15 GiB. The validator repeats the estimate after waiting. If the grant is too small, it
+  releases the slot before production and asks for a new run.
+- Each admission checks free space on the worktree, output and applicable temporary volumes. Add
+  the incoming estimate to the recorded bytes of all active and uncertain slots, plus 2.5 GiB for
+  outside writers and 1 GiB for recovery once. Waiting tickets consume no bytes. These estimates
+  can count existing writes again. Startup builds and independent jobs can write outside the queue.
+  One through four warm runs need **10.5, 17.5, 24.5 and 31.5 GiB** free at admission. Four cold
+  runs need **63.5 GiB**. A cold run plus a warm run need **25.5 GiB**.
+- If other active jobs can finish, a shortage triggers an automatic wait with volume and space details.
+  Cleanup can return real disk space as well as release reservations. The oldest waiter checks
+  actual free bytes again after the last active run finishes before reporting a persistent shortage.
+  Unreadable storage, incomplete inventory or a persistent shortage requires inspection. Check the
+  [workspace minimum](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceWorkspace.cs) too.
+  Immediately before host execution recheck the run's own allowance plus 3.5 GiB, including after packing. If the check fails,
+  stop and retain the candidate and its build log. No active producer waits for another slot.
+- A refusal before production preserves earlier failure diagnostics. Once production begins, normal
+  diagnostic publication and conservative cleanup apply. Caller-owned output is never swept.
+
+[Process cancellation](./ValidationProcessCancellation.cs) sends keyboard interrupts and Unix SIGTERM
+received by the validator through the same cooperative token. Allow the process to finish stopping children
+and draining their output. Killing a wrapper may bypass signal delivery. A hard kill can prevent finalization.
+
+For recovery, identify the exact worktree and run, inspect the journal and marker, and verify that the
+validator, child processes and readers are idle. Keep logs, receipts, reports, patches, feeds, packages and
+failed attempts together. Compact archives omit parts of scratch. Preserve every file and restore path
+when compressing evidence. Before relocating a historical workspace, independently verify a full private
+backup by restoring and comparing all paths, bytes and metadata, then check consumers and package isolation.
+The validator never sweeps previous runs or infers permission from age. For an exhausted volume, wait for
+active work to finish or free independently verified space before retrying.
+
+### Reusing a verified pass
 
 Managed `local` can reuse the last verified pass in the same worktree
 as long as the selected inputs and the entire archive still match. The worktree lock and cleanup guard also
@@ -263,8 +456,12 @@ projects and uses its coverage configuration, which defaults to Debug. The valid
 framework with the same SDK, working directory and configuration as the coverage command. The identity includes
 the inherited reload choice, effective framework choices and the digest of each declared settings file.
 The archive check repeats this evaluation before admitting a hit and before publishing a reusable pass.
-A fresh run also checks the identity immediately before starting its producers. If that check changes or fails,
-the run can proceed without recording a reusable receipt.
+When a fresh run gets a [queue slot](#machine-wide-local-validation), it compares the inputs captured
+before and after waiting. A change between two known identities stops the run before it replaces prior
+evidence. The validator checks coverage settings once more after patch capture and packing, immediately
+before launching producers. If only this last check changes or fails, the admitted run can proceed
+without recording a reusable receipt. An unavailable coverage identity does not discard the separate
+[disk estimate](#retained-workspaces-and-disk-pressure) when the Git inventory succeeded.
 
 Only plain, repository-relative, Git-visible solution and project inputs are eligible. Settings files must
 also be declared in the worktree. Missing, linked, external, malformed or unstable inputs require fresh

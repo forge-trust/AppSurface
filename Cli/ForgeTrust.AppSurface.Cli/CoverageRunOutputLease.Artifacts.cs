@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using ForgeTrust.AppSurface.Core;
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Coverage.CoverageFileSystemInterop;
 
@@ -241,13 +242,14 @@ internal sealed partial class CoverageRunOutputLease
     /// <summary>Opens an existing immediate child bound to this retained parent.</summary>
     /// <param name="name">One portable path component.</param>
     /// <param name="requirePrivate">Whether the existing child must have current-user private access.</param>
+    /// <param name="allowWindowsRenameSharing">Allow renaming a staged child while its identity remains pinned. Defaults to false.</param>
     /// <returns>A caller-owned child lease, or null if the child is missing under the still-bound parent.</returns>
     /// <exception cref="IOException">The path no longer resolves through the retained parent.</exception>
-    internal CoverageRunOutputLease? OpenArtifactChildDirectory(string name, bool requirePrivate)
+    internal CoverageRunOutputLease? OpenArtifactChildDirectory(string name, bool requirePrivate, bool allowWindowsRenameSharing = false)
     {
         ValidateArtifactComponent(name);
         var parentHandle = _outputHandle ?? throw new ObjectDisposedException(nameof(CoverageRunOutputLease));
-        var child = AcquireArtifactDirectory(Path.Join(_outputPath, name), createMissing: false, requirePrivate);
+        var child = AcquireArtifactDirectory(PathUtils.PathUnder(_outputPath, name), createMissing: false, requirePrivate, allowWindowsRenameSharing);
         if (child is null)
         {
             VerifyBinding();
@@ -282,14 +284,16 @@ internal sealed partial class CoverageRunOutputLease
     /// <param name="name">One portable path component.</param>
     /// <param name="beforeCreate">Optional per-call race observation after preflight; native creation still requires a fresh destination.</param>
     /// <param name="onCreated">Optional observation immediately after native creation, before validation that may fail; never called on a no-replace refusal.</param>
+    /// <param name="allowWindowsRenameSharing">Use only for staged publication that verifies the identity after the move.</param>
     /// <returns>The privately created child directory.</returns>
-    internal CoverageRunOutputLease CreateArtifactDirectory(string name, Action? beforeCreate = null, Action? onCreated = null)
+    internal CoverageRunOutputLease CreateArtifactDirectory(string name, Action? beforeCreate = null, Action? onCreated = null,
+        bool allowWindowsRenameSharing = false)
     {
         ValidateArtifactComponent(name);
         VerifyBinding();
         if (OperatingSystem.IsWindows())
         {
-            var path = Path.Join(_outputPath, name);
+            var path = PathUtils.PathUnder(_outputPath, name);
             if (Directory.Exists(path) || File.Exists(path)) throw new IOException("Artifact destination already exists.");
             beforeCreate?.Invoke();
             VerifyBinding();
@@ -309,7 +313,7 @@ internal sealed partial class CoverageRunOutputLease
                 throw NativeIOException("Unable to restrict newly created private directory permissions.");
         }
         VerifyBinding();
-        return OpenArtifactChildDirectory(name, requirePrivate: true)
+        return OpenArtifactChildDirectory(name, requirePrivate: true, allowWindowsRenameSharing)
             ?? throw new IOException("Created artifact directory disappeared.");
     }
 
@@ -319,17 +323,28 @@ internal sealed partial class CoverageRunOutputLease
     /// <param name="requirePrivate">Whether to enforce current-user private file access.</param>
     /// <returns>A caller-owned stream bound to the opened object.</returns>
     internal FileStream OpenArtifactFile(string name, bool createNew, bool requirePrivate = true)
+        => OpenArtifactFileCore(name, createNew, requirePrivate, createNew ? FileAccess.Write : FileAccess.Read);
+
+    /// <summary>Opens an existing, singly linked regular file for a diagnostic update without creating or truncating it.</summary>
+    /// <param name="name">Portable filename directly beneath this retained output directory.</param>
+    /// <returns>A caller-owned write stream. Seek to the end before appending.</returns>
+    /// <remarks>For caller-owned output only. Private metadata requires separate access checks and atomic publication.</remarks>
+    internal FileStream OpenExistingOutputForWrite(string name)
+        => OpenArtifactFileCore(name, createNew: false, requirePrivate: false, FileAccess.Write);
+
+    private FileStream OpenArtifactFileCore(string name, bool createNew, bool requirePrivate, FileAccess access)
     {
         ValidateArtifactComponent(name);
         VerifyBinding();
         SafeFileHandle handle;
         if (OperatingSystem.IsWindows())
         {
+            var path = PathUtils.PathUnder(_outputPath, name);
             try
             {
                 handle = createNew
-                    ? CreateArtifactWindowsFile(Path.Join(_outputPath, name))
-                    : OpenWindowsFile(Path.Join(_outputPath, name), WindowsGenericRead,
+                    ? CreateArtifactWindowsFile(path)
+                    : OpenWindowsFile(path, access == FileAccess.Write ? WindowsGenericWrite : WindowsGenericRead,
                         WindowsOpenExisting, shareMode: WindowsShareRead);
             }
             catch (IOException exception) when (!createNew && exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 })
@@ -338,7 +353,7 @@ internal sealed partial class CoverageRunOutputLease
             }
             try
             {
-                VerifyWindowsPathIdentity(handle, Path.Join(_outputPath, name));
+                VerifyWindowsPathIdentity(handle, path);
                 RejectWindowsWrongKind(handle, expectDirectory: false);
                 RejectWindowsHardLinkedArtifact(handle, name);
                 if (requirePrivate) ValidateArtifactPrivateAccess(handle, directory: false);
@@ -348,7 +363,8 @@ internal sealed partial class CoverageRunOutputLease
         else
         {
             var flags = UnixNoFollow | UnixCloseOnExec | UnixNonBlocking
-                | (createNew ? UnixWriteOnly | UnixCreate | UnixExclusive : UnixReadOnly);
+                | (access == FileAccess.Write ? UnixWriteOnly : UnixReadOnly)
+                | (createNew ? UnixCreate | UnixExclusive : 0);
             var fd = UnixOpenAt(_outputHandle!.DangerousGetHandle().ToInt32(), name, flags, 0x180);
             if (fd < 0)
             {
@@ -369,7 +385,7 @@ internal sealed partial class CoverageRunOutputLease
         try
         {
             VerifyBinding();
-            return new FileStream(handle, createNew ? FileAccess.Write : FileAccess.Read, 81920, isAsync: false);
+            return new FileStream(handle, access, 81920, isAsync: false);
         }
         catch { handle.Dispose(); throw; }
     }
@@ -420,6 +436,28 @@ internal sealed partial class CoverageRunOutputLease
     {
         ValidateArtifactComponent(sourceName);
         ValidateArtifactComponent(destinationName);
+        MoveValidatedEntry(sourceName, destination, destinationName, replaceFile, expectedSourceIdentity, durableDirectoryEntry, unixDirectoryFsync);
+    }
+
+    /// <summary>Publishes a staged directory to a fresh caller-selected name within this same parent.</summary>
+    /// <param name="sourceName">Portable staging name under the retained parent.</param>
+    /// <param name="destinationName">One host filename component, including host-specific names such as Unix names containing a colon.</param>
+    /// <param name="identity">Identity of the staging directory retained across publication.</param>
+    /// <remarks>Never replaces an entry. Reopen the destination and compare its identity before writing to it.
+    /// Manifest-derived names must continue to use <see cref="MoveArtifactEntry"/> for portable validation.</remarks>
+    internal void PublishFreshOutputDirectory(string sourceName, string destinationName, string identity)
+    {
+        ValidateArtifactComponent(sourceName);
+        ArgumentException.ThrowIfNullOrEmpty(identity);
+        if (string.IsNullOrEmpty(destinationName) || destinationName is "." or ".."
+            || destinationName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new IOException("Output name must be a single filename.");
+        MoveValidatedEntry(sourceName, this, destinationName, false, identity, false, null);
+    }
+
+    private void MoveValidatedEntry(string sourceName, CoverageRunOutputLease destination, string destinationName,
+        bool replaceFile, string? expectedSourceIdentity, bool durableDirectoryEntry, Func<int, int>? unixDirectoryFsync)
+    {
         if (durableDirectoryEntry && OperatingSystem.IsWindows() && unixDirectoryFsync is not null)
             throw new ArgumentException("A Unix directory-sync seam cannot be used for Windows publication.", nameof(unixDirectoryFsync));
         if (durableDirectoryEntry && !OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
@@ -435,10 +473,11 @@ internal sealed partial class CoverageRunOutputLease
         if (replaceFile) destination.ValidateOwnedGateArtifact(destinationName);
         if (OperatingSystem.IsWindows())
         {
+            var sourcePath = PathUtils.PathUnder(_outputPath, sourceName);
             using var handle = source.IsDirectory
-                ? OpenWindowsFile(Path.Join(_outputPath, sourceName), WindowsGenericRead | WindowsDelete,
+                ? OpenWindowsFile(sourcePath, WindowsGenericRead | WindowsDelete,
                     flags: WindowsBackupSemantics | WindowsOpenReparsePoint, shareMode: WindowsShareRead | WindowsShareWrite | WindowsShareDelete)
-                : OpenWindowsFile(Path.Join(_outputPath, sourceName), WindowsGenericRead | WindowsDelete,
+                : OpenWindowsFile(sourcePath, WindowsGenericRead | WindowsDelete,
                     flags: WindowsOpenReparsePoint | (durableDirectoryEntry ? WindowsWriteThrough : 0),
                     shareMode: WindowsShareRead | WindowsShareDelete);
             VerifyEntryIdentity(handle, source, sourceName);

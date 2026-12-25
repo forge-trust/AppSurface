@@ -14,6 +14,25 @@ internal sealed class ByteLimitConverter : ScalarInputConverter<long>
             : throw new CommandException("--maximum-scratch-bytes and --minimum-free-bytes must be whole numbers of bytes.");
 }
 
+/// <summary>Accepts only a one-based slot from the local coordinator diagnostic.</summary>
+internal sealed class RecoverySlotConverter : ScalarInputConverter<int>
+{
+    /// <inheritdoc />
+    public override int Convert(string? rawValue) =>
+        int.TryParse(rawValue, NumberStyles.None, CultureInfo.InvariantCulture, out var slot)
+            && slot is >= 1 and <= LocalEvidenceProducerGate.Capacity ? slot
+            : throw new CommandException($"--slot must be between 1 and {LocalEvidenceProducerGate.Capacity}.");
+}
+
+/// <summary>Requires a nonempty run identifier before opening any recovery state.</summary>
+internal sealed class RecoveryOwnerConverter : ScalarInputConverter<Guid>
+{
+    /// <inheritdoc />
+    public override Guid Convert(string? rawValue) =>
+        Guid.TryParse(rawValue, out var owner) && owner != Guid.Empty ? owner
+            : throw new CommandException("--owner must be the nonempty run ID from the reservation diagnostic.");
+}
+
 /// <summary>Converts a native capture contract version.</summary>
 internal sealed class NativeContractVersionConverter : ScalarInputConverter<int?>
 {

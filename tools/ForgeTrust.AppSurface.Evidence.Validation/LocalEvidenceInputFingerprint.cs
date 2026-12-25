@@ -63,7 +63,11 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="Reason">The reason reuse is unavailable when there is no reusable digest.</param>
     /// <param name="DiagnosticPath">A bounded worktree-relative path for an input inventory failure, when available.</param>
     internal readonly record struct Snapshot(string? Digest, PackageProjectSnapshot PackageProjects, UnavailableReason Reason,
-        string? DiagnosticPath = null);
+        string? DiagnosticPath = null)
+    {
+        /// <summary>Gets Git's ignored build directories for disk estimation only. They never authorize reuse.</summary>
+        internal IReadOnlySet<string>? IgnoredBuildDirectories { get; init; }
+    }
 
     private readonly record struct InputEntry(string LogicalPath, string PhysicalPath, bool IsDirectory, bool SkipContents = false);
 
@@ -103,26 +107,31 @@ internal static class LocalEvidenceInputFingerprint
             ? PackageProjectSnapshot.Unavailable(UnavailableReason.InputsUnavailable)
             : PackageProjectSnapshot.NotSelected;
 
+        IReadOnlySet<string>? ignoredBuildDirectories = null;
+        // Disk admission can still use a complete Git inventory if an unrelated SDK or reuse probe fails.
+        Snapshot Unavailable(UnavailableReason reason, string? diagnostic = null) =>
+            new(null, packageProjects, reason, diagnostic) { IgnoredBuildDirectories = ignoredBuildDirectories };
+
         try
         {
-            // An outer archive must never make a fresh-only producer reusable, even if another
-            // producer in the same profile has a reusable coverage identity.
-            if (!EvidenceProducerCatalog.AllowsLocalArchiveReuse(inputs.Profile))
-                return new(null, packageProjects, UnavailableReason.FreshProducerRequired);
-
-            var ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
+            ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
                 ? await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(inputs.Repository, cancellationToken)
                 : null;
+            // Keep disk inventory independent of reuse. A mixed profile containing a fresh-only
+            // producer cannot use an outer archive and must never launch coverage identity probes.
+            if (!EvidenceProducerCatalog.AllowsLocalArchiveReuse(inputs.Profile))
+                return Unavailable(UnavailableReason.FreshProducerRequired);
+
             if (inputs.IncludesPackageChecks)
             {
                 packageProjects = await CapturePackageProjectsAsync(inputs.Repository, cancellationToken, ignoredBuildDirectories);
                 if (!packageProjects.IsCaptured)
-                    return new(null, packageProjects, packageProjects.Reason, packageProjects.DiagnosticPath);
+                    return Unavailable(packageProjects.Reason, packageProjects.DiagnosticPath);
             }
 
             var comparison = await RepositoryGitChanges.ResolveLocalBaseAsync(inputs.Repository, inputs.ComparisonRevision, cancellationToken);
             if (comparison != inputs.ComparisonCommit)
-                return new(null, packageProjects, UnavailableReason.ComparisonChanged);
+                return Unavailable(UnavailableReason.ComparisonChanged);
 
             var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
             DotnetToolchainReport.SdkIdentity? sdk = null;
@@ -142,22 +151,22 @@ internal static class LocalEvidenceInputFingerprint
                 };
                 sdk = await TryCaptureSdkAsync(sdkProbe, run, files, cancellationToken);
                 if (sdk is null)
-                    return new(null, packageProjects, UnavailableReason.SdkUnavailable);
+                    return Unavailable(UnavailableReason.SdkUnavailable);
 
                 var configProbe = sdkProbe with { Arguments = ["nuget", "config", "paths"] };
                 if (!await TryCaptureNuGetConfigurationAsync(configProbe, run, files, cancellationToken))
-                    return new(null, packageProjects, UnavailableReason.NuGetConfigurationUnavailable);
+                    return Unavailable(UnavailableReason.NuGetConfigurationUnavailable);
             }
 
             string? coverageIdentity = null;
             if (RepositoryEvidenceWorkflow.RequiresCoverage(inputs.Profile))
             {
                 if (inputs.Dotnet is null)
-                    return new(null, packageProjects, UnavailableReason.CoverageIdentityUnavailable);
+                    return Unavailable(UnavailableReason.CoverageIdentityUnavailable);
                 coverageIdentity = await LocalCoverageReloadIdentity.CaptureAsync(inputs.Repository, inputs.Dotnet,
                     inputs.Profile, settlement, probeCommand, cancellationToken, sdk?.BasePath);
                 if (coverageIdentity is null)
-                    return new(null, packageProjects, UnavailableReason.CoverageIdentityUnavailable);
+                    return Unavailable(UnavailableReason.CoverageIdentityUnavailable);
             }
 
             // Capture inherited settings without persisting their values. The Codex tool call ID
@@ -190,15 +199,15 @@ internal static class LocalEvidenceInputFingerprint
                 architecture = RuntimeInformation.ProcessArchitecture.ToString(),
                 validator = typeof(LocalEvidenceInputFingerprint).Assembly.ManifestModule.ModuleVersionId,
             });
-            return new(digest, packageProjects, UnavailableReason.None);
+            return new(digest, packageProjects, UnavailableReason.None) { IgnoredBuildDirectories = ignoredBuildDirectories };
         }
         catch (InputInventoryException exception)
         {
-            return new(null, packageProjects, exception.Reason, DescribePath(inputs.Repository, exception.InputPath));
+            return Unavailable(exception.Reason, DescribePath(inputs.Repository, exception.InputPath));
         }
         catch (Exception exception) when (IsRecoverableInputFailure(exception))
         {
-            return new(null, packageProjects, UnavailableReason.InputsUnavailable);
+            return Unavailable(UnavailableReason.InputsUnavailable);
         }
     }
 

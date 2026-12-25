@@ -549,7 +549,7 @@ internal sealed class RepositoryGitChanges
 
     /// <summary>Writes a bounded patch with fixed a/ and b/ prefixes for local changed-line gating.</summary>
     internal async Task WriteLocalPatchAsync(string repository, string baseCommit, IReadOnlyList<NormalizedDiffPath> paths,
-        string output, CancellationToken cancellationToken)
+        string output, CancellationToken cancellationToken, LocalEvidenceOutputClaim? claim = null)
     {
         var root = Path.GetFullPath(repository);
         var patch = await GitBytes(root, cancellationToken, "diff", "--no-ext-diff", "--no-textconv", "--unified=0", baseCommit, "--");
@@ -558,7 +558,7 @@ internal sealed class RepositoryGitChanges
         foreach (var relative in ParsePathList(await GitBytes(root, cancellationToken, "ls-files", "--others", "--exclude-standard", "-z")))
         {
             if (!paths.Any(path => path.Path == relative)) throw new InvalidOperationException("Local source changed before patch capture.");
-            var full = Path.Join(root, relative);
+            var full = PathUtils.PathUnder(root, relative);
             if (new FileInfo(full).LinkTarget is not null) continue;
             var info = new FileInfo(full);
             if (info.Length > MaximumOutputBytes) throw new InvalidOperationException("Untracked patch input exceeds its byte limit.");
@@ -577,7 +577,7 @@ internal sealed class RepositoryGitChanges
             bytes.Write(Encoding.UTF8.GetBytes(addition));
             if (bytes.Length > MaximumOutputBytes) throw new InvalidOperationException("Local patch exceeds its byte limit.");
         }
-        await File.WriteAllBytesAsync(output, bytes.ToArray(), cancellationToken);
+        await LocalEvidenceOutputClaim.WriteFileAsync(claim, output, bytes.ToArray(), cancellationToken);
     }
 
     /// <summary>Lists tracked files matching one Git pathspec, as validated repository-relative paths in index order.</summary>
