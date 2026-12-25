@@ -87,8 +87,7 @@ internal sealed class CoverageReloadIdentity
                 selected[i] = new(path, full, "", false) { InvocationDirectory = workingDirectory };
             }
 
-            var (dotNet, web) = CoverageReloadPlan.ReadInherited("coverage",
-                getEnvironmentVariable ?? Environment.GetEnvironmentVariable, Environment.GetEnvironmentVariables().Keys.Cast<string>());
+            var (dotNet, web) = CoverageReloadPlan.ReadInherited("coverage", getEnvironmentVariable);
             var inherited = TestConfigurationReload.Resolve(null, dotNet, web);
             if (inherited.Enabled is null) return null;
             var options = new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken };

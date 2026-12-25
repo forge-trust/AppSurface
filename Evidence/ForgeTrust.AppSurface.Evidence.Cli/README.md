@@ -107,6 +107,12 @@ The built-in `test` producer runs the test projects a policy declares and closes
 
 ### Protected prebuilt tests
 
+The [protected worker](ProtectedTestSandbox.cs) starts with a fixed environment. It clears both reload variables
+from the controller. The [runner](ProtectedTestBuild.cs) puts the reload default after the MSBuild diagnostic
+options for discovery and execution only. To exercise live JSON changes, set
+`--hostBuilder:reloadConfigOnChange=true` on the test host itself or use the
+[ordinary test workflow](#build-configuration-and-locked-restore) with an explicit environment setting.
+
 Use this pilot when the protected job already builds a single C# VSTest project. The observer requires a `Csc` task for that project, so F# and Visual Basic test projects cannot supply this proof. Replace **that** build step with `appsurface evidence prepare-tests`. Keep the candidate solution build separate. An existing directory of binaries has no independent record of how it was produced. Use the [ordinary test workflow](#build-configuration-and-locked-restore) if the worker cannot enforce isolation.
 
 Replace only the project's string path in the [first-run policy](#first-run) with the following object. Keep the filter or group and minimum. Upgrade readers before changing the policy. The [contract](../ForgeTrust.AppSurface.Evidence.Contracts/README.md#protected-test-build-contract) changes to 1.4 even for an unselected declaration.
@@ -322,7 +328,7 @@ For every declared project, in declaration order:
 4. **Discover** with `dotnet test --no-build --list-tests`. A listing with no test skips the run.
 5. **Run** with a TRX logger into a private scratch directory, then **reconcile** the listing with the results by test name.
 
-The [test source](DotnetCliTestRunSource.cs) captures the inherited reload choice once for filtered discovery,
+For ordinary runs, the [test source](DotnetCliTestRunSource.cs) captures the inherited reload choice once for filtered discovery,
 execution and the rerun hint. With both prefixes absent it appends the [inline default](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload)
 after the VSTest separator. The filter, listing option, logger and results directory precede that separator.
 Set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` before starting Evidence to test automatic reload.

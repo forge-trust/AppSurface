@@ -48,7 +48,17 @@ internal sealed record CoverageReloadPlan(TestReloadSnapshot Snapshot, CoverageR
         arguments.Add(InlineDefault);
     }
 
+    /// <summary>Reads both reload prefixes, including alternate spellings present in the invoking process.</summary>
+    /// <param name="project">Project or run label for redacted conflict diagnostics.</param>
+    /// <param name="read">Optional value lookup for the process keys. Defaults to the current environment.</param>
+    /// <remarks>Use the same lookup for receipt identity and launch. Isolated tests can supply explicit names below.</remarks>
+    internal static (string? DotNet, string? AspNetCore) ReadInherited(string project, Func<string, string?>? read = null) =>
+        ReadInherited(project, read ?? Environment.GetEnvironmentVariable, Environment.GetEnvironmentVariables().Keys.Cast<string>());
+
     /// <summary>Reads both inherited prefixes once, accounting for case and the .NET double-underscore alias.</summary>
+    /// <param name="project">Project or run label for redacted conflict diagnostics.</param>
+    /// <param name="read">Looks up each canonical key and any matching aliases.</param>
+    /// <param name="names">Environment names to inspect for aliases, including noncanonical spellings.</param>
     /// <remarks>Conflicting spellings have no stable winner on case-sensitive systems. Never expose their values.</remarks>
     internal static (string? DotNet, string? AspNetCore) ReadInherited(
         string project, Func<string, string?> read, IEnumerable<string> names)

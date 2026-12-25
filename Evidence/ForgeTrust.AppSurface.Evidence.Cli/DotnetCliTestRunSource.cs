@@ -86,13 +86,15 @@ internal interface ITestRunSource
 /// are not detected, and names that print identically are reported as ambiguous by the reconciler.
 /// </para>
 /// <para>
-/// The preview accepts one framework and no project run settings. It captures the inherited reload choices when the
-/// source is created, then checks them before discovery and execution. With neither prefix set, both commands
+/// The preview accepts one framework and no project run settings. Ordinary runs capture inherited reload choices when the
+/// source is created, then check them before discovery and execution. With neither prefix set, both commands
 /// append the same test-host default after the VSTest separator. Explicit .NET and web choices are inherited
 /// unchanged. Project inline settings are unsupported because the appended default would replace them.
 /// A changed or conflicting inherited choice stops the launch. Recheck project settings after a successful
 /// build because restore or build can introduce imports that were absent at initial evaluation.
 /// </para>
+/// <para>Protected runs use a fixed worker environment. <see cref="ProtectedTestBuild"/> adds the test-only
+/// default after its observation switches. Controller settings must not reach the worker.</para>
 /// </remarks>
 internal sealed class DotnetCliTestRunSource : ITestRunSource
 {
@@ -133,10 +135,12 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         _configuration = configuration;
         _lockedMode = lockedMode;
         _expectedFramework = expectedFramework;
-        _inherited = ReadInherited();
-        _reload = _inherited is { } inherited
-            ? TestConfigurationReload.Resolve(null, inherited.DotNet, inherited.AspNetCore)
-            : null;
+        if (expectedFramework is null)
+        {
+            _inherited = ReadInherited();
+            if (_inherited is { } inherited)
+                _reload = TestConfigurationReload.Resolve(null, inherited.DotNet, inherited.AspNetCore);
+        }
     }
 
     /// <inheritdoc />
@@ -451,8 +455,7 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
     {
         try
         {
-            return CoverageReloadPlan.ReadInherited("test", Environment.GetEnvironmentVariable,
-                Environment.GetEnvironmentVariables().Keys.Cast<string>());
+            return CoverageReloadPlan.ReadInherited("test");
         }
         catch (CoverageExecutionException)
         {
@@ -461,7 +464,8 @@ internal sealed class DotnetCliTestRunSource : ITestRunSource
         }
     }
 
-    private bool ReloadIsCurrent() => _inherited is { } inherited && ReadInherited() is { } current && inherited == current;
+    private bool ReloadIsCurrent() => _expectedFramework is not null
+        || _inherited is { } inherited && ReadInherited() is { } current && inherited == current;
 
     private static TestRunStep RefuseReload(TestRunStep step, TestRunReason failure) => step with
     {

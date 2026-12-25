@@ -705,8 +705,7 @@ internal static class CoverageRunDriverPreflight
         var testArguments = options.TestArguments;
         const string label = "coverage run";
         var inputs = new CoverageReloadArguments(label, testArguments, resolution.SolutionDirectory);
-        var (dotNet, aspNetCore) = CoverageReloadPlan.ReadInherited(label,
-            getEnvironmentVariable ?? Environment.GetEnvironmentVariable, Environment.GetEnvironmentVariables().Keys.Cast<string>());
+        var (dotNet, aspNetCore) = CoverageReloadPlan.ReadInherited(label, getEnvironmentVariable);
         var inherited = TestConfigurationReload.Resolve(null, dotNet, aspNetCore);
 
         var resourceInputs = options.ResourceInputs;

@@ -148,8 +148,7 @@ public sealed class CoverageFanInApplicabilityTests(CoverageFanInApplicabilityTe
     [InlineData(4, false)]
     public async Task V3ChargesCanonicalPrimaryOnceAndStillEnforcesTheCombinedRecordLimit(int limit, bool fits)
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         fixture.SetRecordLimit(limit);
 
@@ -189,8 +188,7 @@ public sealed class CoverageFanInApplicabilityTests(CoverageFanInApplicabilityTe
     [Fact]
     public async Task V3RejectsDifferentPrimaryFactsEvenWhenTheProjectionAndReceiptAgree()
     {
-        using var fixture = await Fixture.CreateAsync();
-        await fixture.SelectSourcePatchAsync();
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BothBranchesHit));
         await fixture.ComposeAsync([]);
