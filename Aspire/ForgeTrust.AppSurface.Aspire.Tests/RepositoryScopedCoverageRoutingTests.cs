@@ -26,6 +26,15 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         // A leaf package change runs only its affected tests plus package checks, and never the native matrix.
         { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs"], null, ["package-checks", "scoped-web-push"], false },
         { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs"], "coverage", ["scoped-web-push"], false },
+        { ["Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs"], null,
+            ["package-checks", "scoped-durable-testing"], false },
+        { ["PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/PostgreSqlFixture.cs"], null,
+            ["package-checks", "scoped-postgresql-testing"], false },
+        { ["Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs",
+            "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/PostgreSqlFixture.cs"], null,
+            ["package-checks", "scoped-durable-testing", "scoped-postgresql-testing"], false },
+        { ["Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs",
+            "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/packages.lock.json"], "coverage", ["solution-coverage"], true },
         // Source plus its tests selects both scoped routes; both stay cheap.
         { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs", "Web/ForgeTrust.AppSurface.Web.Push.Tests/X.cs"], "coverage",
             ["scoped-tests-web-push-tests", "scoped-web-push"], false },
@@ -105,7 +114,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         var nestedPolicy = ScopedCoverageProducer.NestedPolicy(producer, _repository);
         var nestedProducer = Assert.Single(Assert.Single(nestedPolicy.Profiles).Producers);
         // A mixed schedule can also have two slots. Require the plain schedule with no exclusive projects.
-        Assert.Equal(new EvidenceCoverageExecutionOptions(Parallelism: 2), nestedProducer.CoverageExecution);
+        Assert.Equal(new EvidenceCoverageExecutionOptions(Configuration: "Release", Parallelism: 2), nestedProducer.CoverageExecution);
     }
 
     [Theory]

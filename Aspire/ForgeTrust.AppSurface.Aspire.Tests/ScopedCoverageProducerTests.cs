@@ -91,15 +91,30 @@ public sealed class ScopedCoverageProducerTests : IDisposable
         return Assert.Single(profile.Producers, producer => producer.Id == id);
     }
 
-    [Fact]
-    public void NestedPolicy_IsolatesDurablePostgreSqlWithoutSerializingItsPeers()
+    [Theory]
+    [InlineData("scoped-durable-testing", "Durable/ForgeTrust.AppSurface.Durable.Testing", new string[]
+    {
+        "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj",
+        "Durable/ForgeTrust.AppSurface.Durable.Testing.Tests/ForgeTrust.AppSurface.Durable.Testing.Tests.csproj",
+    })]
+    [InlineData("scoped-postgresql-testing", "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing", new string[]
+    {
+        "Cli/ForgeTrust.AppSurface.Cli.Tests/ForgeTrust.AppSurface.Cli.Tests.csproj",
+        "Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj",
+        "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing.Tests/ForgeTrust.AppSurface.PostgreSql.Testing.Tests.csproj",
+    })]
+    public void NestedPolicy_IsolatesDurablePostgreSqlInEachTestingRoute(string route, string directory, string[] projects)
     {
         var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var outer = ReadCheckedInRoute(root, "scoped-durable-testing");
+        var outer = ReadCheckedInRoute(root, route);
 
         var policy = ScopedCoverageProducer.NestedPolicy(outer, root);
         var nested = Assert.Single(Assert.Single(policy.Profiles).Producers);
+        var scope = Assert.IsType<EvidenceCoverageScope>(nested.CoverageScope);
+        Assert.Equal(projects, scope.Projects);
+        Assert.Equal(directory + "/**", Assert.Single(scope.Sources).Pattern);
         var execution = Assert.IsType<EvidenceCoverageExecutionOptions>(nested.CoverageExecution);
+        Assert.Equal("Release", execution.Configuration);
         Assert.Equal(2, execution.Parallelism);
         Assert.Equal(["Durable/ForgeTrust.AppSurface.Durable.PostgreSql.Tests/ForgeTrust.AppSurface.Durable.PostgreSql.Tests.csproj"],
             execution.ExclusiveTestProjects);
