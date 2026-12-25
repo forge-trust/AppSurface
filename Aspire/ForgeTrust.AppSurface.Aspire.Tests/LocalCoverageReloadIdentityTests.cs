@@ -111,7 +111,14 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         var scopedInitial = await Capture(scoped);
         Assert.NotNull(initial);
         Assert.NotNull(scopedInitial);
-        Assert.NotEqual(initial, scopedInitial); // Release solution and default Debug scoped execution.
+        Assert.NotEqual(initial, scopedInitial); // Different producers bind distinct selections even in Release.
+        var producer = Assert.Single(scoped.Producers);
+        var release = scoped with { Producers = [producer with { CoverageExecution = new("Release") }] };
+        var debug = scoped with { Producers = [producer with { CoverageExecution = new("Debug") }] };
+        Assert.Equal(scopedInitial, await Capture(release));
+        var debugIdentity = await Capture(debug);
+        Assert.NotNull(debugIdentity);
+        Assert.NotEqual(scopedInitial, debugIdentity);
         Assert.Equal(initial, await Capture(solution));
 
         await fixture.ChangeAsync("Tests/policy.runsettings", Settings("false"));
@@ -263,7 +270,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
     {
         var (fixture, dotnet, sdk) = await CreateFixtureAsync();
         var profile = ScopedProfile();
-        var valid = EvaluationResult("Debug", "net10.0");
+        var valid = EvaluationResult("Release", "net10.0");
         foreach (var response in new[]
         {
             valid with { ExitCode = 1 },
@@ -272,14 +279,14 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
             valid with { StandardOutput = "" },
             valid with { StandardOutput = "{" },
             valid with { StandardOutput = "{}" },
-            EvaluationResult("Release", "net10.0"),
+            EvaluationResult("Debug", "net10.0"),
         })
         {
             Assert.Null(await LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile,
                 new RepositoryCommandSettlement(), (request, _) =>
                 {
                     Assert.Equal("msbuild", request.Arguments[0]);
-                    Assert.Contains("-property:Configuration=Debug", request.Arguments);
+                    Assert.Contains("-property:Configuration=Release", request.Arguments);
                     return Task.FromResult(response);
                 }, CancellationToken.None, sdk));
         }
@@ -312,7 +319,7 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
                     {
                         "msbuild", TestPathUtils.PathUnder(fixture.Root, "Tests", "Fixture.Tests.csproj"),
                         "-getProperty:Configuration,TargetFramework,TargetFrameworks,VSTestSetting,RunSettingsFilePath,VSTestCLIRunSettings",
-                        "-property:Configuration=Debug", "-nologo",
+                        "-property:Configuration=Release", "-nologo",
                     }, request.Arguments);
                     return Task.FromException<EvidenceCommandResult>(unexpected);
                 }, CancellationToken.None, sdk));

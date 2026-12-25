@@ -259,7 +259,7 @@ non-regular input, validation runs fresh.
 
 For coverage, the worktree receipt also binds the [shared reload identity](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageReloadIdentity.cs).
 The solution gate selects the solution's test projects in Release. A scoped gate selects its declared
-projects and uses its coverage configuration, which defaults to Debug. The validator evaluates each selected
+projects and uses its coverage configuration, which defaults to Release. The validator evaluates each selected
 framework with the same SDK, working directory and configuration as the coverage command. The identity includes
 the inherited reload choice, effective framework choices and the digest of each declared settings file.
 The archive check repeats this evaluation before admitting a hit and before publishing a reusable pass.
