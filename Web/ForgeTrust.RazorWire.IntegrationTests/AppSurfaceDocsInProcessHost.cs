@@ -137,7 +137,16 @@ internal sealed class AppSurfaceDocsInProcessHost : IAsyncDisposable
         return await StartAsync(ConfigureHostBuilder(builder, repoRoot, requestedBaseUrl).Build());
     }
 
-    private static IHostBuilder ConfigureHostBuilder(
+    /// <summary>
+    /// Configures a deferred Docs test host with the shared test reload defaults and listener settings.
+    /// </summary>
+    /// <param name="builder">The standalone or consumer fixture builder, before it is built.</param>
+    /// <param name="repoRoot">The content root for the host.</param>
+    /// <param name="requestedBaseUrl">The URL passed to Kestrel.</param>
+    /// <param name="configureServices">Optional service registration callback for this host.</param>
+    /// <returns>The configured builder, with explicit host settings preserved.</returns>
+    /// <remarks>Apply the defaults before building so the framework chooses its JSON reload providers once.</remarks>
+    internal static IHostBuilder ConfigureHostBuilder(
         IHostBuilder builder,
         string repoRoot,
         string requestedBaseUrl,
@@ -154,7 +163,7 @@ internal sealed class AppSurfaceDocsInProcessHost : IAsyncDisposable
             builder.ConfigureServices(configureServices);
         }
 
-        return builder;
+        return builder.WithTestWebConfigurationDefaults();
     }
 
     /// <summary>

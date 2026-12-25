@@ -373,23 +373,11 @@ public sealed partial class AppSurfaceAspireTestFixtureTests : IDisposable
     private static AspireHttpReadinessTarget Target => new("api", "http", "/health");
 
     private static AppSurfaceAspireProfileTestingBuilder CreateBuilder() => new(
-        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(AppSurfaceAspireTestFixtureTests).Assembly.GetName().Name,
-            ProjectDirectory = AppContext.BaseDirectory,
-            DisableDashboard = true,
-        }),
+        TestAppHost.CreateBuilder(),
         A.Fake<IAsyncDisposable>());
 
     private static DistributedApplication CreateApplication() =>
-        DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = [],
-            AssemblyName = typeof(AppSurfaceAspireTestFixtureTests).Assembly.GetName().Name,
-            ProjectDirectory = AppContext.BaseDirectory,
-            DisableDashboard = true,
-        }).Build();
+        TestAppHost.CreateBuilder().Build();
 
     private static AppSurfaceAspireTestFixture.FixtureOperations CreateOperations(
         DistributedApplication application,

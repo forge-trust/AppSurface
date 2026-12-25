@@ -3,6 +3,10 @@ using CliFx;
 using CliFx.Binding;
 using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -55,6 +59,8 @@ public partial class CommandServiceTests
 
     private class TestModule : IAppSurfaceHostModule
     {
+        public bool ApplyTestDefaults { get; init; } = true;
+
         public void ConfigureServices(StartupContext context, IServiceCollection services)
         {
         }
@@ -67,6 +73,10 @@ public partial class CommandServiceTests
             StartupContext context,
             IHostBuilder builder)
         {
+            if (ApplyTestDefaults)
+            {
+                builder.WithTestConfigurationDefaults();
+            }
         }
 
         public void ConfigureHostAfterServices(
@@ -74,6 +84,140 @@ public partial class CommandServiceTests
             IHostBuilder builder)
         {
         }
+    }
+
+    /// <summary>Captures the bound arguments for the reload startup tests.</summary>
+    /// <param name="tracker">The tracker registered with the current host.</param>
+    [Command("reload-probe export")]
+    public partial class ReloadProbeCommand(ExecutionTracker tracker) : ICommand
+    {
+        [CommandParameter(0)] public required string Target { get; set; }
+        [CommandOption("count")] public int Count { get; set; }
+        [CommandOption("force")] public bool Force { get; set; }
+        [CommandOption("label")] public string? Label { get; set; }
+
+        public ValueTask ExecuteAsync(IConsole console)
+        {
+            tracker.ReloadProbe.TrySetResult(new(Target, Count, Force, Label));
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task ConsoleStartup_PreservesCommandArgumentsAndUsesDefaultJsonPolicy()
+    {
+        string[] args = ["reload-probe", "export", "folder with spaces", "--count", "42", "--label", "two words", "--force"];
+        var original = args.ToArray();
+        using var files = new ProbeFiles();
+        using var console = new FakeInMemoryConsole();
+        using var host = BuildProbeHost(args, files.Root, console);
+        var tracker = host.Services.GetRequiredService<ExecutionTracker>();
+        var previousProvider = CommandService.PrimaryServiceProvider;
+        try
+        {
+            var config = Assert.IsAssignableFrom<IConfigurationRoot>(host.Services.GetRequiredService<IConfiguration>());
+            var json = Assert.Single(config.Providers.OfType<JsonConfigurationProvider>(), p => p.Source.Path == "appsettings.json");
+            var invocation = new EnvironmentVariablesConfigurationProvider("DOTNET_");
+            invocation.Load();
+            var hasChoice = invocation.TryGet("hostBuilder:reloadConfigOnChange", out var choice);
+            Assert.Equal(hasChoice && bool.Parse(choice!), json.Source.ReloadOnChange);
+            Assert.Equal("configured", config["Probe"]);
+            Assert.Same(args, host.Services.GetRequiredService<StartupContext>().Args);
+
+            await host.StartAsync();
+            try
+            {
+                var result = await tracker.ReloadProbe.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(new ReloadProbeResult("folder with spaces", 42, true, "two words"), result);
+                Assert.Equal(original, args);
+            }
+            finally
+            {
+                await host.StopAsync();
+            }
+        }
+        finally
+        {
+            CommandService.PrimaryServiceProvider = previousProvider;
+        }
+    }
+
+    [Theory]
+    [InlineData(new[] { "reload-probe", "export" }, "parameter")]
+    [InlineData(new[] { "reload-probe", "export", "target", "--label" }, null)]
+    [InlineData(new[] { "reload-probe", "export", "target", "--count", "invalid" }, "FormatException")]
+    [InlineData(new[] { "reload-probe", "export", "target", "--lable", "value" }, "lable")]
+    public async Task ConsoleStartup_PreservesCliBindingAndDiagnostics(string[] args, string? diagnostic)
+    {
+        using var files = new ProbeFiles();
+        var previousProvider = CommandService.PrimaryServiceProvider;
+        try
+        {
+            var original = await ExecuteAsync(applyDefaults: false);
+            var managed = await ExecuteAsync(applyDefaults: true);
+            Assert.Equal(original, managed);
+            if (diagnostic is null)
+            {
+                // CliFx accepts a trailing nullable string option without a value.
+                Assert.Equal(0, managed.ExitCode);
+                Assert.NotNull(managed.Result);
+            }
+            else
+            {
+                Assert.NotEqual(0, managed.ExitCode);
+                Assert.Contains(diagnostic, managed.Error, StringComparison.OrdinalIgnoreCase);
+                Assert.Null(managed.Result);
+            }
+        }
+        finally
+        {
+            CommandService.PrimaryServiceProvider = previousProvider;
+        }
+
+        async Task<(int ExitCode, string Error, ReloadProbeResult? Result)> ExecuteAsync(bool applyDefaults)
+        {
+            var input = args.ToArray();
+            using var console = new FakeInMemoryConsole();
+            using var host = BuildProbeHost(input, files.Root, console, applyDefaults);
+            var tracker = host.Services.GetRequiredService<ExecutionTracker>();
+            // This boundary returns parse errors without changing the process exit code.
+            var service = Assert.Single(host.Services.GetServices<IHostedService>().OfType<CommandService>());
+            var code = await service.ExecuteCommandAsync(host.Services);
+            Assert.Same(input, host.Services.GetRequiredService<StartupContext>().Args);
+            Assert.Equal(args, input);
+            var result = tracker.ReloadProbe.Task.IsCompletedSuccessfully ? await tracker.ReloadProbe.Task : null;
+            return (code, console.ReadErrorString(), result);
+        }
+    }
+
+    private static IHost BuildProbeHost(
+        string[] args,
+        string root,
+        IConsole console,
+        bool applyDefaults = true) =>
+        ((IAppSurfaceStartup)new ProbeStartup())
+        .CreateHostBuilder(new StartupContext(args, new TestModule { ApplyTestDefaults = applyDefaults }))
+        .UseContentRoot(root)
+        .UseEnvironment(Environments.Production)
+        .ConfigureServices(services =>
+        {
+            services.AddSingleton(console);
+            services.AddSingleton<ExecutionTracker>();
+        })
+        .Build();
+
+    private sealed class ProbeStartup : ConsoleStartup<TestModule>;
+
+    private sealed class ProbeFiles : IDisposable
+    {
+        public string Root { get; } = Directory.CreateTempSubdirectory("appsurface-console-t3-").FullName;
+
+        public ProbeFiles()
+        {
+            File.WriteAllText(TestPathUtils.PathUnder(Root, "appsettings.json"), """{"Probe":"configured"}""");
+        }
+
+        public void Dispose() => Directory.Delete(Root, recursive: true);
     }
 
     [Fact]

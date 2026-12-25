@@ -25,6 +25,45 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         return assembly.ToArray();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResourceQueue_RechecksGeneratedSettingsBeforeLaunchingGrantedTests(bool splitHosts)
+    {
+        using var fixture = Fixture.Create();
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        var path = TestPathUtils.PathUnder(fixture.Root, "generated.runsettings");
+        File.WriteAllText(path, "<RunSettings />");
+        runner.AfterBuild = () => File.WriteAllText(path,
+            CoverageRunSettingsFixture.Settings(TestConfigurationReload.DotNetKey, "true"));
+        var property = "--p:RunSettingsFilePath=" + path;
+        var request = fixture.Request() with
+        {
+            Build = splitHosts,
+            NoBuild = false,
+            TestHosts = splitHosts,
+            TestArguments = [property],
+            ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 },
+        };
+
+        var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var build = Assert.Single(runner.Commands, command => command[0] == "build");
+        Assert.Contains(property, build);
+        var tests = runner.Commands.Where(command => command[0] == "test").ToArray();
+        Assert.Equal(splitHosts ? 4 : 0, tests.Count(command => command.Contains("--list-tests")));
+        Assert.Equal(splitHosts ? 3 : 1, tests.Count(command => command.Contains("--collect:XPlat Code Coverage")));
+        Assert.All(tests, command =>
+        {
+            Assert.Single(command, argument => argument == property);
+            Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, command);
+        });
+        using var timings = fixture.ReadTimings();
+        Assert.Equal(1, timings.RootElement.GetProperty("peakResourceUsage").GetProperty("postgres").GetInt32());
+    }
+
     [Fact]
     public async Task ResourceQueue_IndependentInvocationsDoNotShareCapacity()
     {
@@ -293,7 +332,13 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         }, console, CancellationToken.None);
         Assert.True(result.Success);
         var output = TestPathUtils.PathUnder(fixture.Root, "redirected");
-        Assert.Contains(runner.Commands, a => a.Contains($"-property:OutputPath={output}"));
+        var evaluations = runner.Commands.Where(a => a[0] == "msbuild").ToArray();
+        Assert.NotEmpty(evaluations);
+        Assert.All(evaluations, command =>
+        {
+            Assert.Contains($"-property:OutputPath=\"{output}\"", command);
+            Assert.Contains("-property:_CommandLineDefinedOutputPath=true", command);
+        });
         Assert.Contains("ASCOV149 Resource 'database'", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "build");
     }
@@ -317,16 +362,28 @@ public sealed partial class CoverageRunTestHostWorkflowTests
     }
 
     [Fact]
-    public async Task ResourceQueue_UnsupportedArgumentsDoNotChangeUnrestrictedExecution()
+    public async Task ResourceQueue_BareEnvironmentNamePreservesUnrestrictedExecution()
     {
         using var fixture = Fixture.Create("");
         using var console = new FakeInMemoryConsole();
         var runner = fixture.ResourceRunner();
         var result = await fixture.Workflow(runner).RunAsync(
-            fixture.Request() with { TestArguments = ["@options.rsp"] }, console, CancellationToken.None);
+            fixture.Request() with { TestArguments = ["--environment", "CI"] }, console, CancellationToken.None);
         Assert.True(result.Success);
         Assert.Contains("metadata is incomplete", console.ReadErrorString(), StringComparison.Ordinal);
-        Assert.Contains(runner.Commands, a => a[0] == "test" && a.Contains("@options.rsp"));
+        Assert.Contains(runner.Commands, a => a[0] == "test" && a.Contains("--environment") && a.Contains("CI"));
+    }
+
+    [Fact]
+    public async Task ResourceQueue_UnrestrictedRunRejectsResponseFilesBeforeDiscovery()
+    {
+        using var fixture = Fixture.Create("");
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        var error = await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(
+            fixture.Request() with { TestArguments = ["@options.rsp"] }, console, CancellationToken.None));
+        Assert.Contains("ASCOV117", error.Message, StringComparison.Ordinal);
+        Assert.Empty(runner.Commands);
     }
 
     [Theory]

@@ -27,6 +27,8 @@ internal static partial class PathPolicyCompilation
             var pending = owners.Where(key => !workspace.IsCaptured(key)).ToArray();
             var plan = PathPolicyCapturePlan.Create(workspace.SnapshotRoot, workspace.Configuration,
                 graph, pending, eligible, cancellationToken);
+            workspace.ReportProgress?.Invoke($"scheduling {pending.Length} project contexts: " +
+                $"{plan.IndividualFirst.Count} ordered individually, {plan.Batches.Length} batches");
             if (firstPass)
             {
                 firstPass = false;
@@ -108,8 +110,7 @@ internal static partial class PathPolicyCompilation
         var request = new PathPolicyBatchRequest(settings, dependencies, includesNested);
         var (directory, driver, targets) = await WriteBatchBuildFilesAsync(workspace.ScratchRoot, group, request, cancellationToken)
             .ConfigureAwait(false);
-        // Debug and Release can be building concurrently on the same runner.
-        var nodes = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+        var nodes = Math.Clamp(Environment.ProcessorCount, 1, 4);
         var arguments = settings.CaptureArguments(driver);
         arguments.AddRange(["-nologo", "-v:q", $"-m:{nodes}",
             $"-p:{PathPolicyMsBuild.CaptureImportProperty}={PathPolicyMsBuild.EscapePath(targets)}"]);
@@ -126,6 +127,7 @@ internal static partial class PathPolicyCompilation
             await File.ReadAllTextAsync(PathPolicyBatchRequest.DecisionFile(directory), cancellationToken))!;
         if (decision.BatchOwners.Length > 0)
         {
+            workspace.ReportProgress?.Invoke($"batch admitted {decision.BatchOwners.Length} of {group.Length} owners");
             var admitted = decision.BatchOwners.ToHashSet(PathComparer);
             await ReadBatchCapturesAsync(workspace, directory, group.Where(key => admitted.Contains(key.ProjectPath)),
                 cancellationToken).ConfigureAwait(false);
@@ -164,17 +166,26 @@ internal static partial class PathPolicyCompilation
                 new XElement("MSBuild", new XAttribute("Projects", "@(_PathPolicyProjects)"),
                     new XAttribute("Targets", PathPolicyMsBuild.CaptureTarget), new XAttribute("BuildInParallel", "true"))));
         await File.WriteAllTextAsync(driver, traversal.ToString(), cancellationToken);
-        var capture = new XElement("Project",
-            new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyCaptureTask).FullName!),
-                new XAttribute("AssemblyFile", PathPolicyMsBuild.ValidatorReference)),
-            new XElement("Target", new XAttribute("Name", PathPolicyMsBuild.CaptureTarget), new XAttribute("DependsOnTargets", "Build"),
-                new XElement(nameof(PathPolicyCaptureTask),
-                    new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
-                    new XAttribute(nameof(PathPolicyCaptureTask.Directory), escapedDirectory),
-                    CaptureFields.TaskBindings())));
+        var capture = new XElement("Project");
+        AddCaptureTarget(capture, directory, new XAttribute("DependsOnTargets", "Build"));
         await File.WriteAllTextAsync(targets, capture.ToString(), cancellationToken);
         return (directory, driver, targets);
     }
+
+    /// <summary>Adds the same compiler response task to both solution and batch imports.</summary>
+    /// <remarks>The caller supplies the trigger. A traversal invokes the target directly, while a solution hooks CoreCompile.</remarks>
+    private static void AddCaptureTarget(XElement project, string directory, params XAttribute[] trigger) =>
+        project.Add(
+            new XElement("UsingTask", new XAttribute("TaskName", typeof(PathPolicyCaptureTask).FullName!),
+                new XAttribute("AssemblyFile", PathPolicyMsBuild.ValidatorReference)),
+            new XElement("Target", new XAttribute("Name", PathPolicyMsBuild.CaptureTarget), trigger,
+                new XElement(nameof(PathPolicyCaptureTask),
+                    new XAttribute(nameof(PathPolicyCaptureTask.ProjectPath), "$(MSBuildProjectFullPath)"),
+                    new XAttribute(nameof(PathPolicyCaptureTask.Directory), PathPolicyMsBuild.EscapePath(directory)),
+                    // The SDK deliberately omits global usings and framework attributes from FileWrites.
+                    new XAttribute(nameof(PathPolicyCaptureTask.BuildOutputs),
+                        "@(FileWrites);$(GeneratedGlobalUsingsFile);$(TargetFrameworkMonikerAssemblyAttributesPath)"),
+                    CaptureFields.TaskBindings())));
 
     /// <summary>Loads responses for owners that remained compatible after restore. Empty arguments request individual recapture.</summary>
     private static async Task ReadBatchCapturesAsync(CompilerWorkspace workspace, string directory,
@@ -186,7 +197,7 @@ internal static partial class PathPolicyCompilation
         foreach (var key in group)
         {
             var owner = workspace.OwnerFor(key);
-            var file = CaptureFile(directory, key.ProjectPath, key.TargetFramework);
+            var file = key.CaptureFile(directory);
             if (!File.Exists(file))
                 throw new InvalidOperationException($"SDK returned no compiler response for '{owner}'.");
             var capture = JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file, cancellationToken))!;
@@ -197,14 +208,10 @@ internal static partial class PathPolicyCompilation
                     await workspace.Models.BuildAsync(owner, capture, key.ProjectPath, cancellationToken, references));
         }
     }
-
-    /// <summary>Names a compiler response by absolute project and framework within a configuration's batch.</summary>
-    internal static string CaptureFile(string directory, string project, string framework) =>
-        PathUtils.PathUnder(directory, Hash(project + "|" + framework) + ".json");
 }
 
 /// <summary>Records the completed SDK build's compiler command line for one selected project.</summary>
-/// <remarks>Only the path-policy traversal target invokes this task. Project references run their normal Build target.</remarks>
+/// <remarks>The solution and supplemental traversals use the same compiler response format.</remarks>
 public sealed class PathPolicyCaptureTask : ITask
 {
     /// <inheritdoc />
@@ -237,13 +244,20 @@ public sealed class PathPolicyCaptureTask : ITask
     /// <summary>Gets or sets the restored package root, when provided by the SDK.</summary>
     public string Packages { get; set; } = "";
 
+    /// <summary>Gets or sets outputs declared by this build. Only these generated inputs may supplement tracked checkout sources.</summary>
+    public ITaskItem[] BuildOutputs { get; set; } = [];
+
     /// <summary>Writes a single compiler response to the batch directory.</summary>
     /// <returns>True after the response has been written. Write errors fail the build.</returns>
     public bool Execute()
     {
-        var file = PathPolicyCompilation.CaptureFile(Directory, ProjectPath, Framework);
+        var file = new ProjectCaptureKey(ProjectPath, Framework).CaptureFile(Directory);
         var capture = new CompilerCapture(Framework, CompilerCapture.ParseTestFlag(IsTest),
-            Arguments.Select(item => item.ItemSpec).ToArray(), Generated, Packages);
+            Arguments.Select(item => item.ItemSpec).ToArray(), Generated, Packages)
+        {
+            GeneratedInputs = BuildOutputs.Where(item => item.ItemSpec.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                .Select(item => item.GetMetadata("FullPath")).ToArray(),
+        };
         File.WriteAllText(file, JsonSerializer.Serialize(capture));
         return true;
     }

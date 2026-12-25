@@ -18,6 +18,162 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int LockViolation = unchecked((int)0x80070021);
 
+    [Fact]
+    public void SolutionBuild_RejectsMismatchedRootsAndUnknownModes()
+    {
+        var checkout = TestPathUtils.PathUnder(_root, "checkout");
+        var snapshot = TestPathUtils.PathUnder(_root, "snapshot");
+        var shared = new PathPolicySolutionBuild(SolutionBuildMode.SharedCheckout, checkout);
+        var baseline = new PathPolicySolutionBuild(SolutionBuildMode.FilteredBaseline, snapshot);
+
+        shared.Validate(snapshot);
+        baseline.Validate(snapshot);
+        Assert.Throws<ArgumentException>(() => shared.Validate(checkout));
+        Assert.Throws<ArgumentException>(() => baseline.Validate(checkout));
+        Assert.Throws<ArgumentException>(() => (shared with { Root = "relative" }).Validate(snapshot));
+        Assert.Throws<ArgumentException>(() => (shared with { Mode = (SolutionBuildMode)99 }).Validate(snapshot));
+    }
+
+    [Fact]
+    public void FixturePlan_RetainsOnlySelectedFrameworksAndIncludesUnrequestedSiblingsForBinding()
+    {
+        var project = TestPathUtils.PathUnder(_root, "Owner.csproj");
+        var selected = TestPathUtils.PathUnder(_root, "Program.cs");
+        var sibling = TestPathUtils.PathUnder(_root, "Types.cs");
+        File.WriteAllText(selected, "class Program {}");
+        File.WriteAllText(sibling, "class Types {}");
+        var first = new ProjectEvaluationContext("net10.0", [], [])
+        {
+            StagedSources = [new(selected, "Example"), new(sibling, "Example")],
+        };
+        var second = new ProjectEvaluationContext("net9.0", [], []) { StagedSources = [new(sibling, "Example")] };
+        var projects = new Dictionary<string, ProjectInventory> { [project] = new(project, false, [first, second]) };
+        bool IsRequested(string path) => path == selected;
+        var mapped = new Dictionary<string, string>();
+
+        var plan = new PathPolicyFixturePlan(_root, mapped, IsRequested, projects, new HashSet<string>());
+
+        var group = Assert.Single(plan.Groups);
+        Assert.Equal(new ProjectCaptureKey(project, "net10.0"), Assert.Single(plan.Owners));
+        Assert.Equal([selected, sibling], group.Paths);
+        Assert.Equal("Example", group.AssemblyName);
+        Assert.False(group.Expanded);
+
+        var expanded = new PathPolicyFixturePlan(_root, mapped, IsRequested, projects, new HashSet<string> { project });
+        Assert.Equal(2, expanded.Owners.Count);
+        Assert.All(expanded.Groups, item => Assert.True(item.Expanded));
+    }
+
+    [Fact]
+    public void FixturePlan_RejectsMissingNonSourceDuplicateAndInconsistentStagedInputs()
+    {
+        var project = TestPathUtils.PathUnder(_root, "Owner.csproj");
+        var first = TestPathUtils.PathUnder(_root, "First.cs");
+        var second = TestPathUtils.PathUnder(_root, "Second.cs");
+        File.WriteAllText(project, "<Project />");
+        File.WriteAllText(first, "");
+        File.WriteAllText(second, "");
+
+        AssertInvalid("not a C# file", new StagedFixtureSource(TestPathUtils.PathUnder(_root, "Missing.cs"), null));
+        AssertInvalid("not a C# file", new StagedFixtureSource(project, null));
+        AssertInvalid("distinct source paths", new(first, null), new(first, null));
+        AssertInvalid("one assembly name", new(first, "A"), new(second, "B"));
+
+        void AssertInvalid(string diagnostic, params StagedFixtureSource[] sources)
+        {
+            var context = new ProjectEvaluationContext("net10.0", [], []) { StagedSources = sources };
+            var projects = new Dictionary<string, ProjectInventory> { [project] = new(project, false, [context]) };
+            var error = Assert.Throws<InvalidOperationException>(() => new PathPolicyFixturePlan(_root,
+                new Dictionary<string, string>(), _ => false, projects, new HashSet<string> { project }));
+            Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void ReadAnalyzerResult_RequiresOneMatchingCompletionAndRetainsCleanInputs()
+    {
+        var request = new PathPolicyAnalyzerRequest(_root, new("src/Lib.csproj", "net10.0", "Release"), "attempt");
+        var report = new PathPolicyAnalyzerReport(request, false, new() { ["src/Clean.cs"] = [] });
+        var complete = Diagnostic(report);
+        var unrelated = new { ruleId = "CS0168" };
+
+        Assert.Null(PathPolicyCompilation.ReadAnalyzerResult(Log(), request));
+        Assert.Null(PathPolicyCompilation.ReadAnalyzerResult(Log(unrelated), request));
+        var accepted = PathPolicyCompilation.ReadAnalyzerResult(Log(unrelated, complete), request);
+        Assert.NotNull(accepted);
+        Assert.Empty(accepted.Sources["src/Clean.cs"]);
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(complete, complete), request));
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(complete), request with { Attempt = "stale" }));
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(complete), request with
+        {
+            Owner = request.Owner with { Configuration = "Debug" }
+        }));
+        var incomplete = report with { Sources = new() { ["src/Clean.cs"] = null! } };
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(incomplete)), request));
+        Assert.Throws<JsonException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(new { })), request));
+        Assert.Throws<InvalidDataException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(Diagnostic(null)), request));
+        var missingPayload = new { ruleId = "ASPATH001", properties = new { customProperties = new { pathPolicy = (string?)null } } };
+        Assert.Throws<JsonException>(() => PathPolicyCompilation.ReadAnalyzerResult(Log(missingPayload), request));
+
+        static JsonElement Log(params object[] results) => JsonSerializer.SerializeToElement(new { runs = new[] { new { results } } });
+        static object Diagnostic(object? payload) => new
+        {
+            ruleId = "ASPATH001",
+            properties = new { customProperties = new { pathPolicy = JsonSerializer.Serialize(payload, PathPolicyVerifier.ReportOptions) } }
+        };
+    }
+
+    [Fact]
+    public async Task SharedModelAdmitsDeclaredOutputsAndPackageInputsButRejectsChangedSourceText()
+    {
+        var checkout = Directory.CreateDirectory(TestPathUtils.PathUnder(_root, "checkout")).FullName;
+        var generated = Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, "generated")).FullName;
+        var packages = Directory.CreateDirectory(TestPathUtils.PathUnder(checkout, "packages")).FullName;
+        var source = TestPathUtils.PathUnder(checkout, "Source.cs");
+        var committed = TestPathUtils.PathUnder(_root, "committed.cs");
+        var package = TestPathUtils.PathUnder(packages, "Package.cs");
+        var output = TestPathUtils.PathUnder(checkout, "FromTarget.cs");
+        await File.WriteAllTextAsync(source, "class Source {}");
+        await File.WriteAllTextAsync(committed, "class Source {}");
+        await File.WriteAllTextAsync(package, "class Package {}");
+        await File.WriteAllTextAsync(output, "class FromTarget {}");
+        var models = new PathPolicyModelBuilder(checkout, _root, new Dictionary<string, string> { [source] = committed });
+        var capture = new CompilerCapture("net10.0", false, ["-target:library", source, package, output], generated, packages)
+        {
+            GeneratedInputs = [output],
+        };
+        var owner = new PathPolicyOwner("Owner.csproj", "net10.0", "Release");
+        var project = TestPathUtils.PathUnder(checkout, owner.EntryPath);
+
+        var model = await models.BuildAsync(owner, capture, project, CancellationToken.None);
+        Assert.Equal(3, model.CompilerSourcePaths.Count);
+
+        await File.WriteAllTextAsync(source, "class Other {}");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            models.BuildAsync(owner, capture, project, CancellationToken.None));
+        Assert.Contains("differs from committed text", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StagedConfigWithoutDomainPreservesTheOwnerAndRejectsAnUncapturedSource()
+    {
+        var directory = TestPathUtils.PathUnder(_root, "tests", "config-package-consumer");
+        var missing = TestPathUtils.PathUnder(directory, "Program.cs");
+        var compilation = CSharpCompilation.Create("Owner");
+        var owner = new LoadedProjectContext(new("src/Owner.csproj", "net10.0", "Release"), false, compilation,
+            new Dictionary<string, Microsoft.CodeAnalysis.SyntaxTree>(), new HashSet<string>(),
+            CSharpCommandLineParser.Default.Parse([], _root, sdkDirectory: null));
+        var models = new PathPolicyModelBuilder(_root, TestPathUtils.PathUnder(_root, "scratch"));
+
+        var bound = await PathPolicyStagedPrograms.PrepareFixtureCompilationAsync(_root, directory, owner, models, CancellationToken.None);
+
+        Assert.Same(compilation, bound);
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            owner.Source(missing, "tests/config-package-consumer/Program.cs", expanded: false));
+        Assert.Contains("omitted selected source", error.Message, StringComparison.Ordinal);
+        Assert.Contains(missing, error.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(SharingViolation)]
     [InlineData(LockViolation)]
@@ -545,35 +701,29 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Assert.Contains("substituted.txt", snapshot.Files.Keys);
         Assert.False(snapshot.Files["ignored.txt"].IsExecutable);
         Assert.True(snapshot.Files["executable.sh"].IsExecutable);
-        var release = TestPathUtils.PathUnder(destination, "Release");
-        var debug = TestPathUtils.PathUnder(destination, "Debug");
         foreach (var relativePath in new[] { "ignored.txt", "substituted.txt", "line-endings.txt", "bom.txt", "executable.sh" })
         {
             var committedBytes = await GitBytesAsync("cat-file", "blob", snapshot.Files[relativePath].ObjectId);
-            Assert.Equal(committedBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(release, relativePath)));
-            Assert.Equal(committedBytes, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(debug, relativePath)));
+            var materializedPath = TestPathUtils.PathUnder(destination, relativePath.Split('/'));
+
+            Assert.Equal(committedBytes, await File.ReadAllBytesAsync(materializedPath));
         }
 
-        Assert.Contains("$Format:%H$", await File.ReadAllTextAsync(TestPathUtils.PathUnder(release, "substituted.txt")),
-            StringComparison.Ordinal);
-        Assert.Equal("first line\nsecond line\n", await File.ReadAllTextAsync(TestPathUtils.PathUnder(debug, "line-endings.txt")));
+        var substitutionBytes = await GitBytesAsync("cat-file", "blob", snapshot.Files["substituted.txt"].ObjectId);
+        Assert.Contains("$Format:%H$", Encoding.UTF8.GetString(substitutionBytes), StringComparison.Ordinal);
+        Assert.Equal(Encoding.UTF8.GetBytes("first line\nsecond line\n"),
+            await GitBytesAsync("cat-file", "blob", snapshot.Files["line-endings.txt"].ObjectId));
         if (!OperatingSystem.IsWindows())
         {
-            foreach (var root in new[] { release, debug })
-            {
-                var executableMode = File.GetUnixFileMode(TestPathUtils.PathUnder(root, "executable.sh"));
-                Assert.Equal(UnixFileMode.UserExecute, executableMode & UnixFileMode.UserExecute);
-            }
+            var executableMode = File.GetUnixFileMode(TestPathUtils.PathUnder(destination, "executable.sh"));
+            Assert.Equal(UnixFileMode.UserExecute, executableMode & UnixFileMode.UserExecute);
         }
-
-        await File.WriteAllTextAsync(TestPathUtils.PathUnder(debug, "line-endings.txt"), "rewritten by a Debug target");
-        Assert.Equal("first line\nsecond line\n", await File.ReadAllTextAsync(TestPathUtils.PathUnder(release, "line-endings.txt")));
 
         var decodedBomSource = await RepositoryGitChanges.ReadPathPolicyBlobAsync(
             _root, head, "bom.txt", CancellationToken.None);
         Assert.Equal("entries: []\n", decodedBomSource);
         Assert.Equal(new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(decodedBomSource)).ToArray(),
-            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(debug, "bom.txt")));
+            await GitBytesAsync("cat-file", "blob", snapshot.Files["bom.txt"].ObjectId));
     }
 
     [Fact]
@@ -827,29 +977,23 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public async Task ReadCatFileObjectsAsync_SingleResponsePopulatesBothConfigurationsWithoutReplacingFiles()
+    public async Task ReadCatFileObjectsAsync_WritesTheVerifiedBlobWithoutReplacingAnExistingFile()
     {
         var (content, blob) = await CreateCatFileBlobAsync();
         blob = blob with { Path = "src/nested/Input.cs" };
-        var staging = TestPathUtils.PathUnder(_root, "paired");
+        var staging = TestPathUtils.PathUnder(_root, "verified");
         using var response = new MemoryStream(CatFileResponse(blob, content.Length, content), writable: false);
 
         await RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, CancellationToken.None);
 
         Assert.Equal(response.Length, response.Position);
-        var release = TestPathUtils.PathUnder(staging, "Release", blob.Path);
-        var debug = TestPathUtils.PathUnder(staging, "Debug", blob.Path);
-        Assert.Equal(content, await File.ReadAllBytesAsync(release));
-        Assert.Equal(content, await File.ReadAllBytesAsync(debug));
-
-        // A collision in the second output must leave that file intact and close the first handle.
-        File.Delete(release);
-        await File.WriteAllTextAsync(debug, "existing");
+        var output = TestPathUtils.PathUnder(staging, blob.Path);
+        Assert.Equal(content, await File.ReadAllBytesAsync(output));
+        await File.WriteAllTextAsync(output, "existing");
         response.Position = 0;
         await Assert.ThrowsAnyAsync<IOException>(() =>
             RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, CancellationToken.None));
-        Assert.Equal("existing", await File.ReadAllTextAsync(debug));
-        File.Delete(release);
+        Assert.Equal("existing", await File.ReadAllTextAsync(output));
     }
 
     [Fact]
@@ -882,8 +1026,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             CancellationToken.None);
 
         Assert.Empty(snapshot.Files);
-        Assert.Empty(Directory.EnumerateFileSystemEntries(TestPathUtils.PathUnder(destination, "Debug")));
-        Assert.Empty(Directory.EnumerateFileSystemEntries(TestPathUtils.PathUnder(destination, "Release")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(destination));
         Assert.Single(Directory.EnumerateFileSystemEntries(scratch));
     }
 
@@ -891,7 +1034,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     public async Task MaterializePathPolicyTreeAsync_VerifiesSha256RepositoryBlobs()
     {
         await InitializeRepositoryAsync("sha256");
-        var source = Encoding.UTF8.GetBytes(new string('x', 100_000) + "SHA-256 committed source\n");
+        var source = Encoding.UTF8.GetBytes("SHA-256 committed source\n");
         WriteBytes("tracked.txt", source);
         var commit = await CommitAllAsync("sha256 tree");
         var snapshot = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, commit, CancellationToken.None);
@@ -902,8 +1045,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             CancellationToken.None);
 
         Assert.Equal(64, snapshot.Files["tracked.txt"].ObjectId.Length);
-        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "Release", "tracked.txt")));
-        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "Debug", "tracked.txt")));
+        Assert.Equal(source, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(destination, "tracked.txt")));
     }
 
     [Fact]

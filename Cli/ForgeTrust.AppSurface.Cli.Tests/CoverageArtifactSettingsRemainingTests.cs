@@ -1,7 +1,7 @@
-using System.Text.Json;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using static ForgeTrust.AppSurface.Cli.Tests.CoverageCapabilityFixture;
 using CoverageArtifactSettingsResult = ForgeTrust.AppSurface.Evidence.Coverage.CoverageArtifactSettingsResult;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -130,7 +130,7 @@ public sealed class CoverageArtifactSettingsRemainingTests
             Project(temp.Path),
             "net10.0",
             Capability("inherited.runsettings"),
-            ["-p", "RunSettingsFilePath=", "--settings=selected.runsettings"]);
+            ["-p", "VSTestSetting=", "--settings=selected.runsettings"]);
 
         Assert.Equal("unknown", result.State);
         Assert.Equal("settings-overrides-conflict", result.Cause);
@@ -138,23 +138,21 @@ public sealed class CoverageArtifactSettingsRemainingTests
     }
 
     [Fact]
-    public void RelativeSettingsCannotResolveWhenProjectDirectoryCannotBeDerived()
+    public void RelativePropertiesRequireAnAbsoluteProjectFilePath()
     {
         using var temp = TestDirectory.Create();
         var fileAtRoot = new CoverageRunProject("Sample.csproj", Path.GetPathRoot(temp.Path)!, "fixture", false);
-        var parentWouldEscapeRoot = new CoverageRunProject(
-            "nested/Sample.csproj",
-            TestPathUtils.PathUnder(Path.GetPathRoot(temp.Path)!, "Sample.csproj"),
-            "fixture",
-            false);
+        var project = new CoverageRunProject("nested/Sample.csproj", TestPathUtils.PathUnder(temp.Path, "Sample.csproj"), "fixture", false);
+        var settings = TestPathUtils.PathUnder(temp.Path, "selected.runsettings");
+        File.WriteAllText(settings, "<RunSettings />");
 
         var missingParent = Observe(fileAtRoot, "net10.0", Capability("selected.runsettings"), []);
-        var exhaustedParents = Observe(parentWouldEscapeRoot, "net10.0", Capability("selected.runsettings"), []);
+        var validProjectPath = Observe(project, "net10.0", Capability("selected.runsettings"), []);
 
         Assert.Equal("unknown", missingParent.State);
         Assert.Equal("settings-path-unusable", missingParent.Cause);
-        Assert.Equal("unknown", exhaustedParents.State);
-        Assert.Equal("settings-path-unusable", exhaustedParents.Cause);
+        Assert.Equal("disabled", validProjectPath.State);
+        Assert.Equal(settings, validProjectPath.EffectivePath);
     }
 
     [Fact]
@@ -172,17 +170,6 @@ public sealed class CoverageArtifactSettingsRemainingTests
         Assert.Equal("<project>", controlNameResult.Project);
         Assert.Equal("absent", longNameResult.State);
         Assert.Equal("absent", controlNameResult.State);
-    }
-
-    private static string Capability(string? settingsPath = null)
-    {
-        var properties = new Dictionary<string, string?>
-        {
-            ["Configuration"] = "Debug",
-            ["TargetFramework"] = "net10.0"
-        };
-        if (settingsPath is not null) properties["RunSettingsFilePath"] = settingsPath;
-        return JsonSerializer.Serialize(new { Properties = properties });
     }
 
     private static CoverageArtifactSettingsResult Observe(

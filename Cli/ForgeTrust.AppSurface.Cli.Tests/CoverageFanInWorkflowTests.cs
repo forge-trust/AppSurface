@@ -822,7 +822,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     private static async Task RepublishFault(Fixture fixture, string directory, string stage, string artifact,
         string field, string value)
     {
-        var files = CoverageFanInFixture.ReadPayload(directory);
+        var files = CoverageFanInFixture.ReadPayloads(directory);
         var node = JsonNode.Parse(files[artifact])!;
         var path = field.Split('.');
         var parent = node;
@@ -830,7 +830,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
         if (parent is JsonArray) parent[int.Parse(path[^1])] = JsonNode.Parse(value);
         else parent[path[^1]] = JsonNode.Parse(value);
         files[artifact] = JsonSerializer.SerializeToUtf8Bytes(node);
-        await fixture.PublishPayloadAsync(fixture.Policy, directory, stage, files, replace: true);
+        await fixture.PublishGenerationAsync(fixture.Policy, directory, stage, files, replace: true);
     }
 
     [Theory]
@@ -1031,11 +1031,14 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
 
             return await CoverageFanInFixture.PrepareAsync(new Fixture(baseline), async row =>
             {
-                await row.PublishPayloadAsync(row.Policy, row.Captured, "capture", CoverageFanInFixture.ReadPayload(baseline.Captured));
+                await row.PublishGenerationAsync(row.Policy, row.Captured, "capture",
+                    CoverageFanInFixture.ReadPayloads(baseline.Captured), replace: false);
                 if (stage >= Through.Composition)
-                    await row.PublishPayloadAsync(row.Policy, row.Composed, "composition", CoverageFanInFixture.ReadPayload(baseline.Composed));
+                    await row.PublishGenerationAsync(row.Policy, row.Composed, "composition",
+                        CoverageFanInFixture.ReadPayloads(baseline.Composed), replace: false);
                 if (stage >= Through.Acceptance)
-                    await row.PublishPayloadAsync(row.Policy, row.Accepted, "acceptance", CoverageFanInFixture.ReadPayload(baseline.Accepted));
+                    await row.PublishGenerationAsync(row.Policy, row.Accepted, "acceptance",
+                        CoverageFanInFixture.ReadPayloads(baseline.Accepted), replace: false);
             });
         }
 

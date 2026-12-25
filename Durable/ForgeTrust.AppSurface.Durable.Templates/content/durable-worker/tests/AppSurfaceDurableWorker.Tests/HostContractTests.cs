@@ -23,6 +23,7 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.FileProviders;
@@ -217,6 +218,64 @@ public sealed class HostContractTests
 
         var configured = WorkerApplication.CreateBuilder(["--urls", "http://127.0.0.1:0", "--hostBuilder:reloadConfigOnChange=false"]);
         Assert.Equal("http://127.0.0.1:0", configured.WebHost.GetSetting(WebHostDefaults.ServerUrlsKey));
+    }
+
+    private const string ReloadKey = "hostBuilder:reloadConfigOnChange";
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true, "--urls", "http://127.0.0.1:0", "--hostBuilder:reloadConfigOnChange", "true")]
+    [InlineData(false, "--hostBuilder:reloadConfigOnChange=false", "--urls", "http://127.0.0.1:0")]
+    public void Worker_test_builder_obeys_reload_precedence(bool? reload, params string[] args)
+    {
+        using var hostInputs = new ConfigurationManager();
+        hostInputs.AddEnvironmentVariables(prefix: "ASPNETCORE_");
+        hostInputs.AddEnvironmentVariables(prefix: "DOTNET_");
+        var invocationChoice = hostInputs.GetValue<bool?>(ReloadKey);
+
+        AssertWorkerJsonReload(args, reload ?? invocationChoice ?? false, useTestDefault: true);
+        AssertWorkerJsonReload([], invocationChoice ?? true, useTestDefault: false);
+    }
+
+    private static void AssertWorkerJsonReload(string[] args, bool expected, bool useTestDefault)
+    {
+        var original = args.ToArray();
+        var builder = useTestDefault ? TestWorkerApplication.CreateBuilder(args) : WorkerApplication.CreateBuilder(args);
+        using var configuration = builder.Configuration;
+        var sources = configuration.Sources.OfType<JsonConfigurationSource>().ToArray();
+        var providers = ((IConfigurationRoot)configuration).Providers.OfType<JsonConfigurationProvider>().ToArray();
+        Assert.Contains(sources, source => source.Path == "appsettings.json");
+        Assert.NotEmpty(providers);
+        Assert.All(sources, source => Assert.Equal(expected, source.ReloadOnChange));
+        Assert.All(providers, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
+        Assert.Equal(original, args);
+        if (original.Contains("--urls", StringComparer.Ordinal))
+        {
+            Assert.Equal("http://127.0.0.1:0", builder.WebHost.GetSetting(WebHostDefaults.ServerUrlsKey));
+        }
+    }
+
+    [Fact]
+    public void Worker_test_builder_preserves_argument_errors()
+    {
+        foreach (var args in new[]
+        {
+            new[] { "-x=invalid" },
+            new[] { "--hostBuilder:reloadConfigOnChange=not-a-boolean" },
+        })
+        {
+            var original = args.ToArray();
+            var direct = Record.Exception(() => WorkerApplication.CreateBuilder(args).Configuration.Dispose());
+            var wrapped = Record.Exception(() => TestWorkerApplication.CreateBuilder(args).Configuration.Dispose());
+            Assert.NotNull(direct);
+            Assert.NotNull(wrapped);
+            Assert.Equal(direct.GetType(), wrapped.GetType());
+            Assert.Equal(direct.Message, wrapped.Message);
+            Assert.Equal(original, args);
+        }
+
+        var nullArgs = Assert.Throws<ArgumentNullException>(() => TestWorkerApplication.CreateBuilder(null!));
+        Assert.Equal("args", nullArgs.ParamName);
     }
 
     [Fact]
@@ -1596,8 +1655,9 @@ public sealed class HostContractTests
         var builder = CreateBareTestBuilder();
 
         Assert.Equal("false", builder.Configuration["hostBuilder:reloadConfigOnChange"]);
-        Assert.All(builder.Configuration.Sources.OfType<Microsoft.Extensions.Configuration.Json.JsonConfigurationSource>(),
-            source => Assert.False(source.ReloadOnChange));
+        var sources = builder.Configuration.Sources.OfType<JsonConfigurationSource>().ToArray();
+        Assert.Contains(sources, source => source.Path == "appsettings.json");
+        Assert.All(sources, source => Assert.False(source.ReloadOnChange));
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Test:Reload"] = "initial" });
         builder.Configuration["Test:Reload"] = "updated";
         Assert.Equal("updated", builder.Configuration["Test:Reload"]);
@@ -2141,4 +2201,49 @@ public sealed class HostContractTests
 
     private sealed class FaultingReadStream(Exception exception) : TrackingReadStream(
         (_, _) => ValueTask.FromException<int>(exception));
+}
+
+/// <summary>Creates application-owned worker builders for tests without requiring repository test helpers.</summary>
+/// <remarks>
+/// An explicit host argument takes precedence over the DOTNET and ASPNETCORE host prefixes, in that order.
+/// When none supplies the reload setting, the test builder disables default file reload before the worker
+/// creates its configuration providers. Explicit providers, manual reload and in-memory updates remain available.
+/// The independently launched worker continues to use its own unmodified startup policy.
+/// </remarks>
+internal static class TestWorkerApplication
+{
+    private const string ReloadKey = "hostBuilder:reloadConfigOnChange";
+
+    /// <summary>Creates the real worker builder with the test-only reload fallback.</summary>
+    /// <param name="args">Original worker arguments, preserved in their original order.</param>
+    /// <returns>The worker's configured web builder.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="args"/> is null.</exception>
+    /// <remarks>Framework configuration and worker construction exceptions propagate to the caller.</remarks>
+    internal static WebApplicationBuilder CreateBuilder(string[] args) =>
+        WorkerApplication.CreateBuilder(WithDefaultReload(args));
+
+    /// <summary>Supplies a disabled reload setting only when the framework host inputs have no choice.</summary>
+    /// <param name="args">The original arguments supplied to the host.</param>
+    /// <returns>
+    /// The original arguments when a setting is present, otherwise a new array with the fallback followed by
+    /// the original arguments. The caller's array is never modified.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="args"/> is null.</exception>
+    /// <remarks>
+    /// The framework providers interpret environment prefixes and command-line syntax. Values are left for the
+    /// host to validate, including malformed values. The fallback is prepended as a complete argument so it cannot
+    /// consume a caller's final argument.
+    /// </remarks>
+    internal static string[] WithDefaultReload(string[] args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+
+        using var hostConfiguration = new ConfigurationManager();
+        hostConfiguration.AddEnvironmentVariables(prefix: "ASPNETCORE_");
+        hostConfiguration.AddEnvironmentVariables(prefix: "DOTNET_");
+        hostConfiguration.AddCommandLine(args);
+        return hostConfiguration[ReloadKey] is null
+            ? ["--hostBuilder:reloadConfigOnChange=false", .. args]
+            : args;
+    }
 }

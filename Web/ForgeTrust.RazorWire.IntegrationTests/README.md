@@ -85,6 +85,13 @@ The fixture passes the same runtime settings that the standalone smoke path need
 - `AppSurfaceDocs:Contributor:LastUpdatedMode=Git`
 - development environment settings without mutating process-wide environment variables
 
+The in-process standalone and consumer builders use the [test host defaults](../../tests/ForgeTrust.AppSurface.Testing/README.md#resolve-automatic-reload-before-creating-a-test-host)
+before building. The static version-switch server uses the same defaults when creating its eager web builder.
+Default JSON files are unwatched unless the host or test invocation explicitly enables reload. The standalone
+fixture accepts additional arguments after its defaults, so a test can pass
+`--hostBuilder:reloadConfigOnChange=true` or `--hostBuilder:reloadConfigOnChange=false` for that host.
+Each host keeps its own choice. Explicit providers and manual reload remain available.
+
 When adding AppSurface Docs browser coverage, use the shared fixture or `AppSurfaceDocsInProcessHost`. Avoid starting the standalone app as a child process from tests; that can rebuild unrelated projects during fixture startup and can hide stale output bugs during focused local test runs.
 
 The [redirect fixture](AppSurfaceDocsSourceRouteRedirectTests.cs) harvests the three real pages

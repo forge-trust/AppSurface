@@ -594,14 +594,7 @@ public sealed class AppSurfaceKeycloakSupervisedStagingTests
 
     private static IDistributedApplicationBuilder CreateBuilder(string root)
     {
-        var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
-        {
-            Args = ["--environment", "Testing"],
-            DisableDashboard = true
-        });
-        builder.Configuration["ASPIRE_ALLOW_UNSECURED_TRANSPORT"] = "true";
-        builder.Configuration["DcpPublisher:CliPath"] = TestPathUtils.PathUnder(root, "unused-dcp");
-        builder.Configuration["DcpPublisher:DashboardPath"] = TestPathUtils.PathUnder(root, "unused-dashboard");
+        var builder = SyntheticAspireHostFixture.CreateSupervisedBuilder(root);
         builder.Services.AddSingleton<IHostLifetime, StagingLifetime>();
         return builder;
     }

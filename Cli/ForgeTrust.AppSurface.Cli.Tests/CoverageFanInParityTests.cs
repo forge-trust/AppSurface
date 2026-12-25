@@ -334,8 +334,8 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
             using var producer = await Fixture.CreateAsync(this);
             var primary = await producer.CapturePrimaryAsync();
             var native = await producer.ImportThreePlatformCapturesAsync(producer.Policy);
-            return new(producer.Policy, CoverageFanInFixture.ReadPayload(primary),
-                native.Select(CoverageFanInFixture.ReadPayload).ToArray());
+            return new(producer.Policy, CoverageFanInFixture.ReadPayloads(primary),
+                native.Select(CoverageFanInFixture.ReadPayloads).ToArray());
         }
 
         /// <summary>Publishes four valid inputs into a fresh store for this case only.</summary>
@@ -346,11 +346,11 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
             var captures = await (_captures ??= CaptureAsync());
             return await CoverageFanInFixture.PrepareAsync(new Fixture(Repository, captures.Policy), async row =>
             {
-                await row.PublishPayloadAsync(row.Policy, row.Primary, "capture", captures.Primary);
+                await row.PublishGenerationAsync(row.Policy, row.Primary, "capture", captures.Primary, replace: false);
                 var native = row.Native;
                 Assert.Equal(native.Length, captures.Native.Length);
                 for (var i = 0; i < captures.Native.Length; i++)
-                    await row.PublishPayloadAsync(row.Policy, native[i], "capture", captures.Native[i], imported: true);
+                    await row.PublishGenerationAsync(row.Policy, native[i], "capture", captures.Native[i], replace: false, imported: true);
             });
         }
     }

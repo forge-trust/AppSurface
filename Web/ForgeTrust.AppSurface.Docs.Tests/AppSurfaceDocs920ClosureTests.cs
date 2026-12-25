@@ -14,6 +14,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Razor.RuntimeCompilation;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
@@ -54,6 +56,20 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
         "Web", "ForgeTrust.AppSurface.Docs", "Views", "Docs", "Details.cshtml");
     private static readonly string RelativeFixtureViewPath = TestPathUtils.RelativePath(
         "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "AppSurfaceDocs920Closure", "compiled-razor.cshtml");
+
+    [Fact]
+    public void DevelopmentLifecycle_UsesInvocationChoiceForDefaultJson()
+    {
+        using var invocation = new ConfigurationManager();
+        invocation.AddEnvironmentVariables("ASPNETCORE_").AddEnvironmentVariables("DOTNET_");
+        var expected = invocation.GetValue("hostBuilder:reloadConfigOnChange", false);
+        using var host = CreateHostBuilder(HostVariant.Default).Build();
+        var config = Assert.IsAssignableFrom<IConfigurationRoot>(host.Services.GetRequiredService<IConfiguration>());
+        var providers = config.Providers.OfType<JsonConfigurationProvider>()
+            .Where(provider => provider.Source.Path is "appsettings.json" or "appsettings.Development.json").ToArray();
+        Assert.Contains(providers, provider => provider.Source.Path == "appsettings.json");
+        Assert.All(providers, provider => Assert.Equal(expected, provider.Source.ReloadOnChange));
+    }
 
     [Fact]
     public async Task Development_default_385_host_lifecycle_releases_all_service_providers()
@@ -376,7 +392,7 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             webBuilder.UseTestServer();
         });
 
-        return builder;
+        return builder.WithTestWebConfigurationDefaults();
     }
 
     private static string[] CreateHostArguments(HostVariant variant)

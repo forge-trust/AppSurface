@@ -8,6 +8,7 @@ using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.RepositoryTooling;
 using ForgeTrust.AppSurface.Testing;
 using Xunit.Abstractions;
+using static ForgeTrust.AppSurface.Aspire.Tests.LocalEvidenceTestRepository;
 
 namespace ForgeTrust.AppSurface.Aspire.Tests;
 
@@ -213,7 +214,7 @@ public sealed class LocalEvidenceWorkflowTests(
         host = Path.GetFullPath(host);
         if (selection == "selected") options = options with { Dotnet = host };
         var previous = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             Assert.Equal(host, runOptions.Dotnet!);
             return await BuildCompleteProofAsync(runOptions, token);
@@ -478,6 +479,133 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(originalWrite, File.GetLastWriteTimeUtc(archive));
     }
 
+    [Theory]
+    [InlineData("true", "false")]
+    [InlineData("false", "true")]
+    public async Task ManagedCoverage_SettingsPolicyFlipInvalidatesTheOuterArchive(string before, string after)
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings(before));
+        var options = ManagedOptions(fixture, scope: "coverage");
+        var runs = 0;
+        var evaluations = 0;
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
+        {
+            runs++;
+            return BuildCompleteProofAsync(runOptions, token);
+        }, (request, _) =>
+        {
+            Interlocked.Increment(ref evaluations);
+            Assert.Equal(fixture.Root, request.WorkingDirectory);
+            Assert.Equal("msbuild", request.Arguments[0]);
+            Assert.Contains("-property:Configuration=Release", request.Arguments);
+            Assert.Contains(TestPathUtils.PathUnder(fixture.Root, "Tests", "Fixture.Tests.csproj"), request.Arguments);
+            Assert.Equal(TimeSpan.FromSeconds(15), request.Timeout);
+            Assert.Equal(32 * 1024, request.MaximumOutputBytes);
+            return Task.FromResult(fixture.Evaluate(request));
+        });
+
+        await VerifyInitialReuseAsync(workflow, options);
+        Assert.Equal(1, runs);
+        Assert.True(evaluations >= 3);
+
+        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings(after));
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        Assert.Equal(2, runs);
+        await AssertReusedRunAsync(workflow, options);
+        Assert.Equal(2, runs);
+    }
+
+    [Fact]
+    public async Task ManagedCoverage_UnstableEvaluationBeforeLaunchRunsFreshWithoutRecordingAReceipt()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        await ChangeAsync(fixture, "Tests/first.runsettings", Settings("true"));
+        await ChangeAsync(fixture, "Tests/second.runsettings", Settings("false"));
+        var options = ManagedOptions(fixture, scope: "coverage");
+        var runs = 0;
+        var evaluations = 0;
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
+        {
+            runs++;
+            return BuildCompleteProofAsync(runOptions, token);
+        }, (_, _) =>
+        {
+            var name = Interlocked.Increment(ref evaluations) == 1 ? "first.runsettings" : "second.runsettings";
+            return Task.FromResult(EvaluationResult("Release", "net10.0",
+                TestPathUtils.PathUnder(fixture.Root, "Tests", name)));
+        });
+
+        Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
+        Assert.Equal(1, runs);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json")));
+
+        await VerifyInitialReuseAsync(workflow, options);
+        Assert.Equal(2, runs);
+    }
+
+    [Fact]
+    public async Task ManagedCoverage_SettingsChangeDuringArchiveVerificationRejectsTheHit()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("true"));
+        var options = ManagedOptions(fixture, scope: "coverage");
+        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+
+        var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
+        var planJson = ReadArchive(retained, "latest.zip", "plan/evidence-plan.json");
+        Assert.NotNull(planJson);
+        var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(System.Text.Encoding.UTF8.GetBytes(planJson));
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head, plan.PlanDigest,
+            EvidenceDigest.Sha256(await File.ReadAllBytesAsync(options.Policy!)), options.Scope, DotnetHost.Resolve(null), plan.Profile);
+        var settlement = new RepositoryCommandSettlement();
+        var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
+        var reuse = new LocalEvidenceReuse(control, TestPathUtils.PathUnder(retained, "latest.zip"));
+        var result = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token,
+                (request, cancellation) => fixture.ProbeAsync(request, cancellation)), forceFresh: false,
+            async _ => await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("false")), CancellationToken.None);
+
+        Assert.Equal(LocalEvidenceReuse.Decision.InputsChanged, result.Decision);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.json")));
+        await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
+        await AssertReusedRunAsync(workflow, options);
+    }
+
+    [Fact]
+    public async Task OuterArchive_TestProducersRemainFreshOnlyAndDoNotLaunchCoverageProbes()
+    {
+        var fixture = await CreateFixtureAsync();
+        var coverage = EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId);
+        var test = new EvidenceProducerDeclaration("test", EvidenceTestProducerContract.Kind, "1.0.0", [], [], [], 60);
+        var profile = new EvidenceProfile("mixed", EvidenceProfileScope.Targeted, [], [coverage, test], []);
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head, "plan", "policy",
+            "coverage", DotnetHost.Resolve(null), profile);
+        var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(),
+            CancellationToken.None, (_, _) => throw new Xunit.Sdk.XunitException("Fresh-only profiles must not probe."));
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.FreshProducerRequired, snapshot.Reason);
+    }
+
+    [Fact]
+    public async Task CoverageFingerprint_WithoutDotnetCannotProbeOrReuse()
+    {
+        var fixture = await CreateFixtureAsync();
+        var profile = new EvidenceProfile("coverage", EvidenceProfileScope.Targeted, [],
+            [EvidenceProducerCatalog.Declaration(EvidenceProducerCatalog.SolutionCoverageId)], []);
+        var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head,
+            "plan", "policy", "coverage", null, profile);
+        var snapshot = await LocalEvidenceInputFingerprint.CaptureAsync(inputs, new RepositoryCommandSettlement(),
+            CancellationToken.None, (_, _) => throw new Xunit.Sdk.XunitException("A missing host must not probe."));
+
+        Assert.Null(snapshot.Digest);
+        Assert.Equal(LocalEvidenceInputFingerprint.UnavailableReason.CoverageIdentityUnavailable, snapshot.Reason);
+    }
+
     [Fact]
     public async Task ManagedOutput_ArchivePathReplacementDuringHashInvalidatesReceiptAndRunsFresh()
     {
@@ -488,7 +616,7 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "docs/guide.md", "local docs change");
         var options = ManagedOptions(fixture);
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             producerRuns++;
             return await BuildCompleteProofAsync(runOptions, token);
@@ -506,7 +634,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var archivedPlan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(System.Text.Encoding.UTF8.GetBytes(plan));
         var policyBytes = await File.ReadAllBytesAsync(options.Policy!);
         var inputs = new LocalEvidenceInputFingerprint.Inputs(fixture.Root, fixture.Head, fixture.Head,
-            archivedPlan.PlanDigest, EvidenceDigest.Sha256(policyBytes), options.Scope, null, false);
+            archivedPlan.PlanDigest, EvidenceDigest.Sha256(policyBytes), options.Scope, null, archivedPlan.Profile);
         var replacements = 0;
         var reuse = new LocalEvidenceReuse(control, archive, async (stream, token) =>
         {
@@ -517,7 +645,8 @@ public sealed class LocalEvidenceWorkflowTests(
             return await ValidationProof.HashAsync(stream, token);
         });
         var settlement = new RepositoryCommandSettlement();
-        var decision = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token),
+        var decision = await reuse.BeginAsync(token => LocalEvidenceInputFingerprint.CaptureAsync(inputs, settlement, token,
+                (request, cancellation) => fixture.ProbeAsync(request, cancellation)),
             forceFresh: false, _ => Task.CompletedTask, CancellationToken.None);
 
         Assert.Equal(LocalEvidenceReuse.Decision.ProofUnusable, decision.Decision);
@@ -589,7 +718,7 @@ public sealed class LocalEvidenceWorkflowTests(
         await AssertFreshRunAsync(workflow, options, "the retained proof or its receipt is unusable.");
 
         Assert.Equal(2, producerRuns);
-        Assert.Equal("3", (await File.ReadAllTextAsync(counter)).Trim());
+        Assert.Equal("4", (await File.ReadAllTextAsync(counter)).Trim());
         var retained = Path.GetDirectoryName(archive)!;
         var archivedPlanJson = ReadArchive(retained, "latest.zip", "plan/evidence-plan.json");
         var archivedManifestJson = ReadArchive(retained, "latest.zip", "proof/evidence-manifest.json");
@@ -1017,7 +1146,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         var options = ManagedOptions(fixture, scope: "coverage");
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {
             producerRuns++;
             return BuildCompleteProofAsync(runOptions, token);
@@ -1470,7 +1599,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var options = Options(fixture, scope: "packages");
         var output = options.Output!;
         var producerRuns = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             producerRuns++;
             var manifest = await BuildCompleteProofAsync(runOptions, token);
@@ -1666,7 +1795,7 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         var run = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (runOptions, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
         {
             run++;
             var output = runOptions.Output!;
@@ -2108,12 +2237,8 @@ public sealed class LocalEvidenceWorkflowTests(
 
     private static string ShellLiteral(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
-    private static async Task ChangeAsync(Fixture fixture, string relativePath, string content)
-    {
-        var path = TestPathUtils.PathUnder(fixture.Root, relativePath.Split('/'));
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllTextAsync(path, content);
-    }
+    private static Task ChangeAsync(Fixture fixture, string relativePath, string content) =>
+        fixture.ChangeAsync(relativePath, content);
 
     private LocalEvidenceRequest Options(Fixture fixture, bool planOnly = false, string scope = "all")
     {
@@ -2162,36 +2287,19 @@ public sealed class LocalEvidenceWorkflowTests(
         return EvidenceManifestBuilder.Build(plan, results);
     }
 
-    private static async Task<string> GitAsync(string workingDirectory, params string[] arguments)
-    {
-        using var process = new Process { StartInfo = new ProcessStartInfo("git") { WorkingDirectory = workingDirectory, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false } };
-        if (arguments is ["commit", ..])
-        {
-            process.StartInfo.ArgumentList.Add("-c");
-            process.StartInfo.ArgumentList.Add("user.email=evidence-tests@example.invalid");
-            process.StartInfo.ArgumentList.Add("-c");
-            process.StartInfo.ArgumentList.Add("user.name=Evidence Tests");
-        }
-        foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
-        process.Start();
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException(await stderr);
-        return await stdout;
-    }
-
     private sealed record Fixture(
         string Root,
         string Head,
         string NuGetConfigPath,
         Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>> SharedSdkProbe)
+        : LocalEvidenceTestRepository(Root, Head)
     {
         /// <summary>Uses one real SDK report for a fixed-host workflow and a fixture-local NuGet inventory.</summary>
         /// <remarks>Tests that change SDK selection or intercept a probe must request every read.
         /// Binary hashes, configuration, environment and source observations still run each time.</remarks>
         internal LocalEvidenceWorkflow CreateWorkflow(
             Func<RepositoryEvidenceRequest, CancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext, Task<EvidenceManifest>> workflow,
+            Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null,
             bool probeEverySdkRead = false)
         {
             var runner = new EvidenceCommandRunner();
@@ -2199,9 +2307,22 @@ public sealed class LocalEvidenceWorkflowTests(
             {
                 ["--info"] when probeEverySdkRead => runner.RunAsync(request, token),
                 ["--info"] => SharedSdkProbe(request, token),
-                ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, NuGetConfigPath + "\n", string.Empty, 0)),
-                _ => throw new Xunit.Sdk.XunitException($"Unexpected local evidence probe arguments ({string.Join(" ", request.Arguments)})."),
+                _ => ProbeAsync(request, token, evaluate),
             });
+        }
+
+        /// <summary>Runs the SDK probe and simulates the fixture's solution and MSBuild evaluations.</summary>
+        internal Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token,
+            Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null)
+        {
+            return request.Arguments switch
+            {
+                ["--info"] => new EvidenceCommandRunner().RunAsync(request, token),
+                ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, NuGetConfigPath + "\n", string.Empty, 0)),
+                ["sln", _, "list"] => Task.FromResult(Evaluate(request)),
+                ["msbuild", ..] => evaluate is null ? Task.FromResult(Evaluate(request)) : evaluate(request, token),
+                _ => throw new Xunit.Sdk.XunitException($"Unexpected local evidence probe arguments ({string.Join(" ", request.Arguments)})."),
+            };
         }
     }
 
@@ -2216,7 +2337,7 @@ public sealed class LocalEvidenceWorkflowTests(
         }
     }
 
-    /// <summary>Commits the test policy once. Each case copies the complete repository, including its private Git index.</summary>
+    /// <summary>Commits the SDK, solution and policy once. Each case copies the private Git state.</summary>
     public sealed class RepositoryTemplate : IAsyncLifetime
     {
         private string? _root;
@@ -2225,7 +2346,7 @@ public sealed class LocalEvidenceWorkflowTests(
         private readonly string _initialEnvironment = EnvironmentDigest();
         private readonly string _initialHost = DotnetHost.Resolve(null);
 
-        /// <summary>Read-only baseline for <see cref="CreateFixtureAsync"/>. Never run a test in this directory.</summary>
+        /// <summary>Read-only baseline for fixture copies. Tests never run in this directory.</summary>
         internal string Root => _root ?? throw new InvalidOperationException("Repository template was not initialized.");
         /// <summary>Commit shared by the copies before each case changes its local inputs.</summary>
         internal string Head { get; private set; } = string.Empty;
@@ -2291,15 +2412,14 @@ public sealed class LocalEvidenceWorkflowTests(
             _root = root;
             try
             {
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, ".gitignore"), "TestResults/\n[Bb]in/\n[Oo]bj/\n");
-                var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
-                Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
-                var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-                File.Copy(TestPathUtils.PathUnder(repository, ".github", "evidence.policy.json"), policy);
-                await GitAsync(root, "init", "-q");
-                await GitAsync(root, "add", ".");
-                await GitAsync(root, "commit", "-qm", "baseline");
-                Head = (await GitAsync(root, "rev-parse", "HEAD")).Trim();
+                var repository = await LocalEvidenceTestRepository.CreateAsync(root, () =>
+                {
+                    var policy = TestPathUtils.PathUnder(root, ".github", "evidence.policy.json");
+                    Directory.CreateDirectory(Path.GetDirectoryName(policy)!);
+                    var checkout = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+                    File.Copy(TestPathUtils.PathUnder(checkout, ".github", "evidence.policy.json"), policy);
+                });
+                Head = repository.Head;
             }
             catch
             {

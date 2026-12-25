@@ -83,6 +83,10 @@ internal static partial class CoverageFanInEngine
 
         // Validate measurable points even for a capture that will not be composed in this invocation.
         _ = CoverageFanInComposer.Compose([(document, Full(r.RepositoryRoot))]);
+        // Keep the exact primary counters and records. A portable v3 primary can also serve as
+        // the composition's path report without retaining a second copy of every measurement.
+        if (r.Expected.ContractVersion == 3 && plan.Form == CoverageFanInCaptureForm.Primary)
+            CoverageFanInComposer.NormalizePaths(document, Full(r.RepositoryRoot), verifyOriginal: true);
         var coverage = io.EncodeXml(document);
         state.Observation ??= "TrustedProducer";
         var producer = Producer(r);

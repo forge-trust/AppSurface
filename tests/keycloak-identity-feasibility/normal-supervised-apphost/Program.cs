@@ -5,6 +5,7 @@ using Aspire.Hosting.ApplicationModel;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using ForgeTrust.AppSurface.Core;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -61,11 +62,16 @@ if (scenario.StartsWith("recover-", StringComparison.Ordinal))
         return 33;
     }
 }
+// The replay runs outside the checkout. Its protocol arguments never go to the Aspire host.
+var environment = new EnvironmentVariablesConfigurationProvider();
+environment.Load();
+string[] hostArgs = environment.TryGet("DOTNET_hostBuilder:reloadConfigOnChange", out _)
+    ? [] : ["--hostBuilder:reloadConfigOnChange=false"];
 if (scenario == "legacy-name")
 {
     var probeBuilder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
     {
-        Args = [],
+        Args = hostArgs,
         DisableDashboard = true,
         ProjectDirectory = projectDirectory,
     });
@@ -106,7 +112,7 @@ const string googleAlias = "google";
     _ when scenario.StartsWith("drift-", StringComparison.Ordinal) => (true, true, false),
     _ => (false, false, false)
 };
-var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions { Args = [], DisableDashboard = true, ProjectDirectory = projectDirectory });
+var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions { Args = hostArgs, DisableDashboard = true, ProjectDirectory = projectDirectory });
 builder.Services.AddSingleton<IHostLifetime, ControlledLifetime>();
 var user = builder.AddParameter("local-admin-user", () => "proof-admin");
 var pass = builder.AddParameter("local-admin-password", () => fixtureInput["admin"], secret: true);

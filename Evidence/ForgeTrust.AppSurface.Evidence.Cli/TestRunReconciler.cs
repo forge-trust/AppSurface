@@ -23,7 +23,7 @@ internal enum TestRunReason
     /// <summary>The project evaluates to more than one target framework, which this preview does not run.</summary>
     MultiTargetUnsupported,
 
-    /// <summary>The project evaluates a run-settings file, which can select tests without the policy naming it.</summary>
+    /// <summary>The project selects a runsettings file or supplies inline settings the preview cannot preserve.</summary>
     RunSettingsUnsupported,
 
     /// <summary>The project or its nearest <c>global.json</c> selects a runner other than VSTest.</summary>

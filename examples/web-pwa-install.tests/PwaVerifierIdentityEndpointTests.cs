@@ -1,5 +1,6 @@
 using System.Net;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -79,7 +80,7 @@ public sealed class PwaVerifierIdentityEndpointTests
         var module = new WebPwaInstallModule();
         var environmentProvider = new TestEnvironmentProvider(isDevelopment, instanceToken);
         var context = new StartupContext([], module, EnvironmentProvider: environmentProvider);
-        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        var builder = TestHostDefaults.CreateWebBuilder(new WebApplicationOptions
         {
             EnvironmentName = environmentProvider.Environment,
         });

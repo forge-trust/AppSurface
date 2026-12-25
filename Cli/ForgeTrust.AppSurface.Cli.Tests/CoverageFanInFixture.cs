@@ -33,6 +33,25 @@ internal abstract class CoverageFanInFixture : IDisposable
     /// <summary>Platform name expected by the native coverage policy on this host.</summary>
     internal static string CurrentPlatform => OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Darwin" : "Linux";
 
+    /// <summary>Reads mutable copies of a generation's payloads, excluding its marker and private store files.</summary>
+    internal static Dictionary<string, byte[]> ReadPayloads(string directory) =>
+        Directory.EnumerateFiles(directory)
+            .Where(path => !Path.GetFileName(path).StartsWith('.') && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
+            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
+
+    /// <summary>Publishes synthetic evidence with the same contract, digest and limits as the fixture's policy.</summary>
+    /// <remarks>Use a fresh directory for a copied baseline. Replace only an owned generation when
+    /// testing whether independent verification detects changed facts under a valid marker.
+    /// Set imported only for a capture from a portable supplement.</remarks>
+    internal Task PublishGenerationAsync(CoverageFanInPolicy policy, string directory, string stage,
+        IReadOnlyDictionary<string, byte[]> files, bool replace, bool imported = false)
+    {
+        var expected = CoveragePolicyEncoding.CreateExpected(policy);
+        return CoverageFanInPublication.PublishAsync(directory, Repository, stage,
+            Guid.NewGuid().ToString("N"), expected.Digest, files, replace, expected.Bounds,
+            CancellationToken.None, imported: imported, contractVersion: expected.ContractVersion);
+    }
+
     /// <summary>Transfers the prepared fixture to the caller only when setup succeeds.</summary>
     internal static async Task<T> PrepareAsync<T>(T fixture, Func<T, Task> initialize) where T : CoverageFanInFixture
     {
@@ -60,33 +79,6 @@ internal abstract class CoverageFanInFixture : IDisposable
     /// <summary>Commits staged changes with the fixture author, signing and hooks policy.</summary>
     protected Task CommitAsync(string message) =>
         EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", message);
-
-    /// <summary>Reads independent payload bytes without copying locks or the generation marker.</summary>
-    /// <param name="directory">Completed, trusted fixture stage with a flat file inventory.</param>
-    internal static Dictionary<string, byte[]> ReadPayload(string directory) =>
-        Directory.EnumerateFiles(directory).Where(path => !Path.GetFileName(path).StartsWith('.')
-            && Path.GetFileName(path) != CoverageFanInIO.CompletionName)
-            .ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes, StringComparer.Ordinal);
-
-    /// <summary>Publishes prepared inputs with fresh ownership in this case's active artifact store.</summary>
-    /// <remarks>Use for downstream faults only. Capture and import tests must run the public operation.</remarks>
-    /// <param name="policy">Original policy, including the run identity and contract version.</param>
-    /// <param name="directory">Case-private destination beneath an existing parent.</param>
-    /// <param name="stage">The stage that originally produced the payload.</param>
-    /// <param name="files">Payload bytes, excluding the original generation marker and locks.</param>
-    /// <param name="replace">True only to replace a generation already owned by this case.</param>
-    /// <param name="imported">True for a capture originally imported from a portable supplement.</param>
-    internal async Task PublishPayloadAsync(CoverageFanInPolicy policy, string directory, string stage,
-        IReadOnlyDictionary<string, byte[]> files, bool replace = false, bool imported = false)
-    {
-        var limits = CoveragePolicyEncoding.Freeze(policy).Limits!;
-        var bounds = new CoverageFanInBounds(limits.XmlBytes, limits.JsonBytes, limits.TotalBytes, limits.Depth,
-            limits.LineRecordsPerReport, limits.XmlElementsPerReport, limits.AttributesPerElement,
-            limits.TokenCharacters, limits.BranchRecordsPerReport, limits.TotalRecords);
-        await CoverageFanInPublication.PublishAsync(directory, Repository, stage,
-            Guid.NewGuid().ToString("N"), CoveragePolicyEncoding.Digest(policy), files, replace, bounds,
-            CancellationToken.None, imported: imported, contractVersion: policy.ContractVersion);
-    }
 
     /// <summary>Restores the caller's home once. A retained baseline must leave later stores alone at disposal.</summary>
     internal void ReleaseArtifactHome()

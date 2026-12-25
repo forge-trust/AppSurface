@@ -153,6 +153,66 @@ public sealed class CoverageFanInApplicabilityTests(
         await AssertV3ReadOnlyVerifyAsync(fixture, [], result);
     }
 
+    [Theory]
+    [InlineData(5, true)]
+    [InlineData(4, false)]
+    public async Task V3ChargesCanonicalPrimaryOnceAndStillEnforcesTheCombinedRecordLimit(int limit, bool fits)
+    {
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
+        fixture.UseV3Contract();
+        fixture.SetRecordLimit(limit);
+
+        // One primary line, one raw and one projected native line, then two composed lines.
+        // The absolute primary filename needs normalization before the projection can be reused.
+        var primary = XDocument.Parse(Report(aggregateClasses: 1));
+        var root = CoverageRunOutputLease.NormalizePlatformPath(fixture.Repository);
+        var filename = TestPathUtils.PathUnder(root, "src", "Aggregate.cs");
+        primary.Descendants("class").Single().SetAttributeValue("filename", filename);
+        primary.Root!.AddFirst(new XElement("sources", new XElement("source", root)));
+        await fixture.CaptureWithSyntheticNativeAsync(primary.ToString(), Report(changedLine: ReportedLine.BothBranchesHit));
+
+        var result = await CoverageFanIn.ComposeAsync(new(fixture.Policy, fixture.Repository, fixture.PrimaryCapture,
+            [fixture.NativeCapture], fixture.Composed));
+        if (!fits)
+        {
+            Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal("ASCOV302", diagnostic.Code);
+            Assert.Equal("limit-exceeded", diagnostic.Cause);
+            Assert.False(Directory.Exists(fixture.Composed));
+            return;
+        }
+
+        Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
+        Assert.Equal(limit, result.Accounting!.LineRecords);
+        var captured = TestPathUtils.PathUnder(fixture.PrimaryCapture, "coverage.cobertura.xml");
+        var normalized = TestPathUtils.PathUnder(fixture.Composed, "primary-paths.cobertura.xml");
+        Assert.Equal(File.ReadAllBytes(captured), File.ReadAllBytes(normalized));
+        Assert.Equal("src/Aggregate.cs", XDocument.Load(normalized).Descendants("class").Single().Attribute("filename")!.Value);
+        var accepted = await fixture.AcceptV3Async([fixture.NativeCapture], await fixture.ReadV3DiffAsync());
+        AssertV3Accepted(accepted);
+        Assert.Equal(limit, accepted.Accounting!.LineRecords);
+        await AssertV3ReadOnlyVerifyAsync(fixture, [fixture.NativeCapture], accepted);
+    }
+
+    [Fact]
+    public async Task V3RejectsDifferentPrimaryFactsEvenWhenTheProjectionAndReceiptAgree()
+    {
+        using var fixture = await Fixture.CreateAsync(sourcePatch);
+        fixture.UseV3Contract();
+        await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BothBranchesHit));
+        await fixture.ComposeAsync([]);
+        await fixture.ReplacePrimaryProjectionAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.Missed));
+
+        var result = await fixture.AcceptV3Async([], await fixture.ReadV3DiffAsync());
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.Equal("ASCOV302", Assert.Single(result.Diagnostics).Code);
+        // Two records in each of the capture, the composition and the distinct primary projection.
+        Assert.Equal(6, result.Accounting!.LineRecords);
+        Assert.False(Directory.Exists(fixture.Accepted));
+    }
+
     [Fact]
     public async Task V3SyntheticNativeCaptureAddsComposedMeasurementsWhilePrimaryRemainsNotApplicable()
     {
@@ -975,6 +1035,10 @@ public sealed class CoverageFanInApplicabilityTests(
                     : new(CoverageGateMode.AggregateAndPatch, DiffBase: "HEAD^"));
         }
 
+        /// <summary>Fixes the combined XML allowance before capturing any evidence for this case.</summary>
+        internal void SetRecordLimit(int limit) =>
+            Policy = Policy with { Limits = new CoverageOperationLimits(TotalRecords: limit) };
+
         internal void UseV3Contract(string? diffBase = null) =>
             Policy = Policy with
             {
@@ -1035,12 +1099,18 @@ public sealed class CoverageFanInApplicabilityTests(
 
         internal async Task ComposeWithSyntheticNativeAsync(string primaryReport, string nativeReport)
         {
+            await CaptureWithSyntheticNativeAsync(primaryReport, nativeReport);
+            await ComposeAsync([NativeCapture]);
+        }
+
+        /// <summary>Captures both reports without assuming composition will succeed, so tests can assert rejection.</summary>
+        internal async Task CaptureWithSyntheticNativeAsync(string primaryReport, string nativeReport)
+        {
             // Synthetic reports exercise composition on this fixture's HEAD without claiming native execution.
             var supplement = new CoverageSupplement("native-synthetic", CurrentPlatform, "Category=applicability");
             Policy = Policy with { Supplements = [supplement] };
             await CapturePrimaryAsync(primaryReport);
             await CaptureSupplementAsync(supplement, nativeReport);
-            await ComposeAsync([NativeCapture]);
         }
 
         internal async Task SelectExcludedPatchAsync(bool addReportedPoint)
@@ -1111,9 +1181,7 @@ public sealed class CoverageFanInApplicabilityTests(
         internal static async Task<CoverageFanInDiffInput> ReadV3DiffFromRepositoryAsync(
             CoverageFanInPolicy policy, string repository)
         {
-            var frozen = CoveragePolicyEncoding.Freeze(policy);
-            var expected = new CoverageFanInExpected(CoveragePolicyEncoding.ToElement(frozen),
-                CoveragePolicyEncoding.Digest(frozen));
+            var expected = CoveragePolicyEncoding.CreateExpected(policy);
             var budget = new CoverageFanInBudget(expected.Bounds.TotalBytes);
             var context = new CoverageFanInDiffContext(new(expected, repository), budget);
             await context.InitializeAsync(CancellationToken.None);
@@ -1129,10 +1197,20 @@ public sealed class CoverageFanInApplicabilityTests(
         internal async Task<CoverageFanInResult> AcceptAggregateOnlyV3Async() =>
             await CoverageFanIn.AcceptAsync(new(Policy, Repository, PrimaryCapture, [], Composed, Accepted));
 
+        /// <summary>Rebinds a changed projection to a valid composition receipt to exercise the independent fact check.</summary>
+        internal async Task ReplacePrimaryProjectionAsync(string report)
+        {
+            var files = ReadPayloads(Composed);
+            files["primary-paths.cobertura.xml"] = Encoding.UTF8.GetBytes(report);
+            var receipt = ReadObject(files["verification.json"]);
+            receipt["primarySha256"] = Hash(files["primary-paths.cobertura.xml"]);
+            files["verification.json"] = Canonical(receipt);
+            await PublishGenerationAsync(Policy, Composed, "composition", files, replace: true);
+        }
+
         internal async Task ForgeComposedLineAsNotApplicableAndRepublishAsync()
         {
-            var files = ReadPayload(Accepted);
-
+            var files = ReadPayloads(Accepted);
             var applicability = ReadObject(files["patch-applicability.json"]);
             var composedClaim = (JsonObject)applicability["composed"]!;
             composedClaim["line"] = NotApplicableMetric(changedLines: 1);
@@ -1146,8 +1224,7 @@ public sealed class CoverageFanInApplicabilityTests(
             receipt["composedGateSha256"] = Hash(files["composed-gate.json"]);
             receipt["applicabilitySha256"] = Hash(files["patch-applicability.json"]);
             files["acceptance.json"] = Canonical(receipt);
-
-            await PublishPayloadAsync(Policy, Accepted, "acceptance", files, replace: true);
+            await PublishGenerationAsync(Policy, Accepted, "acceptance", files, replace: true);
         }
 
         private static JsonObject ReadObject(byte[] bytes) => JsonNode.Parse(bytes)!.AsObject();

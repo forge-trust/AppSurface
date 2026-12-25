@@ -12,6 +12,12 @@ renders the role's project template there with extracted package assemblies, and
 framework with an empty package cache and no package feeds. The focused verifiers render the same templates in their
 own temporary directories with the references required by each check.
 
+The [supervised AppHost](../normal-supervised-apphost/Program.cs) and [web fixture](Program.cs)
+use the [test configuration reload default](../../../CONTRIBUTING.md#test-host-configuration) when started directly.
+Both load JSON once unless the invocation sets `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE`.
+The web fixture also honors `ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE`.
+The fixtures read these choices before creating their builders and keep their own protocol arguments separate.
+
 The public configuration is a PascalCase JSON object shared by both programs. The web accepts one argument, the
 configuration path. The seed accepts three arguments in order: public configuration path, private input path, and
 sanitized receipt path. The configuration contains `Authority`, `AdminAuthority`, `ClientId`, `Realm`, `Username`, `ExpectedRunId`,

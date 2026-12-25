@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Npgsql;
 
 namespace ForgeTrust.AppSurface.PostgreSql.Testing.Tests;
 
@@ -12,6 +13,41 @@ public sealed class PostgreSqlProcessExitCollection
 [Collection(PostgreSqlProcessExitCollection.Name)]
 public sealed class PostgreSqlProcessExitIntegrationTests
 {
+    [SkippableFact]
+    public async Task ProcessExit_PreservesFailedFreshDropForTheNextCleanupAttempt()
+    {
+        var connection = await PostgreSqlTestServer.GetRequiredConnectionStringAsync();
+        var fixture = new PostgreSqlFixture();
+        string? protectedDatabase = null;
+        try
+        {
+            var failure = await Assert.ThrowsAsync<PostgreSqlDatabaseCleanupException>(() =>
+                fixture.RunFreshAsync(connection, "exit_retry", async (database, _) =>
+                {
+                    protectedDatabase = new NpgsqlConnectionStringBuilder(database).Database!;
+                    await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, protectedDatabase, true);
+                }));
+            Assert.Equal(protectedDatabase, failure.Database.Name);
+            // ProcessExit blocks synchronously. Keep xUnit's synchronization context free for cleanup.
+            await Task.Run(() => fixture.OnProcessExit(null, EventArgs.Empty));
+            Assert.True(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
+
+            await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, failure.Database.Name, false);
+            await Task.Run(() => fixture.OnProcessExit(null, EventArgs.Empty));
+            Assert.False(await PostgreSqlTestServer.DatabaseExistsAsync(connection, failure.Database.Name));
+            Assert.Empty((await fixture.CleanupAllAsync()).FreshDatabaseOutcomes);
+        }
+        finally
+        {
+            if (protectedDatabase is not null && await PostgreSqlTestServer.DatabaseExistsAsync(connection, protectedDatabase))
+            {
+                await PostgreSqlTestServer.SetDatabaseTemplateFlagAsync(connection, protectedDatabase, false);
+            }
+
+            await fixture.CleanupAllAsync();
+        }
+    }
+
     [SkippableFact]
     public async Task ProcessExit_RemovesTemplateOwnedByNormallyExitingChildProcess()
     {

@@ -183,7 +183,7 @@ consumers of the same source-built packages can share a compiler workspace. Veri
 assembly binding and keep its restore inputs separate from other versions. Opposite preprocessor
 conditions can share a graph when distinct source files identify each expected diagnostic.
 For reference overrides, give each caller a unique symbol in the shared library. Assert which
-call binds to the framework in both configurations so an assembly from another caller cannot pass.
+call binds to the framework in Release so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
 projects. Give the two response files distinct symbols and check that neither reaches the batch.
 When several owners corrupt their compiler output, check each actual capture separately.

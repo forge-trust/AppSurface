@@ -844,6 +844,41 @@ Use `--coverage-driver msbuild` only as an explicit compatibility path for a pro
 
 Collector mode owns `--collect`, `--results-directory`, the `--` runsettings separator, coverage runsettings, and `--settings`/`-s`. MSBuild mode owns the Coverlet `/p:` properties. Passing conflicting tokens through `--test-argument` fails before discovery or output mutation. `--include` and `--exclude` map to the selected driver's native configuration.
 
+#### Test configuration reload
+
+Both [coverage drivers](#coverage-driver-selection), [fan-in](../../guides/coverage-fan-in.md) and the [coverage evidence producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/README.md#test-reload-snapshots) default automatic .NET JSON configuration reload to off in test hosts. Initial configuration still loads. To exercise file changes, set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true` for the run or set that variable in the project's [VSTest runsettings](https://learn.microsoft.com/en-us/visualstudio/test/configure-unit-tests-by-using-a-dot-runsettings-file). An explicit host argument still wins.
+
+Preflight checks only the selected frameworks. It resolves `VSTestSetting` ahead of `RunSettingsFilePath`, including permitted command-line overrides. For each environment key, literal VSTest arguments after `--` take precedence over settings file values, followed by caller `--environment` and inherited values. The .NET key wins over `ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE`. A web-only choice leaves third-party generic hosts on their usual defaults. Retain the collector's ownership of `--settings` and the separator.
+
+[Preflight](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageReloadPlan.cs) must determine the effective settings before it starts any test. It rejects response files, `-p:TargetFrameworks`, and a `VSTestCLIRunSettings` command-line property or nonempty project value. Use literal arguments and select one framework with `--framework`. Keep test arguments within 1,024 tokens, 16,384 characters per token and 65,536 characters in total. Split long filters across runs. Use a readable [runsettings file](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageReloadSettings.cs) of at most 64 KiB with an unqualified `RunSettings` root and no DTD.
+
+Relative paths in `VSTestSetting` and `RunSettingsFilePath` start at the test project's directory, including values passed with `-p:`. In MSBuild driver mode, a relative `--settings` or `-s` argument starts at the directory where the workflow invokes `dotnet test`. This is the solution directory for solution runs and the current directory for explicit projects. Use an absolute path when these directories contain different files with the same name.
+
+The [SDK argument projection](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageReloadPlan.cs) recognizes split and joined property options, including `--p`, `--p:` and `--p=`. Quote a whole property value to preserve commas or semicolons. Preflight resolves `--output` or `-o` and `--artifacts-path` from the test invocation directory, preserving a supplied trailing separator. Explicit MSBuild properties take precedence over the output, artifacts and runtime options in either order. Keep commas and semicolons out of the artifacts path because the SDK passes it as an unquoted property.
+
+The SDK treats `--environment NAME` as an explicit empty value. After `--`, VSTest trims keys and ignores empty assignments such as `RunConfiguration.EnvironmentVariables.NAME=`. An empty inline assignment cannot clear a file setting.
+
+With [resource capacities](#resource-capacities-for-shared-test-environments), spell an empty environment value as `--environment NAME=`. The scheduler needs an explicit assignment to reproduce the build environment. Avoid conflicting build options. The scheduler rejects ambiguous inputs before building. Discovery and collection use the same reload choice after the build, including settings supplied through `--p:RunSettingsFilePath=...`.
+
+When every target is unset, the workflow appends one inline environment leaf after the VSTest separator. When some targets set the .NET key and others omit it, an implicit build runs separately in the same project slot. The test then runs once with `--no-build --no-restore` and a private fallback if it is still needed. Existing builds and `--no-build` are respected. AppSurface adds no reload variable to restore or build.
+
+AppSurface rechecks settings after a separate solution or project build. If an inline default would override a file that currently has no reload setting, AppSurface builds that project separately and reads the file again before injecting anything. Use `--build` if a build changes which file is selected, introduces a previously undeclared file or removes an explicit choice. A build inside a single `dotnet test` command leaves no opportunity to recheck before that command starts its test host.
+
+Both stages share the [project log](#project-log-replay) and deadline. A nonzero implicit build exit skips that project's tests, records the exit code in `timings.json` and fails the run. Other projects can finish or take the next available slot. Cancellation and [watchdog termination](#coverage-run-hang-diagnostics) still stop scheduling.
+
+If a web-only target shares a launch with an unset target, or settings cannot be verified, [ASCOV117](#coverage-run-diagnostics) stops the affected launch. Initial preflight checks every project before preparing output. If a separate build introduces a conflict, the scheduler stops assigning projects, waits for active siblings and writes terminal timings. Align the choices or select a declared framework with `--test-argument=--framework --test-argument=net10.0`. The [single-report requirement](#coverage-driver-selection) still applies. Multi-target collectors can emit several attachments and MSBuild can emit framework-suffixed filenames. These remain subject to `ASCOV115`.
+
+Child processes and [caller-owned auth factories](../../Auth/ForgeTrust.AppSurface.Auth.Testing/README.md#configuration-reload-in-a-factory)
+can inherit the test host's environment. Pass `--hostBuilder:reloadConfigOnChange=true` to a single
+host before construction when only that host needs to observe edits. An independently launched app
+keeps its own defaults. For [typed Aspire tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests),
+the run setting reaches profile activation as well as the graph.
+
+[Evidence test discovery and execution](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+share this default. [Coverage receipt reuse](../../guides/evidence-reuse.md#coverage-reload-and-reuse) checks
+the inherited setting and selected settings bytes again. Include the solution, selected test projects and
+effective settings files in the producer's declared inputs.
+
 #### Project manifests and packaged semantic proof
 
 Each executed project writes `coverage-project.json` beside its per-project `coverage.cobertura.xml`. Schema version 1 is intentionally small and dependency-free:
@@ -905,7 +940,7 @@ dotnet tool run appsurface coverage run \
   --test-argument none
 ```
 
-Those tokens reach `dotnet test` in order as `--blame-hang --blame-hang-timeout 120s --blame-hang-dump-type none`. Any user token equal to `--blame` or beginning `--blame-` (case-insensitive, including `=` and `:` values) claims the whole group: all supplied tokens pass through unchanged and AppSurface appends no automatic tuple, even if the manual group is incomplete. In MSBuild mode `--settings`/`-s` also claims the group because AppSurface cannot inspect the file. Manual settings can enable dumps; the caller owns their timeout, disk use, and artifacts. Collector manual runs remain inspectable within their invocation directory. MSBuild manual runs use caller-owned result paths and are reported as `unscoped`, not as missing.
+Those tokens reach `dotnet test` in order as `--blame-hang --blame-hang-timeout 120s --blame-hang-dump-type none`. Any user token equal to `--blame` or beginning `--blame-` (case-insensitive, including `=` and `:` values) claims the whole group: all supplied tokens pass through unchanged and AppSurface appends no automatic tuple, even if the manual group is incomplete. In MSBuild mode `--settings`/`-s` also claims the group. AppSurface inspects the file for [reload choices](#test-configuration-reload) and leaves its blame policy to the caller. Manual settings can enable dumps. The caller owns their timeout, disk use, and artifacts. Collector manual runs remain inspectable within their invocation directory. MSBuild manual runs use caller-owned result paths and are reported as `unscoped`, not as missing.
 
 For MSBuild fail mode without a manual blame switch or settings file, AppSurface reserves its results-directory ownership before discovery, even if the later budget is too short to enable automatic blame. It supplies a unique directory for each project invocation when blame is active, and rejects user `--results-directory`, `--results-directory=VALUE`, or `--results-directory:VALUE` tokens before the test-host `--` separator with `ASCOV101` (a split option without its value uses the incomplete-option diagnostic). Tokens after `--` are forwarded as test-host arguments and cannot override VSTest's owned results directory. If manual blame/settings suppresses automatic blame, or watchdog mode is `warn`/`off`, existing MSBuild results-directory pass-through is preserved and no ownership claim is made.
 
@@ -1040,7 +1075,7 @@ Artifacts are local and private by default:
 - `projects/<project-name-hash>/coverage-project.json`: Schema-versioned project identity manifest consumed by PackageIndex proof; it contains the normalized solution-relative project path and CLI-owned slug.
 - `projects/<project-name-hash>/collector-results/<run-id>/`: Unique raw collector attachment tree retained for diagnosis.
 - Invocation-owned VSTest sequence files (`Sequence.xml`, `Sequence_<id>.xml`, or `<id>_Sequence.xml`): Preserved under the current invocation's results directory when available; inspect locally alongside the safe last-started-test summary.
-- `projects/<project-name-hash>/dotnet-test.log`: Full `dotnet test` output for that project. The console shows a [bounded replay](#project-log-replay). For a project that ran in [test hosts](#coverage-run-test-hosts), it holds every host's log in host order, each under a `--- test host <name> (exit <code>, <seconds>s, <count> tests listed) ---` line.
+- `projects/<project-name-hash>/dotnet-test.log` contains the project's full `dotnet test` output, preceded by any [separate implicit build](#test-configuration-reload) output. The console shows a [bounded replay](#project-log-replay). For a project that ran in [test hosts](#coverage-run-test-hosts), it holds every host's log in host order, each under a `--- test host <name> (exit <code>, <seconds>s, <count> tests listed) ---` line.
 - `projects/<project-name-hash>/hosts/_all/list-tests.log` and `projects/<project-name-hash>/hosts/<host>/list-tests.log`: The unfiltered and per-host test listings used for the partition check, when the project ran in test hosts.
 - `projects/<project-name-hash>/hosts/<host>/`: One host's `dotnet-test.log`, its raw `collector-results/<run-id>/` tree (Coverlet JSON, and Cobertura when the run keeps it), its own `coverage.cobertura.xml` until the project report is published, and `junit.xml` when managed test results are on. After a clean run with `--artifact-retention managed` (the defaults) publishes the project report, the hosts' Cobertura files are removed, so the project directory holds exactly one `coverage.cobertura.xml`, as a project without hosts does. `--no-clean` or `--artifact-retention full` keeps them. The project's `collector-results/<run-id>/test-hosts/coverage.cobertura.xml` is the combined report before normalization.
 - `projects/<project-name-hash>/coverage-normalization.log`: Secondary collector-artifact cleanup diagnostics that are intentionally not replayed to the console.
@@ -1097,6 +1132,8 @@ Use this GitHub Actions shape for a private pull request workflow that already h
 GitHub's default `pull_request` checkout is the synthetic merge commit. `fetch-depth: 2` brings in the merge commit and its base parent, so `--diff-base HEAD^1` reports the pull request changes as tested by the job without fetching the full repository. If `fetch-depth: 2` is omitted, `actions/checkout` fetches only `HEAD`, `HEAD^1` is unavailable, and the gate fails closed with `ASCOV010`. If a workflow checks out the pull request head instead, use a head-vs-base source for that same tree; do not reuse merge-ref coverage artifacts with a head diff.
 
 #### Coverage run test hosts
+
+The unfiltered listing, each host listing and the collecting hosts share the [test configuration reload decision](#test-configuration-reload). Discovery forwards the caller's framework, property and environment choices while keeping its own filter and logging. When coverage builds first, it checks both the host declarations and reload settings again before listing tests.
 
 A test project can run its tests in several test host processes at once. This helps a project whose slow test collections must stay serial inside one process (they change environment variables, the working directory or the console) and so queue behind each other. The [test sharding guide](../../guides/test-sharding.md) explains how to choose hosts and how the same declaration works for plain `dotnet test`.
 
@@ -1324,6 +1361,7 @@ Every `ASCOV###` diagnostic includes the problem, likely cause, exact fix, docs 
 | `ASCOV114` | The package-owned ReportGenerator dependency was not found. | Restore or reinstall `ForgeTrust.AppSurface.Cli` so its package dependencies are present. |
 | `ASCOV115` | Collector output was missing, multiple, malformed, or escaped its invocation directory. | Inspect the project log and raw collector results, fix the producer, and rerun. |
 | `ASCOV116` | `--require-non-sandbox` found an enabled sandbox marker. | Run coverage outside the sandbox or omit the option when the restriction is intentional. |
+| `ASCOV117` | Selected frameworks have incompatible reload choices, settings are ambiguous or unreadable, or an implicit build cannot be separated safely. | [Select one framework or align the settings](#test-configuration-reload). Check file access, environment aliases and forwarded arguments. If the build needs extra options, build first and use `--no-build`. |
 | `ASCOV120` | One or more test, merge, manifest, or artifact steps failed. | Open `timings.json` and per-project logs listed above, fix the reported failure, then rerun. |
 | `ASCOV121` | Fail-mode watchdog termination claimed the run. | Inspect the reported watchdog artifact path and project logs; if the path is unavailable, use the ASCOV122 detail, then fix the stall or tune the timeout and rerun. |
 | `ASCOV122` | A bounded watchdog artifact write or promotion failed. | Use a writable dedicated output directory; the process cancellation outcome remains authoritative. |

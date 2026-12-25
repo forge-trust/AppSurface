@@ -6600,6 +6600,18 @@
       "precedence": 0
     },
     {
+      "id": "packaged-test-reload-policy",
+      "pattern": "tests/Shared/TestConfigurationReload.cs",
+      "profileId": "native-acceptance",
+      "precedence": 0
+    },
+    {
+      "id": "packaged-test-host-configuration",
+      "pattern": "tests/Shared/TestHostConfiguration.cs",
+      "profileId": "native-acceptance",
+      "precedence": 0
+    },
+    {
       "id": "release-entries",
       "pattern": "releases/unreleased.entries/**",
       "profileId": "packages",

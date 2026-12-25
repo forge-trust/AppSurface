@@ -169,7 +169,7 @@ internal static class PackedCandidateFeed
             };
             if (noBuild) arguments.Add("--no-build");
             else if (request.NoRestore) arguments.Add("--no-restore");
-            var start = PackedProofProcess.CreateStartInfo(request.Dotnet, arguments, request.Repository);
+            var start = PackedProofProcess.CreatePackedStartInfo(request.Dotnet, arguments, request.Repository);
             var result = await PackedProofProcess.RunAsync(stage, start, PathUtils.PathUnder(logs, stage + ".log"),
                 cancellationToken).ConfigureAwait(false);
             if (result.ExitCode != 0)

@@ -165,6 +165,7 @@ public class SharedTestCommandsModule : IAppSurfaceHostModule
     }
 }
 
+/// <summary>Records command executions for a single test service provider or host.</summary>
 public class ExecutionTracker
 {
     public bool FirstExecuted { get; set; }
@@ -175,4 +176,15 @@ public class ExecutionTracker
 
     public bool ThirdExecuted { get; set; }
     public string? ThirdBaz { get; set; }
+
+    /// <summary>Completes when the host executes the reload probe command.</summary>
+    public TaskCompletionSource<ReloadProbeResult> ReloadProbe { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
+
+/// <summary>The arguments bound to the reload probe command.</summary>
+/// <param name="Target">The positional target argument.</param>
+/// <param name="Count">The count option.</param>
+/// <param name="Force">The bound force flag.</param>
+/// <param name="Label">The optional label.</param>
+public sealed record ReloadProbeResult(string Target, int Count, bool Force, string? Label);
