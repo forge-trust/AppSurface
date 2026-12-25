@@ -14,14 +14,14 @@ public sealed class CoverageFanInRuntimeLocatorTests
         var locator = new StrictReportGeneratorRuntimeLocator();
         var payload = locator.ResolveRuntime(AppContext.BaseDirectory);
 
-        Assert.Equal("5.5.10", payload.Version);
+        Assert.Equal("5.6.4", payload.Version);
         Assert.Equal("net10.0", payload.TargetFramework);
-        Assert.EndsWith(Path.Combine("appsurface-coverage-runtime", "reportgenerator", "5.5.10", "net10.0"), payload.RootDirectory, StringComparison.Ordinal);
+        Assert.Equal(GetRuntimeDirectory(AppContext.BaseDirectory), payload.RootDirectory);
         Assert.True(File.Exists(payload.EntryPointPath));
         Assert.True(File.Exists(payload.DependencyManifestPath));
         Assert.True(File.Exists(payload.RuntimeConfigurationPath));
-        Assert.True(File.Exists(Path.Join(payload.RootDirectory, "appsettings.json")));
-        Assert.True(File.Exists(Path.Join(payload.RootDirectory, "runtimes", "win", "lib", "net10.0", "System.Diagnostics.EventLog.dll")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(payload.RootDirectory, "appsettings.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(payload.RootDirectory, "runtimes", "browser", "lib", "net10.0", "System.Text.Encodings.Web.dll")));
         Assert.Equal(payload.EntryPointPath, locator.ResolveReportGeneratorDll());
         using var deployedManifest = File.OpenRead(TestPathUtils.PathUnder(payload.RootDirectory, "runtime-manifest.json"));
         var digest = Convert.ToHexString(SHA256.HashData(deployedManifest)).ToLowerInvariant();
@@ -85,7 +85,7 @@ public sealed class CoverageFanInRuntimeLocatorTests
         Assert.Contains("ReportGenerator.dll", valid.Keys);
         foreach (var mutation in new Action<JsonNode>[]
         {
-            n => n["schemaVersion"] = 2, n => n["component"] = "Other", n => n["version"] = "5.5.11",
+            n => n["schemaVersion"] = 2, n => n["component"] = "Other", n => n["version"] = "5.6.3",
             n => n["targetFramework"] = "net9.0", n => n["entryPoint"] = "Other.dll",
             n => n["extra"] = true, n => n.AsObject().Remove("version"),
             n => n["files"] = new JsonArray(), n => n["files"]![0] = "invalid",
@@ -166,7 +166,7 @@ public sealed class CoverageFanInRuntimeLocatorTests
         using var temp = CopyPayloadToTemporaryDirectory();
         var manifestPath = Path.Join(GetRuntimeDirectory(temp.Path), "runtime-manifest.json");
         var original = File.ReadAllText(manifestPath);
-        File.WriteAllText(manifestPath, original.Replace("5.5.10", "5.5.11", StringComparison.Ordinal));
+        File.WriteAllText(manifestPath, original.Replace(StrictReportGeneratorRuntimeLocator.Version, "5.6.3", StringComparison.Ordinal));
 
         var exception = Assert.Throws<CoverageExecutionException>(
             () => new StrictReportGeneratorRuntimeLocator().ResolveRuntime(temp.Path));
@@ -197,7 +197,7 @@ public sealed class CoverageFanInRuntimeLocatorTests
     }
 
     private static string GetRuntimeDirectory(string assemblyDirectory)
-        => Path.Join(assemblyDirectory, "appsurface-coverage-runtime", "reportgenerator", "5.5.10", "net10.0");
+        => TestPathUtils.PathUnder(assemblyDirectory, "appsurface-coverage-runtime", "reportgenerator", "5.6.4", "net10.0");
 
     private sealed class TemporaryDirectory(string path) : IDisposable
     {
