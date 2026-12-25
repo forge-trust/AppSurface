@@ -120,12 +120,14 @@ public sealed class AppSurfaceDocsVersionArchiveUiTests
     private static ServiceProvider CreateServiceProvider()
     {
         var repoRoot = FindRepoRoot();
-        var webRoot = Path.Join(repoRoot, "Web", "ForgeTrust.AppSurface.Docs");
+        var webRoot = TestPathUtils.PathUnder(repoRoot, "Web", "ForgeTrust.AppSurface.Docs");
+        // The layout still harvests the sidebar on demand even with background startup disabled.
+        var sidebarRoot = TestPathUtils.PathUnder(AppContext.BaseDirectory, "TestData", "AppSurfaceDocs920Closure");
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(
                 new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
                 {
-                    ["AppSurfaceDocs:Source:RepositoryRoot"] = repoRoot,
+                    ["AppSurfaceDocs:Source:RepositoryRoot"] = sidebarRoot,
                     ["AppSurfaceDocs:Harvest:StartupMode"] = nameof(AppSurfaceDocsHarvestStartupMode.Disabled)
                 })
             .Build();

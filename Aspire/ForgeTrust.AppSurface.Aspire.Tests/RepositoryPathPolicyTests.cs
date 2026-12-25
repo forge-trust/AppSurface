@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using CliFx.Infrastructure;
 using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -327,12 +328,13 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         await using var repository = await PathPolicyRepository.CreateWithLinkedAndNestedOwnersAsync();
 
         await repository.CreateBranchAsync("safe-path-policy", SafeCandidateFiles());
-        var safe = await repository.RunLocalAsync("main");
+        // Keep both entry points under real process coverage for exit codes and streamed diagnostics.
+        var safe = await repository.RunExecutableAsync(repository.OperationArguments("--base", "main"));
 
         AssertExitCode(safe, 0);
 
         await repository.CreateBranchAsync("changed-path-policy", ViolatingCandidateFiles());
-        var violation = await repository.RunPullRequestAsync();
+        var violation = await repository.RunPullRequestAsync(asProcess: true);
 
         AssertExitCode(violation, 1);
         // A file-based program requires separate SDK evaluation even when no edit selects it.
@@ -380,7 +382,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
 
-        var invalidBase = await repository.RunLocalAsync("missing-target");
+        var invalidBase = await repository.RunExecutableAsync(repository.OperationArguments("--base", "missing-target"));
 
         AssertExitCode(invalidBase, 2);
         Assert.Contains("Path policy check error:", invalidBase.StandardError, StringComparison.Ordinal);
@@ -2477,9 +2479,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         }
 
         internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
-            RunExecutableAsync(OperationArguments("--base", target));
+            RunCommandAsync(OperationArguments("--base", target));
 
-        internal async Task<PathPolicyProcessResult> RunPullRequestAsync()
+        internal async Task<PathPolicyProcessResult> RunPullRequestAsync(bool asProcess = false)
         {
             var commits = (await GitAsync("rev-parse", "refs/heads/main", "HEAD"))
                 .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
@@ -2494,9 +2496,21 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 },
             });
             await File.WriteAllTextAsync(eventPath, eventJson);
-            return await RunExecutableAsync(OperationArguments(
+            var arguments = OperationArguments(
                 "--event-file", eventPath,
-                "--event-name", "pull_request"));
+                "--event-name", "pull_request");
+            return asProcess ? await RunExecutableAsync(arguments) : await RunCommandAsync(arguments);
+        }
+
+        // Reuse the validator runtime and Roslyn assemblies across comparisons. Each invocation still
+        // parses its arguments and owns its console, Git snapshots, SDK processes and scratch outputs.
+        private static async Task<PathPolicyProcessResult> RunCommandAsync(string[] arguments)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            using var console = new FakeInMemoryConsole();
+            var exitCode = await Program.RunAsync(arguments, timeout.Token, console: console);
+            timeout.Token.ThrowIfCancellationRequested();
+            return new PathPolicyProcessResult(exitCode, console.ReadOutputString(), console.ReadErrorString());
         }
 
         internal string[] OperationArguments(params string[] comparisonArguments)

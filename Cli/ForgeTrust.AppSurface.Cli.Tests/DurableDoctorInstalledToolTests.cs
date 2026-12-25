@@ -288,15 +288,8 @@ public sealed class DurableDoctorInstalledToolTests
                     testDeadline.Token);
             }
 
-            await AssertSchemaFindingFamiliesAsync(
-                installedExecutable,
-                toolPath,
-                processEnvironment,
-                customConnectionName,
-                customEpochName,
-                testDeadline.Token);
-
-            await AssertRetentionAndCredentialFindingFamiliesAsync(
+            await AssertInstalledFindingsAsync(
+                matrixRows,
                 installedExecutable,
                 toolPath,
                 processEnvironment,
@@ -1002,7 +995,10 @@ public sealed class DurableDoctorInstalledToolTests
         }
     }
 
-    private static async Task AssertSchemaFindingFamiliesAsync(
+    // Only share a database when the next setup replaces every prior change. Keep independent
+    // databases for the changed checksum, function, index and privileges so findings cannot mask one another.
+    private static async Task AssertInstalledFindingsAsync(
+        IReadOnlyList<DurableDoctorMatrixRow> matrixRows,
         string executable,
         string toolPath,
         IReadOnlyDictionary<string, string> environment,
@@ -1010,90 +1006,86 @@ public sealed class DurableDoctorInstalledToolTests
         string epochEnvironmentName,
         CancellationToken cancellationToken)
     {
-        var families = new (string[] MatrixIds, string Mutation)[]
+        await using (var schema = await CreateStoreAsync())
         {
-            (["D11", "D12"], "DROP SCHEMA appsurface_durable CASCADE"),
-            (["D13", "D14"], "DELETE FROM appsurface_durable.schema_migration WHERE version = 12; UPDATE appsurface_durable.store_metadata SET schema_version = 11, minimum_reader_version = 11, maximum_reader_version = 11, minimum_writer_version = 11, maximum_writer_version = 11 WHERE singleton"),
-            (["D15", "D16"], "UPDATE appsurface_durable.store_metadata SET minimum_reader_version = 1, maximum_reader_version = 10, minimum_writer_version = 1, maximum_writer_version = 10 WHERE singleton"),
-            (["D17", "D18"], "UPDATE appsurface_durable.schema_migration SET sha256 = repeat('f', 64) WHERE version = 11"),
-        };
-        var matrixRows = DurableDoctorV1Matrix.Load();
+            await schema.TrapPruneFunctionBodyAsync(cancellationToken);
+            await schema.MutateAsync("""
+                UPDATE appsurface_durable.store_metadata
+                SET minimum_reader_version = 1, maximum_reader_version = 10,
+                    minimum_writer_version = 1, maximum_writer_version = 10 WHERE singleton
+                """, cancellationToken);
+            await CheckRowsAsync(schema, "D15", "D16");
 
-        foreach (var (matrixIds, mutation) in families)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await using var fixture = await DurableDoctorFixture.CreateAsync();
-            await fixture.TrapPruneFunctionBodyAsync(cancellationToken);
-            await fixture.MutateAsync(mutation, cancellationToken);
-
-            foreach (var matrixId in matrixIds)
-            {
-                var row = Assert.Single(matrixRows, candidate => candidate.Id == matrixId);
-                await AssertInstalledMatrixRowAsync(
-                    fixture,
-                    row,
-                    executable,
-                    toolPath,
-                    environment,
-                    connectionEnvironmentName,
-                    epochEnvironmentName,
-                    cancellationToken);
-            }
+            // The downgrade overwrites all four compatibility bounds from the preceding case.
+            await schema.MutateAsync("""
+                DELETE FROM appsurface_durable.schema_migration WHERE version = 12;
+                UPDATE appsurface_durable.store_metadata
+                SET schema_version = 11, minimum_reader_version = 11, maximum_reader_version = 11,
+                    minimum_writer_version = 11, maximum_writer_version = 11 WHERE singleton
+                """, cancellationToken);
+            await CheckRowsAsync(schema, "D13", "D14");
         }
-    }
 
-    private static async Task AssertRetentionAndCredentialFindingFamiliesAsync(
-        string executable,
-        string toolPath,
-        IReadOnlyDictionary<string, string> environment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
-        CancellationToken cancellationToken)
-    {
-        var families = new (string[] MatrixIds, string Mutation)[]
+        await using (var migration = await CreateStoreAsync())
         {
-            (["D19"], "ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) RENAME TO issue801_missing_prune"),
-            (["D20"], "DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention"),
-            (["D21"], "DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention; CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at DESC, worker_id)"),
-            (["D22", "D23"], ""),
-        };
-        var matrixRows = DurableDoctorV1Matrix.Load();
+            await migration.TrapPruneFunctionBodyAsync(cancellationToken);
+            await migration.MutateAsync(
+                "UPDATE appsurface_durable.schema_migration SET sha256 = repeat('f', 64) WHERE version = 11",
+                cancellationToken);
+            await CheckRowsAsync(migration, "D17", "D18");
 
-        foreach (var (matrixIds, mutation) in families)
+            // Dropping the entire schema also removes the damaged migration.
+            await migration.MutateAsync("DROP SCHEMA appsurface_durable CASCADE", cancellationToken);
+            await CheckRowsAsync(migration, "D11", "D12");
+        }
+
+        await using (var function = await CreateStoreAsync())
+        {
+            await function.TrapPruneFunctionBodyAsync(cancellationToken);
+            await function.MutateAsync(
+                "ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) RENAME TO issue801_missing_prune",
+                cancellationToken);
+            await CheckRowsAsync(function, "D19");
+        }
+
+        await using (var retention = await CreateStoreAsync())
+        {
+            await retention.TrapPruneFunctionBodyAsync(cancellationToken);
+            await retention.MutateAsync("DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention", cancellationToken);
+            await retention.SeedHeartbeatAsync(age: TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
+            await CheckRowsAsync(retention, "D20");
+
+            await retention.MutateAsync("""
+                DELETE FROM appsurface_durable.runtime_heartbeat;
+                CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at DESC, worker_id)
+                """, cancellationToken);
+            await CheckRowsAsync(retention, "D21");
+        }
+
+        await using (var credential = await CreateStoreAsync())
+        {
+            await credential.TrapPruneFunctionBodyAsync(cancellationToken);
+            await credential.MutateAsync(
+                $"GRANT DELETE ON appsurface_durable.runtime_heartbeat TO \"{credential.RuntimeRole}\"", cancellationToken);
+            await CheckRowsAsync(credential, "D22", "D23");
+        }
+
+        Task<DurableDoctorFixture> CreateStoreAsync()
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await using var fixture = await DurableDoctorFixture.CreateAsync();
-            await fixture.TrapPruneFunctionBodyAsync(cancellationToken);
-            if (matrixIds[0] == "D22")
-            {
-                await fixture.MutateAsync($"GRANT DELETE ON appsurface_durable.runtime_heartbeat TO \"{fixture.RuntimeRole}\"", cancellationToken);
-            }
-            else if (!string.IsNullOrEmpty(mutation))
-            {
-                await fixture.MutateAsync(mutation, cancellationToken);
-            }
+            return DurableDoctorFixture.CreateAsync();
+        }
 
-            if (matrixIds[0] == "D20")
+        async Task CheckRowsAsync(DurableDoctorFixture fixture, params string[] ids)
+        {
+            // A paired row starts with the state just verified after the unpaired invocation.
+            var before = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
+            foreach (var id in ids)
             {
-                await fixture.SeedHeartbeatAsync(age: TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
-            }
-            else if (matrixIds[0] == "D21")
-            {
-                await fixture.MutateAsync("DELETE FROM appsurface_durable.runtime_heartbeat", cancellationToken);
-            }
-
-            foreach (var matrixId in matrixIds)
-            {
-                var row = Assert.Single(matrixRows, candidate => candidate.Id == matrixId);
-                await AssertInstalledMatrixRowAsync(
-                    fixture,
-                    row,
-                    executable,
-                    toolPath,
-                    environment,
-                    connectionEnvironmentName,
-                    epochEnvironmentName,
-                    cancellationToken);
+                var row = Assert.Single(matrixRows, candidate => candidate.Id == id);
+                await AssertInstalledMatrixRowAsync(fixture, row, executable, toolPath, environment,
+                    connectionEnvironmentName, epochEnvironmentName, cancellationToken);
+                Assert.Equal(before, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
             }
         }
     }
@@ -1108,7 +1100,6 @@ public sealed class DurableDoctorInstalledToolTests
         string epochEnvironmentName,
         CancellationToken cancellationToken)
     {
-        var before = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
         var connectionString = fixture.RuntimeConnectionString;
         var run = await RunDoctorAsync(
             executable,
@@ -1134,7 +1125,6 @@ public sealed class DurableDoctorInstalledToolTests
         {
             AssertTerminalCategories(run.StandardOutput, row);
         }
-        Assert.Equal(before, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
     }
 
     private static async Task ConfigureScenarioAsync(
@@ -1142,13 +1132,10 @@ public sealed class DurableDoctorInstalledToolTests
         InstalledScenario scenario,
         CancellationToken cancellationToken)
     {
-        await fixture.MutateAsync($"DELETE FROM appsurface_durable.runtime_heartbeat; UPDATE appsurface_durable.store_metadata SET active_runtime_epoch = '{fixture.RuntimeEpoch:D}' WHERE singleton", cancellationToken);
-        if (scenario.StoreEpoch is { } storeEpoch)
-        {
-            await fixture.MutateAsync(
-                $"UPDATE appsurface_durable.store_metadata SET active_runtime_epoch = '{storeEpoch:D}' WHERE singleton",
-                cancellationToken);
-        }
+        var epoch = scenario.StoreEpoch ?? fixture.RuntimeEpoch;
+        await fixture.MutateAsync(
+            $"DELETE FROM appsurface_durable.runtime_heartbeat; UPDATE appsurface_durable.store_metadata SET active_runtime_epoch = '{epoch:D}' WHERE singleton",
+            cancellationToken);
 
         if (scenario.WorkerId is not null && scenario.Age is { } age)
         {

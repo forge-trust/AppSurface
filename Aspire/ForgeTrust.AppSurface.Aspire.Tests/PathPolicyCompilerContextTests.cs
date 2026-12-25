@@ -1086,54 +1086,74 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(batch ? 0 : 1, stages.Individual);
     }
 
-    [Theory]
-    [InlineData("'$(TargetFramework)' == 'net10.0'")]
-    [InlineData("'$(TargetFramework)' == 'net10.0' and '$(ProvideCommandLineArgs)' == 'true' and '$(EmitCompilerGeneratedFiles)' == 'true'")]
-    public async Task LoadAsync_PreservesFrameworkConditionalImportsAndExcludesReferencingProjectsFromBatches(string condition)
+    [Fact]
+    public async Task LoadAsync_PreservesFrameworkConditionalImportsAndExcludesReferencingProjectsFromBatches()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        foreach (var name in new[] { "Library", "Consumer", "Unrelated" })
-            WriteFile(snapshot, $"{name}/{name}.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "Library/Directory.Build.props", $"""
-            <Project>
-              <PropertyGroup Condition="{condition}">
-                <CustomAfterMicrosoftCommonTargets>$(MSBuildThisFileDirectory)Extra.targets</CustomAfterMicrosoftCommonTargets>
-              </PropertyGroup>
-            </Project>
-            """);
-        WriteFile(snapshot, "Library/Extra.targets", """
-            <Project>
-              <PropertyGroup><DefineConstants>$(DefineConstants);CUSTOM_IMPORT</DefineConstants></PropertyGroup>
-            </Project>
-            """);
-        WriteFile(snapshot, "Library/Source.cs", """
-            public class Library
-            {
-            #if CUSTOM_IMPORT
-                public string Build(string root) => System.IO.Path.Combine(root, "child");
-            #endif
-            }
-            """);
-        WriteFile(snapshot, "Consumer/Directory.Build.props", """
-            <Project>
-              <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
-                <ProjectReference Include="../Library/Library.csproj" />
-              </ItemGroup>
-            </Project>
-            """);
-        WriteFile(snapshot, "Consumer/Source.cs", "public class Consumer : Library { }");
+        const string framework = "'$(TargetFramework)' == 'net10.0'";
+        var conditions = new Dictionary<string, string>
+        {
+            ["Framework"] = framework,
+            ["Capture"] = framework + " and '$(ProvideCommandLineArgs)' == 'true' and '$(EmitCompilerGeneratedFiles)' == 'true'",
+        };
+        var sources = new List<string> { "Unrelated/Source.cs" };
+        WriteFile(snapshot, "Unrelated/Unrelated.csproj", MinimalSdkProject);
         WriteFile(snapshot, "Unrelated/Source.cs", "public class Unrelated { }");
+        foreach (var (name, condition) in conditions)
+        {
+            WriteFile(snapshot, $"{name}/Library/Library.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{name}/Library/Directory.Build.props", $"""
+                <Project>
+                  <PropertyGroup Condition="{condition}">
+                    <CustomAfterMicrosoftCommonTargets>$(MSBuildThisFileDirectory)Extra.targets</CustomAfterMicrosoftCommonTargets>
+                  </PropertyGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Library/Extra.targets", $"""
+                <Project>
+                  <PropertyGroup><DefineConstants>$(DefineConstants);CUSTOM_{name}</DefineConstants></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Library/Source.cs", $$"""
+                public class {{name}}Library
+                {
+                #if CUSTOM_{{name}}
+                    public string Build(string root) => System.IO.Path.Combine(root, "child");
+                #endif
+                }
+                """);
+            WriteFile(snapshot, $"{name}/Consumer/Consumer.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{name}/Consumer/Directory.Build.props", $"""
+                <Project>
+                  <ItemGroup Condition="{framework}">
+                    <ProjectReference Include="../Library/Library.csproj" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Consumer/Source.cs", $"public class {name}Consumer : {name}Library {{ }}");
+            sources.Add($"{name}/Library/Source.cs");
+            sources.Add($"{name}/Consumer/Source.cs");
+        }
 
-        var contexts = await scratch.LoadAsync(["Library/Source.cs", "Consumer/Source.cs", "Unrelated/Source.cs"]);
+        var contexts = await scratch.LoadAsync(sources);
 
-        var library = Assert.Single(contexts, context => context.Path == "Library/Source.cs");
-        var finding = Assert.Single(PathPolicyRules.Scan(library.Model, CancellationToken.None));
-        Assert.Equal("Path.Combine", finding.Rule);
-        Assert.Equal(["Consumer", "Library", "Unrelated"], contexts.Select(GetDeclaredTypeName));
-        var stages = scratch.Stages;
-        Assert.Equal(0, stages.Batches);
-        Assert.Equal(3, stages.Individual);
+        Assert.Equal(sources.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
+        foreach (var name in conditions.Keys)
+        {
+            var library = Assert.Single(contexts, context => context.Path == $"{name}/Library/Source.cs");
+            Assert.Equal(name + "Library", GetDeclaredTypeName(library));
+            var finding = Assert.Single(PathPolicyRules.Scan(library.Model, CancellationToken.None));
+            Assert.Equal("Path.Combine", finding.Rule);
+            var consumer = Assert.Single(contexts, context => context.Path == $"{name}/Consumer/Source.cs");
+            Assert.Equal(name + "Consumer", GetDeclaredTypeName(consumer));
+            Assert.NotNull(consumer.Model.Compilation.GetTypeByMetadataName(name + "Library"));
+        }
+        Assert.Equal("Unrelated", GetDeclaredTypeName(contexts[^1]));
+        // Neither caller may join the unrelated project. Both variants share just its build and inventory.
+        Assert.Equal(1, scratch.Stages.Inventory);
+        Assert.Equal(0, scratch.Stages.Batches);
+        Assert.Equal(5, scratch.Stages.Individual);
     }
 
     [Fact]
@@ -1792,41 +1812,46 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(1, scratch.Stages.Batches);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_OrdersNestedOwnersAfterRestoreRevealsAnEnclosingDependency(bool transitive)
+    [Fact]
+    public async Task LoadAsync_OrdersNestedOwnersAfterRestoreRevealsAnEnclosingDependency()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteNestedProjects(snapshot);
-        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "Other/Source.cs", "public class Other { }");
+        // Use separate parent globs. Building either child too early breaks only its own caller.
+        foreach (var name in new[] { "Direct", "Transitive" })
+        {
+            WriteFile(snapshot, $"{name}/Parent.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{name}/Parent.cs", $"public class {name}Parent {{ }}");
+            WriteFile(snapshot, $"{name}/nested/Child.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{name}/nested/Child.cs", $"public class {name}Child {{ }}");
+            var dependency = name == "Direct" ? "Direct/Parent.csproj" : "Bridge/Bridge.csproj";
+            WriteFile(snapshot, $"z{name}/Caller.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')">
+                    <ProjectReference Include="../{dependency}" />
+                  </ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"z{name}/Source.cs", $"public class {name}Caller : {name}Parent {{ }}");
+        }
         WriteFile(snapshot, "Bridge/Bridge.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><ProjectReference Include="../src/Parent.csproj" /></ItemGroup>
+              <ItemGroup><ProjectReference Include="../Transitive/Parent.csproj" /></ItemGroup>
             </Project>
             """);
-        var dependency = transitive ? "Bridge/Bridge.csproj" : "src/Parent.csproj";
-        WriteFile(snapshot, "zCaller/Caller.csproj", $"""
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')">
-                <ProjectReference Include="../{dependency}" />
-              </ItemGroup>
-            </Project>
-            """);
-        WriteFile(snapshot, "zCaller/Source.cs", "public class Caller : Parent { }");
 
-        // Expanding the child alone leaves the parent unselected. The caller sorts after the child.
-        var contexts = await scratch.LoadAsync(["zCaller/Source.cs", "Other/Source.cs"],
-            expandOwners: ["src/nested/Child.csproj"]);
+        // Both callers sort after their nested projects. Each parent is only reachable after restore.
+        var contexts = await scratch.LoadAsync(["zDirect/Source.cs", "zTransitive/Source.cs"],
+            expandOwners: ["Direct/nested/Child.csproj", "Transitive/nested/Child.csproj"]);
 
-        Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(contexts[^1].Model.Compilation.GetTypeByMetadataName("Parent"));
-        // The first traversal stops after restore. The child and Other can still build together.
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0),
+        Assert.Equal(["DirectChild", "TransitiveChild", "DirectCaller", "TransitiveCaller"],
+            contexts.Select(GetDeclaredTypeName));
+        Assert.NotNull(contexts[2].Model.Compilation.GetTypeByMetadataName("DirectParent"));
+        Assert.NotNull(contexts[3].Model.Compilation.GetTypeByMetadataName("TransitiveParent"));
+        // Stop one traversal after restore, isolate both callers, then build the two children together.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 2, ForcedCaptures: 0),
             scratch.Stages);
     }
 

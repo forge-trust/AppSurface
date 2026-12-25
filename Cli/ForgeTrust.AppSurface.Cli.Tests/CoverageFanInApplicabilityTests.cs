@@ -25,8 +25,7 @@ public sealed class CoverageFanInApplicabilityTests(
     {
         // Hand-authored v3 oracle for this one-line Git diff: all four primary/composed
         // line/branch metrics have changed=1, measurable=0, covered=0, percent=null.
-        using var fixture = await Fixture.CreatePrivateAsync(baseline);
-        await fixture.SelectManifestOnlyPatchAsync();
+        using var fixture = await baseline.OpenAsync(Patch.Manifest);
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1));
         await fixture.ComposeAsync([]);
         var diff = await fixture.ReadDiffAsync();
@@ -125,13 +124,13 @@ public sealed class CoverageFanInApplicabilityTests(
     public async Task V3ManifestOnlyDiffAcceptsFourNotApplicableMetricsAndVerifiesReadOnly(string objectFormat)
     {
         // Applicability describes admitted report measurements; silent omissions can also yield N/A or a mixed pass.
-        using var fixture = await Fixture.CreatePrivateAsync(objectFormat switch
+        using var fixture = objectFormat switch
         {
-            "sha1" => baseline,
-            "sha256" => sha256,
+            "sha1" => await baseline.OpenAsync(Patch.Manifest),
+            "sha256" => await Fixture.CreatePrivateAsync(sha256),
             _ => throw new ArgumentOutOfRangeException(nameof(objectFormat))
-        });
-        await fixture.SelectManifestOnlyPatchAsync();
+        };
+        if (objectFormat == "sha256") await fixture.SelectManifestOnlyPatchAsync();
         Assert.Equal(objectFormat == "sha1" ? 40 : 64, fixture.Policy.Source.Commit.Length);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1));
@@ -182,10 +181,8 @@ public sealed class CoverageFanInApplicabilityTests(
     [InlineData(true)]
     public async Task V3FixtureOnlyPushRetainsNativeWorkerHitsForAnOlderComparison(bool compareToOlderBase)
     {
-        using var fixture = await Fixture.CreatePrivateAsync(baseline);
-        await fixture.CommitWorkerAsync();
-        var workerCommit = fixture.Policy.Source.Commit;
-        await fixture.CommitReplayFixtureAsync();
+        using var fixture = await baseline.OpenAsync(Patch.Replay);
+        var workerCommit = Assert.IsType<string>(fixture.WorkerCommit);
         var comparison = compareToOlderBase ? fixture.BaseCommit : workerCommit;
         fixture.UseV3Contract(comparison);
         await fixture.ComposeWorkerAsync(nativeLine: ReportedLine.BothBranchesHit);
@@ -221,8 +218,7 @@ public sealed class CoverageFanInApplicabilityTests(
     [InlineData("measurable", 1)]
     public async Task V3WorkerPatchRejectsABranchMissedByBothPrimaryAndNativeTests(string mode, int coveredLines)
     {
-        using var fixture = await Fixture.CreatePrivateAsync(baseline);
-        await fixture.CommitWorkerAsync();
+        using var fixture = await baseline.OpenAsync(Patch.Worker);
         fixture.UseV3Contract();
         // Measurable mode credits the partial line so only the branch threshold can reject the patch.
         fixture.UsePatchLineMode(mode);
@@ -265,8 +261,7 @@ public sealed class CoverageFanInApplicabilityTests(
     [Fact]
     public async Task V3NotApplicablePatchCannotOverrideAFailedPrimaryAggregateGate()
     {
-        using var fixture = await Fixture.CreatePrivateAsync(baseline);
-        await fixture.SelectManifestOnlyPatchAsync();
+        using var fixture = await baseline.OpenAsync(Patch.Manifest);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.Missed));
         await fixture.ComposeAsync([]);
@@ -782,7 +777,7 @@ public sealed class CoverageFanInApplicabilityTests(
     // Twenty covered lines keep the primary aggregate above 95% even with one missed line.
     private const int PassingAggregateClasses = 20;
 
-    private enum ReportedLine { Missed, BranchlessHit, OneBranchHit, BothBranchesHit }
+    internal enum ReportedLine { Missed, BranchlessHit, OneBranchHit, BothBranchesHit }
 
     private static string Report(int aggregateClasses = 0, ReportedLine? changedLine = null,
         string changedSourceFile = "src/Example.cs", bool aggregateAddedLine = false)
@@ -871,13 +866,57 @@ public sealed class CoverageFanInApplicabilityTests(
         }
     }
 
-    /// <summary>Single-commit template for the private working copies used by ordinary patch cases.</summary>
-    public sealed class Sha1Baseline() : CoverageFanInTestRepository(BaselineFiles, objectFormat: "sha1");
+    /// <summary>Identifies an immutable history used by more than one policy or comparison.</summary>
+    internal enum Patch { Manifest, Worker, Replay }
+
+    /// <summary>Builds each immutable SHA-1 history once. Only setup may edit these checkouts.</summary>
+    public sealed class Sha1Baseline() : CoverageFanInTestRepository(BaselineFiles, objectFormat: "sha1")
+    {
+        private readonly Dictionary<Patch, Fixture> _histories = new();
+
+        /// <summary>Returns a committed history with a new policy, artifact home and producer tree per case.</summary>
+        internal async Task<Fixture> OpenAsync(Patch patch)
+        {
+            var history = await GetHistoryAsync(patch);
+            return await Fixture.FromHistoryAsync(history, copyWorker: false);
+        }
+
+        private async Task<Fixture> GetHistoryAsync(Patch patch)
+        {
+            if (_histories.TryGetValue(patch, out var ready)) return ready;
+
+            // A replay commit must never advance the checkout used by the worker-only cases.
+            var history = patch == Patch.Replay
+                ? await Fixture.FromHistoryAsync(await GetHistoryAsync(Patch.Worker), copyWorker: true)
+                : await Fixture.CreatePrivateAsync(this);
+            await CoverageFanInFixture.PrepareAsync(history, async row =>
+            {
+                switch (patch)
+                {
+                    case Patch.Manifest: await row.SelectManifestOnlyPatchAsync(); break;
+                    case Patch.Worker: await row.CommitWorkerAsync(); break;
+                    case Patch.Replay: await row.CommitReplayFixtureAsync(); break;
+                    default: throw new ArgumentOutOfRangeException(nameof(patch));
+                }
+                row.ReleaseArtifactHome();
+            });
+            _histories.Add(patch, history);
+            return history;
+        }
+
+        /// <inheritdoc />
+        public override void Dispose()
+        {
+            foreach (var history in _histories.Values) history.Dispose();
+            base.Dispose();
+        }
+    }
 
     /// <summary>Independent history for the long object IDs in the explicit SHA-256 case.</summary>
     public sealed class Sha256Baseline() : CoverageFanInTestRepository(BaselineFiles, objectFormat: "sha256");
 
-    private sealed class Fixture(string? repository = null) : CoverageFanInFixture(repository)
+    /// <summary>Owns the producer files and store for one case, optionally using a read-only checkout.</summary>
+    internal sealed class Fixture(string? repository = null) : CoverageFanInFixture(repository)
     {
         private SourcePatch? _sourcePatch;
 
@@ -890,6 +929,19 @@ public sealed class CoverageFanInApplicabilityTests(
         internal string Accepted => Path.Join(Temp.Path, "accepted");
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
         internal string BaseCommit { get; private set; } = null!;
+        internal string? WorkerCommit { get; private set; }
+
+        /// <summary>Starts a new run against a committed fixture with a private artifact home.</summary>
+        /// <param name="history">The prepared source checkout, with no live store registration.</param>
+        /// <param name="copyWorker">Fork the worker checkout before committing a replay fixture.</param>
+        internal static Task<Fixture> FromHistoryAsync(Fixture history, bool copyWorker) =>
+            PrepareAsync(new Fixture(copyWorker ? null : history.Repository), row =>
+            {
+                if (copyWorker) TestGitCommandRunner.CopyFixtureRepository(history.Repository, row.Repository);
+                row.InitializePolicy(history.Policy.Source, history.BaseCommit);
+                row.WorkerCommit = copyWorker ? history.Policy.Source.Commit : history.WorkerCommit;
+                return Task.CompletedTask;
+            });
 
         /// <summary>Shares immutable Git inputs. Each case owns its policy, store, reports and outputs.</summary>
         internal static Task<Fixture> CreateAsync(SourcePatch source) =>

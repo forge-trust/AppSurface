@@ -123,10 +123,12 @@ In [CLI fan-in tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNative
 an xUnit class fixture can own an immutable Git history or a healthy capture. Give every mutation a
 private copy, output directory and artifact store. Cases that modify Git state need their own checkout.
 The [applicability tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs)
-share a two-commit checkout for the same source patch. Cases using the same strict v3 diff
-copy the expected patch bytes. Acceptance still reads the live repository. Other cases copy a
-single-commit baseline for the selected Git object format before editing. Each case owns the index, object
-database, and working files in its copy. A patch commit always gets a fresh source identity.
+share the committed source, manifest and worker histories across read-only comparisons. Fork
+the worker checkout before adding a replay commit. That preserves the worker-only revision and
+lets both comparisons use the same replay head. Each case gets a fresh policy and artifact store.
+Cases using the same strict v3 source diff copy the expected patch bytes. Acceptance still reads
+the live repository. For a new edit, copy the baseline for the selected Git object format and
+read a fresh source identity after committing.
 The [platform parity tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInParityTests.cs)
 capture the primary and import all three supplements once for composition fault cases. Reuse the
 policy and payload bytes only. Publish them in a fresh store with new generation markers and the
@@ -149,6 +151,20 @@ Git history per object format. Check every spelling, rename and deletion against
 patch, then use separate comparisons for the empty commit and the annotated tag. Build trees
 from Git objects so the filesystem cannot normalize or reject a test filename.
 
+The [installed doctor matrix](../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
+can reuse a database when the next setup replaces every previous change. For example, test the
+missing retention index with a live heartbeat, then clear the heartbeat and create the malformed
+index. Compare the database fingerprint after every installed command. Keep unrelated schema,
+privilege and function faults in separate databases.
+
+For [Docs lifecycle tests](../Web/ForgeTrust.AppSurface.Docs.Tests/AppSurfaceDocs920ClosureTests.cs),
+stage the real Razor sources and settings once under the test output. Each of the 385 Development
+hosts still creates its own file watchers, harvests the source page and serves both requests.
+Keep the service providers independent so the final collection check can detect a leak.
+[View tests](../Web/ForgeTrust.AppSurface.Docs.Tests/RecommendedPagesViewTests.cs) that supply a
+model need a small sidebar source tree even when startup harvesting is disabled. Rendering the
+layout can still start a harvest.
+
 The [test producer fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/TestEvidenceProducerProcessTests.cs)
 shares one successful SDK evaluation, restore and build across four sequential filters of one
 unchanged project. Each filter runs discovery, and each nonempty selection runs the tests again.
@@ -168,7 +184,12 @@ projects. Give the two response files distinct symbols and check that neither re
 For changes to the compiler input list, batch a directly selected project with an initially empty
 owner. Check that only files in the captured compiler arguments reach each owner, including
 late additions with uppercase extensions. Keep separate Git snapshots for tests that depend on
-which input changed.
+which input changed. Direct and transitive callers can share an inventory when each parent
+has its own compile glob and the test checks the correct parent type for each caller.
+
+Run repository comparisons through the validator entry point with a fresh console per invocation.
+Each comparison still creates real Git snapshots and starts its own SDK processes. Keep executable
+tests for help, success, findings and check errors so the exit codes and output streams stay covered.
 The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
 collections on the two existing xUnit threads. The `native-consumer` host runs
 [local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
