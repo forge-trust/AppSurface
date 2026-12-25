@@ -1,8 +1,8 @@
 <Project>
   <PropertyGroup>
-    <_AppSurfaceCoverageReportGeneratorOutputRoot>appsurface-coverage-runtime/reportgenerator/5.5.10/net10.0</_AppSurfaceCoverageReportGeneratorOutputRoot>
+    <_AppSurfaceCoverageReportGeneratorOutputRoot>appsurface-coverage-runtime/reportgenerator/5.6.4/net10.0</_AppSurfaceCoverageReportGeneratorOutputRoot>
     <_AppSurfaceCoverageReportGeneratorPackageTargetFramework>net10.0</_AppSurfaceCoverageReportGeneratorPackageTargetFramework>
-    <_AppSurfaceCoverageReportGeneratorPackageRoot>tools/$(_AppSurfaceCoverageReportGeneratorPackageTargetFramework)/any/reportgenerator/5.5.10/net10.0</_AppSurfaceCoverageReportGeneratorPackageRoot>
+    <_AppSurfaceCoverageReportGeneratorPackageRoot>tools/$(_AppSurfaceCoverageReportGeneratorPackageTargetFramework)/any/reportgenerator/5.6.4/net10.0</_AppSurfaceCoverageReportGeneratorPackageRoot>
     <_AppSurfaceCoverageReportGeneratorSourceRoot Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' == 'true'">$(PkgReportGenerator)/tools/net10.0</_AppSurfaceCoverageReportGeneratorSourceRoot>
     <_AppSurfaceCoverageReportGeneratorManifestSource Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' == 'true'">$(MSBuildThisFileDirectory)../reportgenerator-runtime-manifest.json</_AppSurfaceCoverageReportGeneratorManifestSource>
     <_AppSurfaceCoverageReportGeneratorSourceRoot Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' != 'true'">$(MSBuildThisFileDirectory)../$(_AppSurfaceCoverageReportGeneratorPackageRoot)</_AppSurfaceCoverageReportGeneratorSourceRoot>

@@ -29,7 +29,7 @@ public sealed class EvidenceProducerReuseSessionTests
         Assert.Equal("src/App.sln", first["solution"]);
         Assert.Equal(first, moved);
         Assert.Equal("10.0.402", first["sdk"]);
-        Assert.Equal("5.5.10", first["reportGeneratorVersion"]);
+        Assert.Equal("5.6.4", first["reportGeneratorVersion"]);
         Assert.StartsWith("sha256:", first["reportGeneratorManifest"], StringComparison.Ordinal);
         Assert.Equal(StrictReportGeneratorRuntimeLocator.GetPinnedManifestDigest(), first["reportGeneratorManifest"]);
         Assert.DoesNotContain("/work", string.Join("\n", first.Values), StringComparison.Ordinal);
