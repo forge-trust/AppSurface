@@ -26,7 +26,8 @@ HERE = Path(__file__).resolve().parent
 PURE = PURE_LIBRARY.removesuffix('.dll')
 ADAPTER = 'ForgeTrust.AppSurface.Auth.Aspire.Keycloak'
 DRIVERS = ('candidate_replay.py', 'run-normal-supervised.py', 'managed-seed-readback.py', 'prime-legacy-volume.py',
-           'cleanup-stopped-normal.py', 'replay_environment.py', 'worker_payload.py')
+           'cleanup-stopped-normal.py', 'replay_environment.py', 'worker_payload.py', 'package_consumer.py',
+           'package_worker.py', 'combined_acceptance.py', 'combined_inventory.py')
 GROUPS = ('cold', 'neutral', 'skoolit', 'tunnel', 'legacy-uid1000')
 CONTROLS = ('post-seed-clean', 'drift-client', 'drift-mapper', 'drift-broker')
 MATRIX = (*GROUPS, 'baseline', *CONTROLS)
@@ -92,7 +93,7 @@ def check_consumer(receipt, commit):
             and [(case['code'], case['exit']) for case in receipt['workerCases']]
             == [('Ready', 0), ('ChallengeRejected', 20)], 'missing installed-worker controls')
     for name in ('global.json', 'package_consumer.py', 'package_worker.py', 'worker_payload.py',
-                 'replay_environment.py', 'package-consumer/Program.cs', 'supervised-web/Program.cs',
+                 'replay_environment.py', 'package-consumer/Program.cs', 'integrated-host/IntegratedHost.cs', 'supervised-web/Program.cs',
                  'SupervisedFixtureTransport.cs', 'SeedReceipt.cs'):
         root = HERE.parents[1] if name == 'global.json' else HERE
         require(digest((root / name).read_bytes()) == receipt['sources'][name], 'stale E13 source')

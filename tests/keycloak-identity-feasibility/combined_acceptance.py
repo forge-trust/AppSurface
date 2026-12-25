@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
 import re
 import time
 
-from candidate_replay import ADAPTER, PURE, digest, is_hash, require
-from replay_environment import publish_bytes_exclusive, read_json_receipt
+from candidate_replay import ADAPTER, PURE, digest, is_hash, require, write
+from combined_inventory import LaunchInventory, check_packages
+from replay_environment import parse_single_inspect, publish_bytes_exclusive, read_json_receipt
 
 # Reuse the read-only Admin API client and the same Google policy as the stock replay.
 _spec = importlib.util.spec_from_file_location('stock_replay', Path(__file__).with_name('run-normal-supervised.py'))
@@ -29,7 +31,7 @@ def oci_digest(value):
     return isinstance(value, str) and value.startswith('sha256:') and is_hash(value[7:])
 
 
-def check_image(review, inspection, launch):
+def check_inspection(review, inspection, launch):
     """Compare pinned #991 WriteAsync bytes and #1009 launch observations. This cannot authorize launch."""
     record = inspection.value
     require(inspection.sha256 == review['inspectionSha256']
@@ -38,7 +40,7 @@ def check_image(review, inspection, launch):
             and record['transformerVersion'] == 'managed-zip-v1', 'wrong image inspection')
     for key in ('planDigest', 'recipeDigest', 'policyDigest', 'templateBaselineSha256'):
         require(is_hash(review[key]) and record[key] == review[key], 'wrong image input')
-    for key in ('updatePolicySha256', 'resolutionSha256', 'contextDigest', 'launchDigest', 'wrapperSha256'):
+    for key in ('updatePolicySha256', 'resolutionSha256', 'contextDigest', 'wrapperSha256'):
         require(is_hash(review[key]) and launch[key] == review[key], 'wrong launch input')
     require(review['templateBaselineSha256'] != SYNTHETIC_HARBOR_BASELINE, 'synthetic template')
     image = record['image']
@@ -51,7 +53,11 @@ def check_image(review, inspection, launch):
     expected = dict(Role='source', IndexDigest=source['Index'], ManifestDigest=source['PlatformManifest'],
                     ConfigDigest=source['ConfigDigest'], Platform=source['Platform'])
     require([item for item in record['inputImages'] if item['Role'] == 'source'] == [expected]
-            and record['inputImages'] == review['inputImages'], 'substituted image input')
+            and record['inputImages'] == review['inputImages']
+            and [item['Role'] for item in record['inputImages']] == ['source', 'frontend', 'runtime']
+            and all(item['Platform'] == 'linux/arm64' and all(oci_digest(item[field]) for field in
+                    ('IndexDigest', 'ManifestDigest', 'ConfigDigest')) for item in record['inputImages']),
+            'substituted image input')
     checks = observer.unique_fields((item['Id'], item) for item in record['checks'])
     require(all(item['Outcome'] == 'passed' and item['Expected'] and item['Expected'] == item['Observed']
                 for item in checks.values()), 'failed image checks')
@@ -61,8 +67,37 @@ def check_image(review, inspection, launch):
                        ('file:' + review['entrypoint'].lstrip('/'), 'sha256:' + review['wrapperSha256'])):
         require(checks[key]['Observed'] == value, 'missing launch check')
     require({'runtime:corretto-modules', 'runtime:installed-inventory'} <= checks.keys()
-            and launch['ImageId'] == launch['Image'] == image['ManifestDigest']
             and launch['planDigest'] == record['planDigest'], 'image differs from launch')
+
+
+def check_image(review, inspection, launch):
+    """Compare an actual container observation after matching the original plan and inspection."""
+    check_inspection(review, inspection, launch)
+    require(is_hash(review['launchDigest']) and launch['launchDigest'] == review['launchDigest']
+            and launch['ImageId'] == launch['Image'] == review['image']['ManifestDigest'], 'wrong launch')
+
+
+def check_registration(review, registration, inspection):
+    """Withhold startup if the public host registered a different image, volume, database or issuer."""
+    check_inspection(review, inspection, registration)
+    identity = review['identity']
+    volume = identity['volume']
+    expected = dict(DaemonId=identity['daemon'], Name=volume['Name'], CreatedAt=volume['CreatedAt'],
+                    Mountpoint=volume['Mountpoint'], **volume['Root'])
+    require(observer.same_state(registration['volume'], expected)
+            and registration['issuer'] == identity['issuer'] == f"https://localhost:{review['keycloakPort']}/realms/skoolit"
+            and registration['webPort'] == review['webPort']
+            and registration['databaseCreator'] == review['databaseCreator']
+            and isinstance(review['databaseCreator'], str) and re.fullmatch('[0-9a-f]{32}', review['databaseCreator'])
+            and review['theme'] == 'harbor' and is_hash(review['launchDigest'])
+            and all(registration[key] == review[key] for key in
+                    ('image', 'recipeDigest', 'policyDigest', 'templateBaselineSha256', 'entrypoint',
+                     'repair', 'launchDigest')),
+            'unreviewed registration')
+    repair = registration['repair']
+    require(set(repair) == {'OriginalSha256', 'PristineSha256', 'DerivedSha256'}
+            and all(is_hash(value) for value in repair.values()) and len(set(repair.values())) == 3,
+            'incomplete repair')
 
 
 def verify_transfer(review, transfer):
@@ -73,22 +108,24 @@ def verify_transfer(review, transfer):
     require(transfer['collision'] == 'UnmanagedCollision' and transfer['preflight'] == 'AdoptionPreflightPassed'
             and all(type(transfer[key]) is int and transfer[key] == 0
                     for key in ('incompatibleWrites', 'preflightWrites'))
-            and transfer['adoption'] == 'Ready' and transfer['stopped'] is True, 'unverified adoption')
+            and transfer['adoption'] == 'Ready' and transfer['stopped'] is True
+            and transfer['providerAssurance'] == 'ConfigurationObservedProviderUnverified'
+            and is_hash(transfer['managedSha256']) and transfer['managedSha256'] == review['adoptedDeclarationSha256'],
+            'unverified adoption')
     volume = review['identity']['volume']
     require(review['identity']['daemon'] and volume['CreatedAt'] and volume['Name']
             and volume['Mountpoint'].startswith('/') and volume['Root']['Inode'] > 0
+            and review['identity']['applicationSubject'] == 'skoolit-proof-app-user'
             and is_hash(review['identity']['unrelatedStateSha256']), 'incomplete reviewed identity')
     require(observer.same_state(transfer['before'], review['identity'])
             and observer.same_state(transfer['after'], review['identity']), 'adoption changed identity')
 
 
-def postgres_identity(launch, keycloak, creator):
-    """Match schema 5 to Docker volume inspect and the initial creator across restarts."""
-    volume = launch['Postgres']
-    observed = launch['postgresInspect']
+def postgres_identity(volume, observed, keycloak, creator):
+    """Check the original database stamp against Docker both before reuse and during the two barriers."""
     expected = keycloak + '-pg'
     binding = f'v1:{keycloak}:{expected}:school_portal:{creator}'
-    require(launch['Schema'] == 5 and volume['Name'] == expected
+    require(volume['Name'] == expected and observed['Options'] in (None, {})
             and volume['CreatedAt'] and volume['Mountpoint'].startswith('/')
             and volume['Driver'] == volume['Scope'] == 'local' and re.fullmatch('[0-9a-f]{32}', creator)
             and observed['Labels']['appsurface.postgres'] == volume['PostgresBinding'] == binding
@@ -141,7 +178,9 @@ class CombinedObserver:
                 and launch['databaseHealthy'] is True and launch['databaseName'] == 'school_portal'
                 and launch['daemon'] == identity['daemon']
                 and observer.same_state(launch['volume'], identity['volume']), 'wrong owner, volume or workload')
-        postgres = postgres_identity(launch, identity['volume']['Name'], self.review['databaseCreator'])
+        require(launch['Schema'] == 5, 'wrong marker schema')
+        postgres = postgres_identity(launch['Postgres'], launch['postgresInspect'],
+                                     identity['volume']['Name'], self.review['databaseCreator'])
         require(self.postgres is None or observer.same_state(self.postgres, postgres), 'database volume changed')
         self.postgres = postgres
         check_image(self.review, self.inspection, launch)
@@ -154,7 +193,7 @@ class CombinedObserver:
         require(not (self.state / 'seed-read.release').exists(), 'web already released')
         if after_seed:
             release = self.state / 'worker-read.release'
-            require(not release.is_symlink() and release.read_bytes() == b'unchanged', 'missing first barrier')
+            require(launch['seedAbsent'] is False and not release.is_symlink() and release.read_bytes() == b'unchanged', 'missing first barrier')
         else:
             require(launch['seedAbsent'] is True and not (self.state / 'seed-result.json').exists()
                     and not (self.state / 'worker-read.release').exists(), 'early identity seed')
@@ -170,12 +209,16 @@ class CombinedObserver:
         result = worker.value['result']
         identity = self.review['identity']
         ids = identity['ids']
-        require(result['Ready'] is True and result['RealmId'] == ids['realm']
+        declaration = self.review.get('workerDeclarationSha256', self.review['adoptedDeclarationSha256'])
+        require(result['Ready'] is True and result['Code'] == 'Ready'
+                and type(result['UnknownWrites']) is int and result['UnknownWrites'] == 0
+                and result['ProviderAssurance'] == 'ConfigurationObservedProviderUnverified'
+                and is_hash(declaration) and result['ManagedDigest'] == declaration and result['RealmId'] == ids['realm']
                 and result['ClientInternalId'] == ids['client'], 'unverified worker')
         state = observer.observe(self.review['keycloakPort'], self.run / 'public/server.crt', admin_password,
                                  realm_name='skoolit', client_id='skoolit-web', managed=True, seed=True)
         require(subject_identity(state) == ids and state['realm']['loginTheme'] == self.review['theme']
-                and state['seed']['applicationAttribute'] == ['skoolit-proof-app-user']
+                and state['seed']['applicationAttribute'] == [identity['applicationSubject']]
                 and state['seed']['enabled'] is True, 'changed adopted identity or theme')
         checks = []
         check = partial(stock.record_check, checks)
@@ -185,7 +228,7 @@ class CombinedObserver:
         receipt = dict(owner=self.owner, stage=stage, workerSha256=worker.sha256, postgres=deepcopy(self.postgres),
                        sourceCommit=self.review['sourceCommit'], packages=deepcopy(self.packages),
                        inspectionSha256=self.inspection.sha256, launchDigest=self.review['launchDigest'],
-                       adoptionPlanSha256=self.review['adoptionPlanSha256'],
+                       adoptionPlanSha256=self.review['adoptionPlanSha256'], workerDeclarationSha256=declaration,
                        managedSha256=digest(json.dumps(state, sort_keys=True).encode()), checks=checks)
         if after_seed:
             require(self.worker == worker.sha256 and observer.same_state(self.baseline, state), 'managed drift')
@@ -209,3 +252,70 @@ class CombinedObserver:
         self.baseline = state
         self.worker = worker.sha256
         return receipt
+
+
+def wait_for_record(child, path, seconds):
+    """A terminated host, stale link or missed checkpoint cannot release the next workload."""
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        require(child.poll() is None and time.monotonic() < deadline, 'host stopped or checkpoint timeout')
+        time.sleep(0.05)
+    require(child.poll() is None and not path.is_symlink() and path.is_file(), 'invalid host record')
+
+
+@contextmanager
+def observe_public_host(child, *, case, run_root, lease_root, review, transfer, candidate, archives, admin_password):
+    """Attach to the dedicated IntegratedDriver child and yield for browser work after both reads.
+
+    The caller owns its child and private inputs. This scope requests a normal stop on exit. Never
+    terminate an independently discovered process or try recovery or cleanup on the caller's behalf.
+    """
+    def stop_child():
+        if child.poll() is None:
+            child.terminate()
+        return child.wait(timeout=35)
+
+    try:
+        registration = case / 'registration.json'
+        wait_for_record(child, registration, 240)
+        inspection = read_json_receipt(case / 'inspection.json')
+        plan = read_json_receipt(registration)
+        owner = plan.value['owner']
+        review = deepcopy(review)
+        # Only a fresh database request may learn its original creator from this new registration.
+        fresh = review['databaseCreator'] is None
+        require(fresh == ('originalPostgres' not in review), 'missing original database stamp')
+        if fresh:
+            review['databaseCreator'] = owner
+        check_registration(review, plan.value, inspection)
+        check_packages(archives, candidate)
+        inventory = LaunchInventory(run=run_root / owner, lease_root=lease_root, registration=registration,
+                                    review=review, candidate=candidate, archives=archives, host_pid=child.pid)
+        require(inventory.plan == plan, 'registration changed before startup')
+        session = CombinedObserver(run_root, owner, review, transfer, inspection, candidate=candidate,
+                                   observe_launch=inventory)
+        if not fresh:
+            inventory.deadline = time.monotonic() + 5
+            original = review['originalPostgres']
+            current = parse_single_inspect(inventory.docker('volume', 'inspect', inventory.volume + '-pg'))
+            postgres_identity(original, current, inventory.volume, review['databaseCreator'])
+        publish_bytes_exclusive(case / 'start.release', owner.encode('ascii'))
+        for stage in ('migration-entered', 'mapping-completed'):
+            wait_for_record(child, session.state / stage, 240)
+            receipt = session.checkpoint(stage, admin_password)
+            write(case / (stage + '.json'), receipt)
+        yield session
+        require(child.poll() is None, 'host ended before requested stop')
+    except BaseException as failure:
+        try:
+            stop_child()
+        except Exception:
+            raise RuntimeError('Host stop uncertain after failed observation. Retain ownership.') from failure
+        raise
+    status = stop_child()
+    result = read_json_receipt(case / 'result.json').value
+    require(result['OwnerId'] == owner and type(result['ExitCode']) is int and status == result['ExitCode'] == 0
+            and result['Code'] == 'Completed' and result['ActiveRetained'] is False
+            and type(result['StopSeconds']) in (int, float) and 0 <= result['StopSeconds'] <= 30
+            and not inventory.active.exists() and not inventory.active.is_symlink(),
+            'unverified public stop')

@@ -39,7 +39,7 @@ python3 -B "$FIX/package_consumer.py" --dotnet "$DOTNET" --feed "$FEED" \
   --evidence "$OUT/local"
 ```
 
-The [sample](Program.cs) references only the [adapter](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md) and calls the transitive [pure library](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/README.md). A separate web project references only that pure package and [OIDC](../../../Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/README.md). Both use exact NuGet ranges, separate new caches and one source with cleared fallbacks. The smoke verifies restore metadata, build and local SDK publish outputs, then discards the build trees. It checks recursive worker hashes against the adapter and resolves runtime assets from the worker's dependency manifest. It removes the runtime configuration from the disposable installation and requires a failed rebuild with `ASKEYC022` and unchanged worker output. The web graph must stay free of Aspire, Console and CliFx. Core may already be present via Auth.
+The [sample](Program.cs) references only the [adapter](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak/README.md) and calls the transitive [pure library](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/README.md). It also compiles the [combined public registration](../integrated-host/IntegratedHost.cs) against those same installed packages. E13 never starts the supervised graph or includes the [test-only inspection driver](../integrated-host/IntegratedDriver.cs). A separate web project references only that pure package and [OIDC](../../../Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc/README.md). Both use exact NuGet ranges, separate new caches and one source with cleared fallbacks. The smoke verifies restore metadata, build and local SDK publish outputs, then discards the build trees. It checks recursive worker hashes against the adapter and resolves runtime assets from the worker's dependency manifest. It removes the runtime configuration from the disposable installation and requires a failed rebuild with `ASKEYC022` and unchanged worker output. The web graph must stay free of Aspire, Console and CliFx. Core may already be present via Auth.
 
 The driver checks that the web rejects invalid configuration. The [loopback fixture](../package_worker.py) gives the sample an ephemeral `FIXTURE_PORT`, then launches the installed reconciliation DLL against a pinned endpoint requiring TLS 1.2 or newer. It requires two reads of the synthetic managed state, a PKCE challenge, success and a rejected challenge (exit 20). It checks loaded assembly locations, process output and the empty runtime cache.
 
@@ -86,7 +86,7 @@ The original [#1007](https://github.com/forge-trust/AppSurface/issues/1007) expe
 python3 -B tests/keycloak-identity-feasibility/mixed-resource/replay.py all --engine "$CHROMIUM"
 ```
 
-The original experiment uses friend assembly access. Keep its results as component evidence. The combined public consumer must use supported APIs without privileged access, including when the journey is repeated with published packages.
+The [mixed component](../mixed-resource/README.md) separates normal public runs from instrumented stop controls. Keep both as component evidence. Use the [non-friend integrated host](../integrated-host/README.md) for the adopted realm. Repeat the journey against the authorized published packages.
 
 **Broker decision recorded, combined proof pending.** [#1008](https://github.com/forge-trust/AppSurface/issues/1008) observed stock 26.7.2 supplying the canonical Google issuer on readback. The [owner decision and independent replay contract](../README.md#built-in-google-broker-readback) allow omission or the exact canonical string for the built-in provider. Preserve the four other endpoint controls. Match the updated [reconciler](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/RealmReconciliation.cs) and driver, then repeat fresh creation, adoption, restart, `skoolit-google` and all four post-seed controls on both images. Retain sanitized direct and list observations. Require unchanged issuer categories across seeding and zero writes on incompatible adoption. Prior mapper-only adoption and rejection results remain component evidence. Human Google acceptance is unverified.
 
@@ -106,7 +106,7 @@ The original experiment uses friend assembly access. Keep its results as compone
 FIX=tests/keycloak-identity-feasibility
 COPYFILE_DISABLE=1 tar -cf "$OUT/consumer.tar" global.json "$FIX/package_consumer.py" "$FIX/package_worker.py" \
   "$FIX/replay_environment.py" "$FIX/worker_payload.py" "$FIX/package-consumer/Program.cs" \
-  "$FIX/supervised-web/Program.cs" "$FIX/SeedReceipt.cs" "$FIX/SupervisedFixtureTransport.cs"
+  "$FIX/integrated-host/IntegratedHost.cs" "$FIX/supervised-web/Program.cs" "$FIX/SeedReceipt.cs" "$FIX/SupervisedFixtureTransport.cs"
 # In the clean job after extraction, from the bundle root
 python3 -B tests/keycloak-identity-feasibility/package_consumer.py --dotnet "$DOTNET" --nuget-org \
   --source-commit "$COMMIT" --version "$VERSION" --pure-sha256 "$PURE_SHA256" --adapter-sha256 "$ADAPTER_SHA256" \

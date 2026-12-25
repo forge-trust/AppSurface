@@ -27,7 +27,7 @@ class AdoptedRealm(FakeAdminApi):
         self.direct = self.google
         self.scaffold = []
         self.realm = dict(id='realm', realm='skoolit', enabled=True, sslRequired='external',
-                          registrationAllowed=False, loginTheme='controlled')
+                          registrationAllowed=False, loginTheme='harbor')
         origins = [f'http://{host}:{port}' for host in ('localhost', '127.0.0.1') for port in (8080, 5000, 5055)]
         origins.append('https://app-dev.getskoolit.com')
         self.client = dict(id='client', clientId='skoolit-web', publicClient=False, enabled=True,
@@ -72,8 +72,8 @@ def image_records():
     config = 'sha256:' + digest(b'config')
     source = dict(Platform='linux/arm64', Index=manifest, PlatformManifest=manifest,
                   ConfigDigest=config, DiffIds=[config])
-    inputs = [dict(Role='source', Platform=source['Platform'], IndexDigest=manifest,
-                   ManifestDigest=manifest, ConfigDigest=config)]
+    inputs = [dict(Role=role, Platform=source['Platform'], IndexDigest=manifest,
+                   ManifestDigest=manifest, ConfigDigest=config) for role in ('source', 'frontend', 'runtime')]
     image = dict(ManifestDigest=manifest, ConfigDigest=config, Platform='linux/arm64', DiffIds=[config])
     checks = {'runtime:immutable-handoff': manifest, 'runtime:config': config, 'runtime:platform': 'linux/arm64',
               'template:reviewed-upstream-baseline': sha, 'file:opt/wrapper': 'sha256:' + sha,
@@ -90,7 +90,7 @@ def image_records():
                                     ImageId=manifest, Image=manifest, planDigest=sha)
 
 
-class CombinedTests(unittest.TestCase):
+class CombinedFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -101,24 +101,27 @@ class CombinedTests(unittest.TestCase):
         self.receipt = dict(createdOrPreserved=True, expectedSubject='seeded-user-id', username='seeded-user',
                             expectedRunId=self.owner, realm='skoolit', clientId='skoolit-web', code='Seeded',
                             issuer='https://localhost:8443/realms/skoolit', expectedAppSubject='skoolit-proof-app-user')
-        identity = dict(daemon='local', unrelatedStateSha256='f' * 64,
-                        volume=dict(Name='controlled', CreatedAt='initial', Root=dict(Inode=123), Mountpoint='/kc'),
+        identity = dict(daemon='local', unrelatedStateSha256='f' * 64, applicationSubject='skoolit-proof-app-user',
+                        volume=dict(Name='controlled', CreatedAt='initial', Root=dict(Inode=123, DeviceMajor=1, DeviceMinor=2,
+                                    BirthSeconds=123, BirthNanoseconds=10), Mountpoint='/kc'),
                         ids=dict(realm='realm', client='client', attribute='attribute', note='note',
                                  broker='broker', subject='seeded-user-id'), issuer=self.receipt['issuer'])
         self.review, inspection, self.launch = image_records()
         write(self.root / 'inspection.json', inspection)
         self.snapshot = read_json_receipt(self.root / 'inspection.json')
         artifacts = dict(backupSha256='a' * 64, restoreProofSha256='b' * 64, adoptionPlanSha256='c' * 64)
-        self.review.update(**artifacts, identity=identity, inspectionSha256=self.snapshot.sha256, theme='controlled',
-                           webPort=8080, keycloakPort=8443, databaseCreator=self.owner)
+        self.review.update(**artifacts, identity=identity, inspectionSha256=self.snapshot.sha256, theme='harbor',
+                           webPort=8080, keycloakPort=8443, databaseCreator=self.owner,
+                           adoptedDeclarationSha256='d' * 64)
         self.transfer = dict(**artifacts, collision='UnmanagedCollision', incompatibleWrites=0, preflightWrites=0,
                              preflight='AdoptionPreflightPassed', adoption='Ready', stopped=True,
+                             managedSha256='d' * 64, providerAssurance='ConfigurationObservedProviderUnverified',
                              before=deepcopy(identity), after=deepcopy(identity))
         volume = dict(Name='controlled-pg', CreatedAt='initial', Driver='local', Scope='local', Mountpoint='/pg')
         binding = 'v1:controlled:controlled-pg:school_portal:' + self.owner
         self.launch.update(owner=self.owner, webAbsent=True, seedAbsent=True, databaseHealthy=True,
                            databaseName='school_portal', Schema=5, Postgres=dict(**volume, PostgresBinding=binding),
-                           postgresInspect=dict(**volume, Labels={'appsurface.postgres': binding}),
+                           postgresInspect=dict(**volume, Options=None, Labels={'appsurface.postgres': binding}),
                            daemon='local', volume=deepcopy(identity['volume']))
         self.review['sourceCommit'] = self.launch['sourceCommit'] = self.transfer['sourceCommit'] = 'f' * 40
         self.launch['packages'] = {PURE: '1' * 64, ADAPTER: '2' * 64}
@@ -130,7 +133,8 @@ class CombinedTests(unittest.TestCase):
             self.addCleanup(mock.stop)
         self.session = self.observer()
         write(self.state / 'worker-result.json', dict(
-            result=dict(Ready=True, RealmId='realm', ClientInternalId='client')))
+            result=dict(Ready=True, Code='Ready', UnknownWrites=0, RealmId='realm', ClientInternalId='client',
+                        ManagedDigest='d' * 64, ProviderAssurance='ConfigurationObservedProviderUnverified')))
         (self.state / 'migration-entered').write_bytes(self.owner.encode())
 
     def observer(self):
@@ -143,6 +147,8 @@ class CombinedTests(unittest.TestCase):
             (self.state / name).write_bytes(self.owner.encode())
         write(self.state / 'seed-result.json', self.receipt)
 
+
+class CombinedTests(CombinedFixture):
     def test_committed_mapping_releases_only_after_second_read(self):
         """protects=ordered barriers fails_when=wrong bytes, credentials or subject escape no_claim=real PostgreSQL"""
         first = self.session.checkpoint('migration-entered', 'fake')
@@ -199,10 +205,25 @@ class CombinedTests(unittest.TestCase):
 
     def test_unverified_adoption_cannot_be_reused(self):
         """protects=original volume fails_when=partial transfer or new IDs accepted no_claim=real adoption"""
-        for update in (dict(preflightWrites=1), dict(stopped=False), dict(backupSha256=None),
+        for update in (dict(preflightWrites=1), dict(stopped=False), dict(backupSha256=None), dict(managedSha256='f' * 64),
                        dict(after={**self.transfer['after'], 'daemon': 'replacement'})):
             with patch.dict(self.transfer, update), self.assertRaises(ValueError):
                 self.observer()
+
+    def test_worker_requires_the_reviewed_declaration_and_google_observation(self):
+        path = self.state / 'worker-result.json'
+        worker = json.loads(path.read_bytes())
+        for change in (dict(ManagedDigest='f' * 64), dict(ProviderAssurance='NotRequested'), dict(UnknownWrites=1)):
+            with self.subTest(change=change), patch.dict(worker['result'], change):
+                path.write_text(json.dumps(worker))
+                with self.assertRaisesRegex(ValueError, 'unverified worker'):
+                    self.session.checkpoint('migration-entered', 'fake')
+                self.assertFalse((self.state / 'worker-read.release').exists())
+        worker['result']['ManagedDigest'] = 'f' * 64
+        path.write_text(json.dumps(worker))
+        self.review['workerDeclarationSha256'] = 'f' * 64
+        receipt = self.observer().checkpoint('migration-entered', 'fake')
+        self.assertEqual('f' * 64, receipt['workerDeclarationSha256'])
 
     def test_reject_unrelated_launch(self):
         """protects=exact inspected launch fails_when=swapped image, DB or volume passes no_claim=image trust"""
