@@ -20,15 +20,28 @@ Andrew is the named AppSurface maintainer, Skoolit consumer maintainer, and rele
 
 ## Outstanding decisions after [#956](https://github.com/forge-trust/AppSurface/pull/956)
 
-| Decision to review against the integrated candidate | Maintainer | Consumer owner |
-| --- | --- | --- |
-| Accept exclusive ownership by local daemon ID and physical volume across aliases, worktrees **and realms**, amending the original realm-specific key. Retain the shared stop deadline and [guarded recovery](../supervised-keycloak-execution.md#shutdown-and-guarded-recovery). | Pending | Pending |
-| Accept the [local registration policy](../supervised-keycloak-execution.md#register-and-run), typed bindings, supervised overload and migration guidance. Document breaking Run/environment restrictions and what legacy callers must change. | Pending | Pending |
-| Review [volume reuse](../supervised-keycloak-execution.md#legacy-volume-migration) separately from explicit [realm adoption](https://github.com/forge-trust/AppSurface/issues/1008), including backup, drift and interrupted transitions. | Pending | Pending |
-| Accept privileged host seeds as trusted. Require independent reads after the worker and after the seed, before releasing web startup. A drift control must keep web blocked. | Pending | Pending |
-| Agree on the [platform and workload boundary](../supervised-keycloak-execution.md#candidate-boundary), including the qualified image, mixed graph and unsupported combinations. | Pending | Pending |
+At [01eadc02](https://github.com/forge-trust/AppSurface/commit/01eadc027c2f69680fb2a0dbc1dd3a008146a2d9),
+the [installed worker](https://github.com/forge-trust/AppSurface/pull/1015) and
+[internal realm transfer](https://github.com/forge-trust/AppSurface/pull/1016) have landed. The
+[publication hold](../../releases/v0.2.0-preview.16.md#source-only-keycloak-integration) still applies.
+The following are proposed dispositions for one integrated candidate. Record a separate dated decision
+for each role against the exact candidate, including objections and how each was resolved.
 
-Release-owner authorization remains **pending**. Use the [combined acceptance checklist](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/package-consumer/README.md) for the evidence inventory, package-only consumer and release sequence. [Downstream adoption and CI](https://github.com/forge-trust/skoolit/issues/608) remain independent.
+| Decision | AppSurface maintainer | Consumer owner |
+| --- | --- | --- |
+| [Volume ownership](../local-keycloak-volume-identity.md) | Pending. Accept one local daemon ID and physical volume across endpoint aliases, worktrees and realms. Keep the lease through verified stop and clean within one 30 s deadline. | Pending. Serialize local hosts using that volume, even for different realms. On uncertainty retain the marker and verify the stopped owner before [recovery](../supervised-keycloak-execution.md#shutdown-and-guarded-recovery). |
+| [Registration](../supervised-keycloak-execution.md#register-and-run) | Pending. Retain the disposable public defaults. Require explicit local Run policy, typed credentials and the supervised overload for confidential startup. Reject Publish and unsupported environments before mutation. | Pending. Map migration, required identity seed, subject mapping and web to the bounded [PostgreSQL roles](https://github.com/forge-trust/AppSurface/issues/1007). Keep issuer, broker enablement, passwords and account semantics host-owned. |
+| [Migration](../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/realm-adoption.md) | Pending. Decide who may run a one-time transfer under exclusive ownership. Require verified backup and restore, reviewed original IDs and zero-write preflight. Retain default collision protection. | Pending. Confirm exact Keycloak and database volume identities separately. Approve only reviewed mapper and broker addresses. Preserve subjects, unrelated state and the original database creator. Existing external PostgreSQL data requires its own transfer. |
+| Trusted [seed boundary](../supervised-keycloak-execution.md#defaults-and-constraints) | Pending. Trust privileged host work only for application identities. Require independent reads before seeding and before web startup in acceptance. Withhold release on missing proof or drift. | Pending. Accept the seed's administrative access and responsibility for stable subject mapping. Keep generic client, mapper and broker mutation out of the seed. |
+| [Platform and workload limits](../supervised-keycloak-execution.md#candidate-boundary) | Pending. Qualify macOS ARM64 with local Linux ARM64 Docker Desktop and the reviewed finite graph. Require separate [native runtime records](https://github.com/forge-trust/AppSurface/issues/991) for Linux ARM64 and AMD64. | Pending. Confirm the [reviewed launcher](https://github.com/forge-trust/AppSurface/issues/1009), exact public URLs, theme baseline, UID 1000 data and bounded recovery fit the consumer. Remote engines and arbitrary projects remain outside this proof. |
+
+The [Google readback rule](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/README.md#built-in-google-broker-readback)
+is settled for the built-in provider. Accept omission or exactly `https://accounts.google.com`.
+Keep the other endpoint controls, application issuer validation and human provider verification separate.
+
+Release-owner authorization remains **pending**. Use the [combined acceptance checklist](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/package-consumer/README.md)
+for independent local, native, live and published evidence. [Downstream adoption and CI](https://github.com/forge-trust/skoolit/issues/608)
+remain independent.
 
 ## Proof gates
 
