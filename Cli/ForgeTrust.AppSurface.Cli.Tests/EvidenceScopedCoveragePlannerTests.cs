@@ -62,13 +62,13 @@ public sealed class EvidenceScopedCoveragePlannerTests
         Assert.Contains("\"Assembly\":\"ForgeTrust.AppSurface.Config\"", canonical, StringComparison.Ordinal);
     }
 
-    // Captured from the scoped producer at 1621897d, including its separate camelCase declaration key.
+    // Captured at 1621897d. Pin the old default explicitly to preserve those Debug identities.
     [Theory]
     [InlineData(null, null, "1.0",
         "b14610ab165905b77f9f0aedd5f457c573a25471f5531b47f28d53f149283a22",
         "c82ac9e3a726da4f6b5c0f501175672f168177173d2469d58e1f1fa4aecd7903",
         "7b82fe89d12f2ffb528b6ec665616102ae8ac3e5c4462ccb8d618444373c311b")]
-    [InlineData("{}", """{"Configuration":"Debug","Parallelism":1,"TestResults":"None"}""", "1.0",
+    [InlineData("""{"configuration":"Debug"}""", """{"Configuration":"Debug","Parallelism":1,"TestResults":"None"}""", "1.0",
         "7ffd5252d29e061aa86764b017de56b081d9412b6139d4b2a2029c22e34c6112",
         "e56a9a9deaf6a456aad53646d888653d40e75c3be0a65ed348d8561eab7e8faf",
         "bb64de47ba4c482d2cb64c95c314e18f0da727238e1ed362be855f2974e1b39d")]
@@ -76,7 +76,7 @@ public sealed class EvidenceScopedCoveragePlannerTests
         "aaae51699e557b5db90d685e475c2b21b1d6002b3d187a49c9a027ac8dfd2082",
         "f93cc789a036c4c217412e3b9c999a147f44ebceb8d7514170c54724dc22005b",
         "bb8a369981a9a77f1455ab9413451f59562e842be7cd177dd116df9515a790e1")]
-    [InlineData("""{"cooperativeChildLifetime":true}""", """{"Configuration":"Debug","CooperativeChildLifetime":true,"Parallelism":1,"TestResults":"None"}""", "1.1",
+    [InlineData("""{"configuration":"Debug","cooperativeChildLifetime":true}""", """{"Configuration":"Debug","CooperativeChildLifetime":true,"Parallelism":1,"TestResults":"None"}""", "1.1",
         "ff9f49b0a92d9d3bdad01ba44d860eac48511471c71feff9dee812c4ad0a78aa",
         "f4d377a009e1dbd687fcb2986b36e279bdad4f4b88638f6be1cc0a99c0a828f8",
         "edbb041d0a40d5210d103cbea009cfa083adff58dead020b77aa356dd11d0b2d")]
@@ -95,6 +95,24 @@ public sealed class EvidenceScopedCoveragePlannerTests
     }
 
     [Fact]
+    public void EmptyExecution_ResolvesToExplicitReleaseForPolicyAndPlanIdentity()
+    {
+        var defaults = EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>("{}"u8);
+        Assert.Equal(new EvidenceCoverageExecutionOptions(Configuration: "Release"), defaults);
+
+        var implicitPlan = Plan(defaults);
+        var releasePlan = Plan(new(Configuration: "Release"));
+        var debugPlan = Plan(new(Configuration: "Debug"));
+        Assert.Equal(releasePlan.PolicyDigest, implicitPlan.PolicyDigest);
+        Assert.Equal(releasePlan.PlanDigest, implicitPlan.PlanDigest);
+        Assert.NotEqual(debugPlan.PlanDigest, implicitPlan.PlanDigest);
+
+        static EvidencePlan Plan(EvidenceCoverageExecutionOptions execution) =>
+            new EvidencePlanner().Resolve(CreatePolicy(CreateProducer() with { CoverageExecution = execution }),
+                [new NormalizedDiffPath("Config/ForgeTrust.AppSurface.Config/Feature.cs")]);
+    }
+
+    [Fact]
     public void StructuredExecution_RoundTripsWithBothSerializers()
     {
         var options = EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>("""
@@ -102,21 +120,21 @@ public sealed class EvidenceScopedCoveragePlannerTests
              "testResults":"Junit","cooperativeChildLifetime":true}
             """u8);
 
-        Assert.Equal("Debug", options.Configuration);
+        Assert.Equal("Release", options.Configuration);
         Assert.Equal(2, options.Parallelism);
         Assert.Equal(["tests/S/S.csproj"], options.ExclusiveTestProjects);
         Assert.Equal(EvidenceCoverageTestResultFormat.Junit, options.TestResults);
         Assert.True(options.CooperativeChildLifetime);
         var canonical = EvidenceCanonicalJson.Serialize(options);
         Assert.Equal("""
-            {"Configuration":"Debug","CooperativeChildLifetime":true,"Parallelism":{"ExclusiveTestProjects":["tests/S/S.csproj"],"Limit":2},"TestResults":"Junit"}
+            {"Configuration":"Release","CooperativeChildLifetime":true,"Parallelism":{"ExclusiveTestProjects":["tests/S/S.csproj"],"Limit":2},"TestResults":"Junit"}
             """, Encoding.UTF8.GetString(canonical));
         Assert.Equal(canonical, EvidenceCanonicalJson.Serialize(EvidenceCanonicalJson.Deserialize<EvidenceCoverageExecutionOptions>(canonical)));
 
         var serializer = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
         var json = JsonSerializer.Serialize(options, serializer);
         Assert.Equal("""
-            {"configuration":"Debug","testResults":1,"parallelism":{"limit":2,"exclusiveTestProjects":["tests/S/S.csproj"]},"cooperativeChildLifetime":true}
+            {"configuration":"Release","testResults":1,"parallelism":{"limit":2,"exclusiveTestProjects":["tests/S/S.csproj"]},"cooperativeChildLifetime":true}
             """, json);
         Assert.Equal(canonical, EvidenceCanonicalJson.Serialize(JsonSerializer.Deserialize<EvidenceCoverageExecutionOptions>(json, serializer)!));
     }

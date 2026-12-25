@@ -17,7 +17,8 @@ public enum EvidenceCoverageTestResultFormat
 /// <summary>
 /// Configures the bounded execution envelope for a built-in Evidence coverage producer.
 /// </summary>
-/// <param name="Configuration">A simple build and test configuration identifier, defaulting to <c>Debug</c>.</param>
+/// <param name="Configuration">The build and test configuration for full and scoped coverage.
+/// Defaults to <c>Release</c>. Specify <c>Debug</c> explicitly to measure debug-only code.</param>
 /// <param name="TestResults">The managed test-result artifact format, defaulting to <see cref="EvidenceCoverageTestResultFormat.None"/>.</param>
 /// <param name="Parallelism">The ordinary test-process budget, 1 through 32, defaulting to <c>1</c>.</param>
 /// <remarks>
@@ -27,7 +28,7 @@ public enum EvidenceCoverageTestResultFormat
 /// </remarks>
 [JsonConverter(typeof(EvidenceCoverageExecutionOptionsJsonConverter))]
 public sealed record EvidenceCoverageExecutionOptions(
-    string Configuration = "Debug",
+    string Configuration = "Release",
     EvidenceCoverageTestResultFormat TestResults = EvidenceCoverageTestResultFormat.None,
     int Parallelism = 1)
 {

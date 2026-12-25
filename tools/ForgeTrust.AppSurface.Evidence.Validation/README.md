@@ -595,9 +595,19 @@ Scoped runs also isolate the [Durable PostgreSQL tests](../../Durable/ForgeTrust
 because the scoped producer cannot use the [solution scheduler’s PostgreSQL reservation](../../guides/test-sharding.md#postgresql-in-solution-coverage).
 For any matches it writes the [scoped schedule](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#isolating-scoped-projects)
 with limit two and every matching repository-relative path in scope order. With no matches it writes integer `2`.
-Automatic isolation remains active. For example, `scoped-durable-testing` runs
-`ForgeTrust.AppSurface.Durable.PostgreSql.Tests` alone and the other three projects share two slots.
-All four contribute to one report and one scoped claim.
+Automatic isolation remains active. The adapter explicitly selects `Release` for source and test-only
+routes so their compiler configuration matches the repository-wide gate even with an older CLI.
+
+The [testing packages](https://github.com/forge-trust/AppSurface/blob/main/.github/scoped-coverage-areas.json)
+have separate routes because only PostgreSql.Testing has a CLI consumer.
+
+| Source route | Isolated project | Remaining projects |
+| --- | --- | --- |
+| `scoped-durable-testing` | `Durable.PostgreSql.Tests` | `Durable.Testing.Tests` |
+| `scoped-postgresql-testing` | `Durable.PostgreSql.Tests` | `Cli.Tests`, `PostgreSql.Testing.Tests` |
+
+Changing both packages selects both claims and one set of package checks. Each claim runs its own
+Durable PostgreSQL tests and produces its own report. A project or lock file edit still selects full coverage.
 
 Only the nested policy and its plan bind the explicit selection. The outer route declaration stays fixed.
 Upgrade the CLI and verifier to [contract 1.3](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/README.md#scoped-project-isolation) before enabling the updated adapter. To roll back, restore the adapter's
