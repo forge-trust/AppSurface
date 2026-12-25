@@ -164,7 +164,10 @@ observer. The proof measures state at those two points and does not grant author
 The acceptance fixtures exercise this ordering on loopback with a neutral public client and a confidential
 Skoolit configuration.
 
-The [branded image matrix](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md) tracks the separate 26.8.2 launch, theme and volume proof. The internal fixture does not expand the qualified image list.
+To rehearse a reviewed 26.8.2 server, call [`UseBrandedImage`](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#register-through-the-public-adapter)
+on the supervised options before registration. Supply the approved profile, live captured plan, inspection and
+two-class repair result. Only the reviewed launcher receives the three derived public links. Use a matching
+login theme and baseline and separate approval for existing test data. Live qualification remains pending.
 
 ## Legacy volume migration
 
@@ -192,6 +195,11 @@ host run directory protects them on the host. The active record binds this serve
 that normal stop and guarded recovery verify the same identity. The caller must supply the existing realm's
 working typed administrator credentials. This path applies to the qualified pinned image and root ownership
 pair. See the [volume-root identity contract](local-keycloak-volume-identity.md).
+
+Docker can acknowledge creation of a same-named volume that appeared after preflight. The adapter labels a
+new Keycloak volume with `appsurface.volume-creator` and requires the current run ID on inspection before
+and after observing its root. An unverified creation stops before initialization. The label stays on the
+volume and grants no authority for later reuse.
 
 For a newly created volume, the adapter passes the [recorded root identity](local-keycloak-volume-identity.md)
 from the read-only observer to the writable initializer. The initializer checks the mounted root against
@@ -258,7 +266,7 @@ anchor while its marker update is pending. A pending anchor ID blocks cleanup un
 cleanup nor recovery clears a launch-uncertain reservation from an instantaneous absent/stopped census because the
 daemon-side operation may still commit later. Marker schema 3 also
 requires the established owner fence when an anchor is recorded; historical schemas are rejected conservatively.
-The internal [branded fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#image-and-launch-handoff)
+The [branded fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#image-and-launch-handoff)
 switches to schema 4 when it records a branded server intent. Recovery then requires the wrapper and public link
 digest. Stock runs stay on schema 3. Older readers cannot clear a schema 4 marker.
 Unknown in-flight operations and unsupported failure windows retain state for further investigation rather than

@@ -1,0 +1,11 @@
+/* harbor-first */
+.harbor-links {
+  display: flex;
+  justify-content: center;
+  gap: 1rem;
+}
+
+.harbor-links a {
+  color: #165976;
+  text-decoration: underline;
+}

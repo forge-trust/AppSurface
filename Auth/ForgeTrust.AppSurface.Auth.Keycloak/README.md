@@ -2,7 +2,9 @@
 
 This repository-held package schema turns a complete, reviewed Keycloak recipe into a bounded capture, an offline build context, and evidence about one immutable image. It is not currently published or available as a package install. It is a host-side security workflow, not a Keycloak server, an authentication middleware package, or a package chooser. The package has no Python runtime dependency; its managed runtime dependencies are BouncyCastle.Cryptography and ZstdSharp.Port for compressed Debian payload handling. The supported host profile is Unix with Docker 29-compatible OCI support and the containerd snapshotter. Any future publication requires the separate pure publish decision and coordinated dependency authorization.
 
-The [OpenTelemetry repair fixture](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#java-handoff) records the internal two-class preparation step and the three independent JAR identities needed for candidate image review.
+For the reviewed 26.8.2 candidate, use [`OpenTelemetryApiRepair.CreateAsync`](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#java-handoff)
+before capture to restore two compatibility classes. Retain the original, pristine and derived JAR hashes
+separately and pass the result to supervised binding. This operation grants no material or image approval.
 
 <!-- appsurface-release-guidance: begin -->
 ## Release Guidance

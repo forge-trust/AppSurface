@@ -28,9 +28,9 @@ internal static class SupervisedDockerInspectDecoder
             return new SupervisedContainerInventory(state, ReadProfile(item, host, execution));
         });
 
-    /// <summary>Verifies the exact local volume identity and mountpoint.</summary>
-    internal static SupervisedVolume Volume(string json, string name) =>
-        Decode(json, item => ReadObservedVolume(item, name));
+    /// <summary>Verifies the exact local volume identity, mountpoint and optional fresh-creation receipt.</summary>
+    internal static SupervisedVolume Volume(string json, string name, string? expectedCreator) =>
+        Decode(json, item => ReadObservedVolume(item, name, expectedCreator));
 
     private static T Decode<T>(string json, Func<JsonElement, T> project)
     {
@@ -58,7 +58,7 @@ internal static class SupervisedDockerInspectDecoder
         && value.StartsWith("/", StringComparison.Ordinal)
         && !value.Contains('\n') && !value.Contains('\r') && !value.Contains('\0') && !value.Contains(',');
 
-    private static SupervisedVolume ReadObservedVolume(JsonElement volume, string expectedName)
+    private static SupervisedVolume ReadObservedVolume(JsonElement volume, string expectedName, string? expectedCreator)
     {
         var name = RequiredString(volume, "Name");
         var driver = RequiredString(volume, "Driver");
@@ -67,6 +67,8 @@ internal static class SupervisedDockerInspectDecoder
         var mountpoint = RequiredString(volume, "Mountpoint");
         var options = RequiredProperty(volume, "Options");
         var labels = RequiredProperty(volume, "Labels");
+        if (expectedCreator is not null && RequiredString(labels, SupervisedDocker.VolumeCreatorLabel) != expectedCreator)
+            throw Failure();
 
         if (!string.Equals(name, expectedName, StringComparison.Ordinal)
             || !string.Equals(driver, "local", StringComparison.Ordinal)

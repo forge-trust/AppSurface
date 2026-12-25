@@ -163,11 +163,12 @@ internal sealed class SupervisedKeycloakOwnership(
             Containers = [.. owner.Containers, intent]
         });
         await ObserveWorkloadAsync(profile, role + "-intent", ct);
+        var publicArguments = launch.BrandedImage is { } branded ? arguments.Append(branded.Entrypoint) : arguments;
         if (privateValues is not null
-            && SupervisedKeycloakCredentialGuard.ContainsResolvedSecret(privateValues, arguments, environment))
+            && SupervisedKeycloakCredentialGuard.ContainsResolvedSecret(privateValues, publicArguments, environment))
             throw UnverifiedInventory();
 
-        var command = profile.CreateArguments(Active.OwnerId, Active.VolumeName is null, arguments, environment);
+        var command = profile.CreateArguments(Active.OwnerId, Active.VolumeName is null, arguments, environment, launch.BrandedImage);
         var id = await LaunchMutationAsync(isAnchor ? "anchor-create-ack" : null, ct, command,
             anchorIntent: isAnchor ? intent : null);
         await ObserveWorkloadAsync(profile, role + "-created-unrecorded", ct);
@@ -231,8 +232,9 @@ internal sealed class SupervisedKeycloakOwnership(
         var created = existing is null;
         if (existing is null)
         {
-            await docker.RunAsync(ct, "volume", "create", volume);
-            existing = await docker.VolumeAsync(volume, ct) ?? throw ForSupervisedExecution(OwnershipUnavailable);
+            // Docker may return a same-named volume created by someone else after preflight.
+            await docker.RunAsync(ct, "volume", "create", "--label", SupervisedDocker.VolumeCreatorLabel + "=" + Active.OwnerId, volume);
+            existing = await docker.VolumeAsync(volume, Active.OwnerId, ct) ?? throw ForSupervisedExecution(OwnershipUnavailable);
         }
 
         if ((await docker.AttachmentsAsync(volume, ct)).Length != 0) throw ForSupervisedExecution(OwnershipUnavailable);
@@ -244,6 +246,8 @@ internal sealed class SupervisedKeycloakOwnership(
         else
             identity = await ObserveVolumeIdentityAsync(existing, ct);
 
+        if (created && await docker.VolumeAsync(volume, Active.OwnerId, ct) != existing)
+            throw UnverifiedInventory();
         ReplaceMarker(Active with { Volume = identity });
         if (created) await InitializeNewVolumeAsync(identity, ct);
         return volumeOwnership;

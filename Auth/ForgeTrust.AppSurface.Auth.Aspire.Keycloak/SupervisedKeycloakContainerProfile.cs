@@ -58,9 +58,6 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
 
     private bool IsLocalManifest => AppSurfaceKeycloakImageReference.IsLocalManifest(Container.Image);
 
-    private string Entrypoint => !Container.Server ? "/usr/share/dotnet/dotnet"
-        : Container.BrandedLaunchDigest is null ? "/opt/keycloak/bin/kc.sh" : SupervisedKeycloakBrandedImage.Entrypoint;
-
     internal bool ReadOnlyRoot => !Container.Server;
     internal int MemoryMiB => Container.Server ? 1024 : 512;
     internal string User => VolumeHelper ? "0:0"
@@ -80,9 +77,15 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
     internal static bool IsReservedWorkloadEnvironmentKey(string key) => RuntimeEnvironment.ContainsKey(key);
 
     /// <summary>Builds the create command for the already recorded intent.</summary>
+    /// <remarks>Branded creation requires the original in-process binding. A persisted digest alone cannot launch.</remarks>
     internal string[] CreateArguments(string ownerId, bool disposableData, IReadOnlyList<string> arguments,
-        IReadOnlyDictionary<string, string>? environment)
+        IReadOnlyDictionary<string, string>? environment, SupervisedKeycloakBrandedImage? brandedImage = null)
     {
+        if (Container.BrandedLaunchDigest != brandedImage?.ExpectedLaunchDigest
+            || brandedImage is not null && (!Container.Server || Container.Image != brandedImage.ManifestDigest
+                || environment != brandedImage.Environment))
+            throw new InvalidOperationException("The recorded server intent requires the same reviewed image and public links.");
+
         var command = new List<string> { "create", "--name", Container.Name, "--label", "appsurface.run=" + ownerId };
         if (!VolumeHelper) command.AddRange(["--label", "appsurface.supervised=1"]);
         command.AddRange(["--restart", RestartPolicy, "--cap-drop", DroppedCapabilities]);
@@ -116,7 +119,8 @@ internal readonly record struct SupervisedKeycloakContainerProfile(OwnedContaine
         if (environment is not null)
             AddEnvironmentArguments(command, environment);
 
-        command.AddRange(["--entrypoint", Entrypoint, Container.Image]);
+        var entrypoint = Container.Server ? brandedImage?.Entrypoint ?? "/opt/keycloak/bin/kc.sh" : "/usr/share/dotnet/dotnet";
+        command.AddRange(["--entrypoint", entrypoint, Container.Image]);
         command.AddRange(arguments);
         return command.ToArray();
     }
