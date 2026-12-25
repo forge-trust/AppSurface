@@ -309,7 +309,7 @@ public sealed class AppSurfaceDocsGraphitePlaywrightFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync(skipIfPreinstalled: true);
+        await PlaywrightBrowserInstaller.EnsureChromiumInstalledAsync();
 
         try
         {

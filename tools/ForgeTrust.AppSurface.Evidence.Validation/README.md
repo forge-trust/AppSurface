@@ -495,7 +495,7 @@ scratch selection.
 | `storage` | `packed-storage` and coverage | The packed storage producer implementation. |
 | `consumer` | `installed-consumer` and coverage | The installed consumer producer, options, or checked-in fixture. |
 | `native-acceptance` | All four | Unmatched files, policy/workflow/shared infrastructure and native coverage/CLI implementation. |
-| `scoped-<area>` | One scoped coverage route and package checks | C# and other non-project files in a mapped leaf package area. See [scoped patch coverage routes](#scoped-patch-coverage-routes). |
+| `scoped-<area>` | One scoped coverage route and package checks | C# and other non-project files in a mapped source area. See [scoped patch coverage routes](#scoped-patch-coverage-routes). |
 | `scoped-tests-<project>` | One scoped coverage route | Files in one solution test project directory. |
 
 The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) considers both names in a
@@ -573,7 +573,7 @@ single definition.
 
 The policy has two kinds of route:
 
-- `scoped-<area>` covers a leaf package area, such as `scoped-web-push` for
+- `scoped-<area>` covers a mapped source area, such as `scoped-web-push` for
   `Web/ForgeTrust.AppSurface.Web.Push/**`. It declares every test project that compiles, links or
   transitively references a routed directory, its `extraTests`, and `package-checks`. Rules for
   `<dir>/**/*.csproj` and `<dir>/**/packages*.lock.json` (profile `code`) and `<dir>/**/*.md` (profile
@@ -628,11 +628,30 @@ together with a Web.Push edit, the scoped routes are dropped: the repository-wid
 them. `requiresNativeCoverage` still needs `solution-coverage` plus another non-scoped producer, so a
 scoped route never starts the native matrix.
 
-**Decision.** Only leaf areas are routed. Core, Web, Evidence, the CLI, Aspire, RazorWire, Docs and the
-validation tool keep the repository-wide gate. Their transitive dependents include the slowest suites,
-so a route for them would save nothing and could miss a consumer. `examples/durable-postgresql` is not routed
-either: the Cli, Docs and PackageIndex suites read its files by path, so a correct route would run three slow
-suites. Prefer `extraTests` for one fast reader and no route for several slow ones. Pushes to `main`, schedules and
+**Choosing a source route.** The [hosted Config comparison](https://github.com/forge-trust/AppSurface/issues/950#issuecomment-8056136055)
+used the same Release schedule as the checked-in route. The affected projects include some long suites.
+Check the generated project lists and compare their coverage with a full run before expanding these areas.
+
+| Source | Generated route | Affected test projects |
+| --- | --- | --- |
+| [Config](../../Config/ForgeTrust.AppSurface.Config/README.md) | `scoped-config` | 21 including the provider tests, Aspire, CLI, Docs and RazorWire integration |
+| [Google Secret Manager](../../Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/README.md) | `scoped-config-google-secret-manager` | Google Secret Manager, Aspire, CLI and RazorWire integration |
+| [Autofac](../../Dependency/ForgeTrust.AppSurface.Dependency.Autofac/README.md) | `scoped-dependency-autofac` | Autofac and Aspire |
+
+A Config source edit plus a Config.Tests edit selects `scoped-config`, `scoped-tests-config-tests` and
+one set of package checks. The second claim reruns Config.Tests. The [coverage planner](RepositoryEvidenceWorkflow.cs)
+uses one solution run when two scoped claims would repeat Aspire.Tests or Cli.Tests, since two independent
+collections can exceed the [build job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
+deadline. For example, editing Config and Google Secret Manager together keeps package checks and runs the
+full native matrix on a pull request. Editing two files in Config selects its source route once.
+
+[LocalSecrets](../../Config/ForgeTrust.AppSurface.Config.LocalSecrets/README.md) retains native coverage for
+platform-specific secret stores. Core, Web, Evidence, the CLI, Aspire, RazorWire, Docs and the validation tool
+retain full coverage for their broad dependencies. The CLI, Docs and PackageIndex suites read
+[the Durable PostgreSQL example](../../examples/durable-postgresql/README.md) by path, so that example also
+keeps full coverage. Prefer `extraTests` for one fast reader and full coverage for several slow readers.
+
+Pushes to `main`, schedules and
 manual runs pass `--full-coverage true`. That projects the coverage lane onto `solution-coverage` from
 the conservative profile, so the repository-wide aggregate gate still runs after every merge. Pull
 requests pass `--full-coverage false`. The `coverage-evidence-plan` job makes that event decision once and
@@ -663,7 +682,9 @@ plan and run that disagree derive different lane policy IDs. Locally, `local` fo
   report exists. The scoped receipts and logs are uploaded with the coverage gate reports. Browser failure
   files keep the `docs-outline-layout-evidence` artifact name.
 - Scoped routes run their tests inside the `build` job, so that job installs pnpm, Node.js and the pinned
-  Aspire CLI bundle when `requires_scoped_coverage` is true.
+  Aspire CLI bundle when `requires_scoped_coverage` is true. The [RazorWire browser installer](../../Web/ForgeTrust.RazorWire.IntegrationTests/PlaywrightBrowserInstaller.cs)
+  waits for Playwright to install Chromium and the headless shell before launching the browser. The browser
+  executable alone can appear while another test host is still installing the shell.
 
 ### Coverage and package producers
 

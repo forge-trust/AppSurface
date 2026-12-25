@@ -9,10 +9,10 @@ internal static class PlaywrightBrowserInstaller
     private static readonly HashSet<string> InstalledBrowserPaths = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Installs Chromium once for each configured browser path. Graphite may skip installation
-    /// when the Chromium executable is already present.
+    /// Installs Chromium and its headless shell once per browser path in this process. A concurrent
+    /// installer can publish the full browser executable before the headless shell is available.
     /// </summary>
-    internal static async Task EnsureChromiumInstalledAsync(bool skipIfPreinstalled = false)
+    internal static async Task EnsureChromiumInstalledAsync()
     {
         await InstallLock.WaitAsync();
         try
@@ -21,16 +21,6 @@ internal static class PlaywrightBrowserInstaller
             if (InstalledBrowserPaths.Contains(browserPath))
             {
                 return;
-            }
-
-            if (skipIfPreinstalled)
-            {
-                using var playwright = await Playwright.CreateAsync();
-                if (File.Exists(playwright.Chromium.ExecutablePath))
-                {
-                    // Other callers still require the full install command to run.
-                    return;
-                }
             }
 
             var exitCode = Microsoft.Playwright.Program.Main(["install", "chromium"]);

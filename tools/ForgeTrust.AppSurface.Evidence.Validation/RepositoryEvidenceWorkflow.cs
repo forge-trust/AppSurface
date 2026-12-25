@@ -585,6 +585,7 @@ internal static class RepositoryEvidenceWorkflow
     /// conservative profile's <c>solution-coverage</c> whatever the changed paths select, so a push to <c>main</c>
     /// always runs the repository-wide gate even after a pull request passed on a scoped route.
     /// Keycloak coverage uses the repository-wide producer so its ARM64 captures can feed the same gate.
+    /// Routes that would repeat the Aspire or CLI suite share a single solution run instead.
     /// </remarks>
     /// <param name="policy">The validated shared repository policy.</param>
     /// <param name="paths">The complete normalized changed-path inventory.</param>
@@ -614,8 +615,9 @@ internal static class RepositoryEvidenceWorkflow
             _hasSolutionCoverage = root.Profile.Producers.Any(producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
             var eventName = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME");
             _requiresKeycloakNativeCoverage = RequiresKeycloakNativeCoverage(root, includeReplayFixtures: eventName == "push");
+            UsesSolutionCoverage = _hasSolutionCoverage || _requiresKeycloakNativeCoverage || RepeatsLongSuite(root.Profile);
             // The matrix follows the unforced root decision, even when the coverage lane is forced on main.
-            _requiresNativeCoverage = _requiresKeycloakNativeCoverage || (_hasSolutionCoverage
+            _requiresNativeCoverage = _requiresKeycloakNativeCoverage || (UsesSolutionCoverage
                 && root.Profile.Producers.Any(producer => producer.Id != EvidenceProducerCatalog.SolutionCoverageId
                     && !ScopedCoverageProducer.IsScoped(producer))
                 && !IsToolManifestOnlyChange(root.ChangedPaths));
@@ -627,8 +629,19 @@ internal static class RepositoryEvidenceWorkflow
             };
         }
 
-        // Native lifecycle ownership follows the effective coverage lane, including Keycloak promotion.
-        private bool UsesSolutionCoverage => _hasSolutionCoverage || _requiresKeycloakNativeCoverage;
+        // Native lifecycle ownership follows the effective coverage lane, including promoted routes.
+        private bool UsesSolutionCoverage { get; }
+
+        /// <summary>
+        /// Each scoped producer collects independently. Repeating Aspire or CLI across producers can
+        /// exhaust the build job's hour. Keep cheaper overlaps such as Config.Tests on their own claims.
+        /// </summary>
+        private static bool RepeatsLongSuite(EvidenceProfile profile) =>
+            profile.Producers.Where(ScopedCoverageProducer.IsScoped)
+                .SelectMany(producer => producer.CoverageScope!.Projects)
+                .Where(project => Path.GetFileName(project) is "ForgeTrust.AppSurface.Aspire.Tests.csproj" or "ForgeTrust.AppSurface.Cli.Tests.csproj")
+                .GroupBy(project => project, StringComparer.Ordinal)
+                .Any(group => group.Count() > 1);
 
         internal bool IncludesKeycloakForContract(int version) => version == 3 && _requiresKeycloakNativeCoverage;
 
@@ -665,7 +678,7 @@ internal static class RepositoryEvidenceWorkflow
         internal EvidencePlan ProjectScope(EvidencePolicy policy, string scope, bool fullCoverage, string? lifecycle = null)
         {
             var root = _root;
-            var promoteKeycloakCoverage = !_hasSolutionCoverage && _requiresKeycloakNativeCoverage;
+            var promoteSolutionCoverage = !_hasSolutionCoverage && UsesSolutionCoverage;
             var redundantScoped = UsesSolutionCoverage
                 && root.Profile.Producers.Any(ScopedCoverageProducer.IsScoped);
             if (scope == "all" && !redundantScoped) return root;
@@ -682,7 +695,7 @@ internal static class RepositoryEvidenceWorkflow
             var conservative = policy.Profiles.Single(profile => profile.Id == policy.ConservativeProfileId);
             var fallback = Project(conservative, Includes);
             var selected = fullCoverage ? fallback : Project(root.Profile, Includes);
-            if (!fullCoverage && promoteKeycloakCoverage && scope is "all" or "coverage")
+            if (!fullCoverage && promoteSolutionCoverage && scope is "all" or "coverage")
             {
                 var solution = Project(conservative, producer => producer.Id == EvidenceProducerCatalog.SolutionCoverageId);
                 selected = selected with
