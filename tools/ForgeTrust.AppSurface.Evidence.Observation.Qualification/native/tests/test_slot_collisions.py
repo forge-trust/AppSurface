@@ -1,8 +1,10 @@
 """Exercise the worker renderers and detached readback without a privileged process."""
 
 import base64
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -103,8 +105,8 @@ def replace_frame(members, index, raw):
 # stand in for host tools and cannot establish a protected Linux result.
 LIFECYCLE_CONTROLS = r"""
 set -euo pipefail
-private=$1; log=$private; observed=0; launch_pid=; n01=1; defect=$2
-worker_live_stdout=$log/observer.stdout; worker_live_stderr=$log/observer.stderr; output=$private/output
+private=$1; log=$private; observed=0; launch_pid=; n01=1; defect=$2; fixture_case=$3
+worker_live_stdout=$log/observer.stdout; worker_live_stderr=$log/observer.stderr
 names=(worker subject results)
 fail() { echo "$1" >&2; exit 1; }
 absolute() { [[ ! -L $1 ]] || fail symlink; }
@@ -128,7 +130,7 @@ bounded() {
     *) fail lookup ;;
    esac ;;
   dd) cp "$descriptor" "$private/negative-descriptor.json" ;;
-  find) if [[ $defect == occupied && $3 == "$output" ]]; then printf x; fi ;;
+  find) if [[ $defect == occupied-* && $3 == "$workspace/${defect#occupied-}" ]]; then printf x; fi ;;
   stat)
    case $3 in
     %s) echo 512 ;;
@@ -136,19 +138,23 @@ bounded() {
     %u:%a:%h) echo 0:440:1 ;;
     %g) echo 65011 ;;
     %u:%g:%a)
-     if [[ $case_id != N07 && $case_id != N04 ]]; then echo 0:0:700
+     if [[ $fixture_case != N07 && $fixture_case != N04 ]]; then echo 0:0:700
      elif [[ $4 == "$workspace" ]]; then echo 0:65011:750
      else echo 65010:65011:700; fi ;;
     %u:%g:%f:%h:%i)
-     local inode=101
-     if [[ $5 == "$workspace/worker/broker/n04.sock" ]]; then inode=102; fi
-     if [[ $defect == substituted ]]; then inode=97; fi
+     local inode
+     case "$5" in
+      "$workspace/worker/broker/control.sock") inode=101 ;;
+      "$workspace/worker/broker/n04.sock") inode=102 ;;
+      *) fail unexpected-socket ;;
+     esac
+     if [[ $defect == "substituted-${5##*/}" ]]; then inode=97; fi
      echo "0:65011:c1b0:1:$inode" ;;
     %Hd:%Ld:%i:%h:%s)
      local inode=91
-     if [[ $5 == "$output" && $case_id == N07 ]]; then inode=92; fi
-     if [[ $5 == "$output/evidence" ]]; then inode=93; fi
-     if [[ $defect == substituted && $5 == "$output" ]]; then inode=97; fi
+     if [[ $5 == "$workspace/output" && $fixture_case == N07 ]]; then inode=92; fi
+     if [[ $5 == "$workspace/output/evidence" ]]; then inode=93; fi
+     if [[ $defect == substituted && $5 == "$workspace/output" ]]; then inode=97; fi
      echo "0:41:$inode:2:4096" ;;
     *) fail stat ;;
    esac ;;
@@ -171,20 +177,33 @@ def prepare_lifecycle_workspace(root, case, members):
     (root / "n01.stderr").write_bytes(members["logs/n01.stderr"])
 
 
-def lifecycle_verifier(script, case):
-    rendered = script.decode()
+def rendered_slot(rendered, marker):
+    """Isolate one substitution using the literal template sections on both sides."""
     template = (ROOT / "procedures/slot/checkpoint-none.sh.in").read_text()
-    before, after = template.split("@SLOT_VERIFY@\n")
-    start = rendered.index(before.splitlines()[-1])
-    end = rendered.index(after.splitlines()[0], start)
-    verify = rendered[start:end].replace("workspace=/run/appsurface-evidence-$G", "workspace=$private")
-    return LIFECYCLE_CONTROLS + f"case_id={case}\n" + verify + "echo peer-checks"
+    before, after = template.split(marker)
+    prefix = re.split(r"@[A-Z0-9_]+@", before)[-1]
+    suffix = re.split(r"@[A-Z0-9_]+@", after)[0]
+    _, tail = rendered.split(prefix)
+    fragment, _ = tail.split(suffix)
+    return fragment
+
+
+def lifecycle_verifier(script):
+    verify = rendered_slot(script.decode(), "@SLOT_VERIFY@\n")
+    verify = verify.replace("workspace=/run/appsurface-evidence-$G", "workspace=$private")
+    return LIFECYCLE_CONTROLS + verify + "echo peer-checks"
 
 
 class SlotCollisionTests(CapturedProcedures):
     def setUp(self):
         super().setUp()
         self.deadline = time.monotonic() + 20
+
+    @contextmanager
+    def assert_rejected(self, *categories):
+        with self.assertRaises(ValueError) as caught:
+            yield
+        self.assertIn(getattr(caught.exception, "category", None), categories, str(caught.exception))
 
     def members(self, case):
         script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
@@ -195,8 +214,8 @@ class SlotCollisionTests(CapturedProcedures):
         gen = data["generation"]
         rendered = script.decode()
         peer, _ = peer_members(rendered, source)
-        writer = rendered[rendered.index(' try_bounded jq -jcS -n --arg g "$G"'):]
-        writer = 'try_bounded() { "$@"; }\n' + writer.split(' >"$private/fixture-result.pending"', 1)[0]
+        writer, _ = rendered_slot(rendered, "@SLOT_RESULT@\n").split(' >"$private/fixture-result.pending"')
+        writer = 'try_bounded() { "$@"; }\n' + writer
         env = dict(G=gen, source_revision=source, base_revision=base, n03_helper_generation="9" * 32,
                    n01="1", n02="1", n03_exit="0", policy_sha=data["policy_sha256"],
                    n03_result_sha256=bridge.sha(peer["logs/n03/result.json"]),
@@ -204,9 +223,9 @@ class SlotCollisionTests(CapturedProcedures):
         result = subprocess.check_output(["bash", "-c", writer], env=env, timeout=5)
         policy_record = (f"{'5' * 64}  /run/appsurface-evidence-fixture/{gen}/request.json\n"
                          f"{data['policy_sha256']}  /var/lib/appsurface-evidence-fixture/{gen}/tool/fixture-policy.json\n")
-        family = "BROKER" if case == "N04" else "LIFECYCLE" if case in LIFECYCLE else "COLLISION"
+        terminal = rendered_slot(rendered, "@SLOT_TERMINAL@")
         members = {**peer, "fixture-result.json": result, "worker-live.json": bridge.canonical(data["live"]),
-                   "fixture-stdout.log": f"{case}_SLOT_{family}_TERMINAL\n".encode(),
+                   "fixture-stdout.log": (terminal + "\n").encode(),
                    "request-policy.sha256": policy_record.encode(),
                    "logs/n01.stdout": b"", "logs/n01.stderr": supervisor_stderr(case, data),
                    "negative-descriptor.json": data["descriptor_raw"],
@@ -288,10 +307,9 @@ class SlotCollisionTests(CapturedProcedures):
                                  workflow="workflow-2", entry_sha256="f" * 64)
             self.assertEqual(identity.keys(), substitutions.keys())
             for key, other in substitutions.items():
-                with self.subTest(case=case, binding=key), self.assertRaises(ValueError) as caught:
-                    records.validate(members, **{**identity, key: other})
                 expected = "slot-source-identity" if key in ("workflow", "entry_sha256") else "slot-result"
-                self.assertEqual(expected, caught.exception.category)
+                with self.subTest(case=case, binding=key), self.assert_rejected(expected):
+                    records.validate(members, **{**identity, key: other})
             for name, bad in (("logs/n01.stdout", b"pass"), ("negative-account-ids.tsv", b"1\t2\t1\t4\t5\n"),
                               ("raw-evidence-manifest.json", b"{}"), ("worker-live.json", b"{}"),
                               ("fixture-stdout.log", b"NATIVE_FIXTURE_FAILED:LATE_TERMINAL_OUTPUT\n"),
@@ -306,9 +324,8 @@ class SlotCollisionTests(CapturedProcedures):
                 after = json.loads(lines[JOINED])
                 after[node]["inode"] += 100
                 changed = replace_frame(members, JOINED, bridge.canonical(after))
-                with self.subTest(case=case, replaced=node), self.assertRaises(ValueError) as caught:
+                with self.subTest(case=case, replaced=node), self.assert_rejected("slot-substitution"):
                     records.validate(changed, **identity)
-                self.assertEqual("slot-substitution", caught.exception.category)
             for index, key, wrong in ((SETUP, "phase", "post_join"), (JOINED, "sha256", "f" * 64),
                                       (KERNEL, "native_authority", True), (WORKER, "stderr_base64", "ZmFrZQ=="),
                                       (FAILURE, "phase", "CleanupCustody")):
@@ -321,9 +338,8 @@ class SlotCollisionTests(CapturedProcedures):
                 wrong = bridge.canonical({**json.loads(allocation), **changes}) + rest
                 worker.update(stderr_base64=base64.b64encode(wrong).decode(), stderr_bytes=len(wrong))
                 changed = replace_frame(members, WORKER, bridge.canonical(worker))
-                with self.subTest(case=case, failure=changes), self.assertRaises(ValueError) as caught:
+                with self.subTest(case=case, failure=changes), self.assert_rejected("slot-worker-allocation"):
                     records.validate(changed, **identity)
-                self.assertEqual("slot-worker-allocation", caught.exception.category)
 
     def test_checkpoints_require_exact_names_disposition_and_original_join(self):
         for case in CHECKPOINTS:
@@ -451,9 +467,8 @@ class SlotCollisionTests(CapturedProcedures):
         for pid in (descriptor["broker_pid"], descriptor["worker_pid"]):
             changed = {**members, "logs/n01.stderr": supervisor_stderr("N04", slot_identity(broker_stderr(pid))),
                        "logs/observer.stdout": bridge.canonical(dict(observer, broker_pid=pid))}
-            with self.subTest(pid=pid), self.assertRaises(ValueError) as caught:
+            with self.subTest(pid=pid), self.assert_rejected("slot-broker-identity"):
                 records.validate(changed, **identity)
-            self.assertEqual("slot-broker-identity", caught.exception.category)
 
     def test_broker_requires_exact_worker_frames_and_matching_peer(self):
         _, members, identity = self.members("N04")
@@ -466,14 +481,12 @@ class SlotCollisionTests(CapturedProcedures):
                       original.replace(b"broker identity changed", b"control peer unavailable"),
                       original + b"extra\n"):
             bad = supervisor_stderr("N04", slot_identity(wrong))
-            with self.subTest(stderr=wrong), self.assertRaises(ValueError) as caught:
+            with self.subTest(stderr=wrong), self.assert_rejected("slot-broker-worker"):
                 records.validate({**members, "logs/n01.stderr": bad}, **identity)
-            self.assertEqual("slot-broker-worker", caught.exception.category)
 
         mismatch = supervisor_stderr("N04", slot_identity(broker_stderr(OBSERVER_PID + 1)))
-        with self.assertRaises(ValueError) as caught:
+        with self.assert_rejected("slot-broker-identity"):
             records.validate({**members, "logs/n01.stderr": mismatch}, **identity)
-        self.assertEqual("slot-broker-identity", caught.exception.category)
 
     def test_broker_requires_original_markers_join_and_no_publication(self):
         _, members, identity = self.members("N04")
@@ -520,26 +533,28 @@ class SlotCollisionTests(CapturedProcedures):
             for stderr in wrong:
                 # Rebuild both the full stream record and kernel hashes for the wrong bytes.
                 bad = supervisor_stderr(case, slot_identity(stderr))
-                with self.subTest(case=case, stderr=stderr), self.assertRaises(ValueError) as caught:
+                with self.subTest(case=case, stderr=stderr), self.assert_rejected(
+                        "slot-worker-phase", "slot-worker-terminal", "slot-worker-allocation"):
                     records.validate({**members, "logs/n01.stderr": bad}, **identity)
-                self.assertIn(caught.exception.category, {"slot-worker-phase", "slot-worker-terminal",
-                                                          "slot-worker-allocation"})
 
     def test_lifecycle_shell_reaches_shared_peer_checks_only_after_terminal_verification(self):
         for case in CHECKPOINTS:
             script, members, _ = self.members(case)
-            verifier = lifecycle_verifier(script, case)
-            defects = {"none": None, "substituted": "slot-identity",
-                       "occupied": "slot-unexpected-output" if case == "N09" else "slot-nonempty"}
+            verifier = lifecycle_verifier(script)
             if case == "N04":
-                defects.update(substituted="n04-peer-identity", occupied="n04-publication")
-            if case in CANCELLATIONS:
-                defects["reused"] = "slot-lifecycle-nss"
+                defects = {"none": None, "substituted-control.sock": "n04-peer-identity",
+                           "substituted-n04.sock": "n04-peer-identity", "occupied-output": "n04-publication",
+                           "occupied-raw-results": "n04-publication"}
+            else:
+                defects = {"none": None, "substituted": "slot-identity",
+                           "occupied-output": "slot-unexpected-output" if case == "N09" else "slot-nonempty"}
+                if case in CANCELLATIONS:
+                    defects["reused"] = "slot-lifecycle-nss"
             for defect, expected in defects.items():
                 with self.subTest(case=case, defect=defect), tempfile.TemporaryDirectory() as temp:
                     root = Path(temp)
                     prepare_lifecycle_workspace(root, case, members)
-                    result = subprocess.run(["bash", "-c", verifier, "--", temp, defect],
+                    result = subprocess.run(["bash", "-c", verifier, "--", temp, defect, case],
                                             capture_output=True, text=True, timeout=5)
                     if expected is not None:
                         self.assertEqual(1, result.returncode)
