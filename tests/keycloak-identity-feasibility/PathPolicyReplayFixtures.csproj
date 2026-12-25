@@ -19,6 +19,8 @@
   </ItemGroup>
   <ItemGroup>
     <!-- Each source directory is analyzed as a separate staged compilation. -->
+    <PathPolicyStagedSource Include="alpine-consumer/Native.cs" AssemblyName="Consumer" />
+    <PathPolicyStagedSource Include="alpine-consumer/Program.cs" AssemblyName="Consumer" />
     <PathPolicyStagedSource Include="lifecycle-probe/Program.cs" />
     <PathPolicyStagedSource Include="memory-library-probe/Program.cs" />
     <PathPolicyStagedSource Include="normal-supervised-apphost/Program.cs" />

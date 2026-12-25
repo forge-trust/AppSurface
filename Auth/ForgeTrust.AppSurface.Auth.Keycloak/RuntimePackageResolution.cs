@@ -5,18 +5,19 @@ using System.Text.Json.Serialization;
 namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
 /// <summary>One origin-bound APK rule. Omitting the mode requires an exact version and SHA-256.</summary>
-internal sealed record RuntimePackageConstraint(string Name, string Origin, string Version, string Mode = "Exact",
+public sealed record RuntimePackageConstraint(string Name, string Origin, string Version, string Mode = "Exact",
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Sha256 = null);
 
 /// <summary>
-/// Independent v1 authorization for the six-package experiment. The seed digest binds the entire reviewed
+/// Independent v1 authorization for the six-package Alpine profile. The seed digest binds the entire reviewed
 /// recipe, including all OCI graphs and non-package operations. Only index and package pins can roll.
 /// </summary>
-internal sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprovalReference, string SeedRecipeSha256,
+public sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprovalReference, string SeedRecipeSha256,
     string Platform, string Repository, string SigningKeyName, string SigningFingerprint, string Algorithm,
     int MaxAgeSeconds, ImmutableArray<RuntimePackageConstraint> Packages)
 {
-    internal const string MaterialId = "runtime-update-policy";
+    /// <summary>Reserved material identity for the independently approved canonical policy digest.</summary>
+    public const string MaterialId = "runtime-update-policy";
     internal const string Template = "corretto-alpine";
     /// <summary>The only Keycloak source version supported by this runtime template.</summary>
     internal const string KeycloakVersion = "26.8.2";
@@ -54,8 +55,9 @@ internal sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprov
     };
 
     /// <summary>Read a bounded, closed policy document. Unknown fields, modes and duplicate names are errors.</summary>
-    internal static RuntimeUpdatePolicy Read(ReadOnlySpan<byte> bytes)
+    public static RuntimeUpdatePolicy Read(ReadOnlySpan<byte> bytes)
     {
+        RequireJsonSupport();
         if (bytes.Length > 1024 * 1024)
             throw new JsonException("Policy too large.");
         var policy = JsonSerializer.Deserialize<RuntimeUpdatePolicy>(bytes, Json) ?? throw new JsonException();
@@ -64,10 +66,19 @@ internal sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprov
     }
 
     /// <summary>Write stable field order, explicit modes and ordinal package order before owner approval.</summary>
-    internal byte[] Write()
+    public byte[] Write()
     {
+        RequireJsonSupport();
         Validate();
         return JsonSerializer.SerializeToUtf8Bytes(this with { Packages = [.. Packages.OrderBy(x => x.Name, StringComparer.Ordinal)] }, Json);
+    }
+
+    /// <summary>Fail before effects on hosts that disable the reflection-based runtime JSON contracts.</summary>
+    internal static void RequireJsonSupport()
+    {
+        if (!JsonSerializer.IsReflectionEnabledByDefault)
+            throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Unsupported, KeycloakSafePhase.Validation, Template,
+                KeycloakEffectState.None, "Use an untrimmed host with System.Text.Json reflection enabled.");
     }
 
     internal static bool Digest(string? value) =>
@@ -80,7 +91,7 @@ internal sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprov
             || Algorithm is not ("RSA" or "RSA256" or "RSA512")
             || SigningKeyName is not { Length: > 0 and <= 128 } || !SigningKeyName.EndsWith(".rsa.pub", StringComparison.Ordinal)
             || SigningKeyName.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.' or '@'))
-            || !Repository.EndsWith($"/alpine/v3.24/main/{Architecture(Platform)}/", StringComparison.Ordinal)
+            || Repository is null || !Repository.EndsWith($"/alpine/v3.24/main/{Architecture(Platform)}/", StringComparison.Ordinal)
             || Packages.IsDefaultOrEmpty || Packages.Any(x => x is null
                 || x.Origin != (x.Name switch { "busybox-binsh" or "ssl_client" => "busybox", "libssl3" or "libcrypto3" => "openssl", _ => x.Name }))
             || !Packages.Select(x => x.Name).Order(StringComparer.Ordinal).SequenceEqual(Names))
@@ -97,7 +108,7 @@ internal sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApprov
 /// The host supplies either explicit first use or its protected accepted receipt and complete version floors.
 /// </summary>
 internal sealed record RuntimeUpdateState(string IndexUri, string SnapshotDigest, DateTimeOffset AcquiredUtc,
-    bool FirstUse, string? PreviousReceiptDigest, ImmutableDictionary<string, string> HighWater);
+    bool FirstUse, string? PreviousReceiptDigest, ImmutableDictionary<string, string> HighWater, string? Scope = null);
 
 /// <summary>Exact candidate and replay inputs. Neither a passing inspection nor an acceptance record.</summary>
 internal sealed record RuntimePackageResolution(KeycloakSecurityRecipe Seed, RuntimeUpdatePolicy Update,
@@ -107,11 +118,24 @@ internal sealed record RuntimePackageResolution(KeycloakSecurityRecipe Seed, Run
     /// <summary>Reserved trust identity for the preview receipt reproduced from private copies during capture.</summary>
     internal const string MaterialId = "runtime-resolution";
 
+    /// <summary>Use the same package changes in the public preview and durable receipt.</summary>
+    internal object PackageChanges()
+    {
+        var profile = Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
+        return profile.RequiredPackages.Select(p => new
+        {
+            name = p.Name,
+            previousVersion = State.HighWater.GetValueOrDefault(p.Name),
+            resolvedVersion = p.Version,
+            mode = Update.Packages.Single(x => x.Name == p.Name).Mode,
+            sha256 = p.Sha256
+        });
+    }
+
     /// <summary>Produce a path-free receipt. Supply the plan digest only after a successful capture.</summary>
-    internal byte[] Write(string? planDigest = null)
+    internal byte[] Write(string? planDigest = null, string? capturePolicyDigest = null)
     {
         var policyBytes = Update.Write();
-        var profile = Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
             schemaVersion = 1,
@@ -120,17 +144,15 @@ internal sealed record RuntimePackageResolution(KeycloakSecurityRecipe Seed, Run
             snapshotDigest = State.SnapshotDigest,
             acquiredUtc = State.AcquiredUtc,
             previousReceiptDigest = State.PreviousReceiptDigest,
+            scope = State.Scope,
+            indexUri = State.IndexUri,
+            seed = JsonSerializer.Deserialize<JsonElement>(KeycloakCanonicalJson.Write(Seed)),
+            recipe = JsonSerializer.Deserialize<JsonElement>(KeycloakCanonicalJson.Write(Recipe)),
+            capturePolicyDigest,
             policy = JsonSerializer.Deserialize<JsonElement>(policyBytes),
             recipeDigest = KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(Recipe)),
             planDigest,
-            packages = profile.RequiredPackages.Select(p => new
-            {
-                name = p.Name,
-                previousVersion = State.HighWater.GetValueOrDefault(p.Name),
-                resolvedVersion = p.Version,
-                mode = Update.Packages.Single(x => x.Name == p.Name).Mode,
-                sha256 = p.Sha256
-            }),
+            packages = PackageChanges(),
             inventory = Inventory.Select(p => new
             {
                 name = p.Name,
@@ -252,9 +274,27 @@ public static partial class KeycloakSecurity
     private static void Authorize(KeycloakSecurityRecipe seed, KeycloakMaterialTrustPolicy trust, RuntimeUpdatePolicy update,
         RuntimeUpdateState state)
     {
+        AuthorizePolicy(seed, trust, update);
+        ValidateReceipt(update, state, requireFresh: true);
+    }
+
+    private static void ValidateReceipt(RuntimeUpdatePolicy update, RuntimeUpdateState state, bool requireFresh)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (state is null || state.IndexUri != update.IndexUri
+            || !RuntimeUpdatePolicy.Digest(state.SnapshotDigest) || state.AcquiredUtc.Offset != TimeSpan.Zero
+            || state.AcquiredUtc == default || state.AcquiredUtc > now
+            || requireFresh && now - state.AcquiredUtc > TimeSpan.FromSeconds(update.MaxAgeSeconds))
+            throw KeycloakDiagnostics.Failure(KeycloakFailureCode.ProvenanceRejected, KeycloakSafePhase.Acquisition,
+                RuntimeUpdatePolicy.Template, KeycloakEffectState.None,
+                "Restore the original authenticated fetch receipt for " + update.Platform);
+        ValidateHistory(state);
+    }
+
+    private static void AuthorizePolicy(KeycloakSecurityRecipe seed, KeycloakMaterialTrustPolicy trust, RuntimeUpdatePolicy update)
+    {
         KeycloakRecipeValidation.Validate(seed);
         KeycloakRecipeValidation.Validate(trust);
-        var now = DateTimeOffset.UtcNow;
         var policyDigest = Hash(update.Write());
         if (seed.KeycloakVersion != RuntimeUpdatePolicy.KeycloakVersion || update.Platform != seed.SourceImage.Platform
             || update.SeedRecipeSha256 != Hash(KeycloakCanonicalJson.Write(seed))
@@ -263,17 +303,15 @@ public static partial class KeycloakSecurity
             || !trust.SigningFingerprints.Contains(update.SigningFingerprint) || trust.WithdrawnKeys.Contains(update.SigningFingerprint)
             || !trust.SigningAlgorithms.Contains(update.Algorithm)
             || Profile(seed).RepositorySnapshots.Single().SigningFingerprint != update.SigningFingerprint
-            || Profile(seed).RepositorySnapshots.Single().ExactHttpsUri != update.IndexUri
-            || state is null || state.IndexUri != update.IndexUri
-            || !RuntimeUpdatePolicy.Digest(state.SnapshotDigest) || state.AcquiredUtc.Offset != TimeSpan.Zero
-            || state.AcquiredUtc > now || now - state.AcquiredUtc > TimeSpan.FromSeconds(update.MaxAgeSeconds))
+            || Profile(seed).TemplateName != RuntimeUpdatePolicy.Template
+            || Profile(seed).RepositorySnapshots.Single().ExactHttpsUri != update.IndexUri)
             throw KeycloakDiagnostics.Failure(KeycloakFailureCode.ProvenanceRejected, KeycloakSafePhase.Acquisition,
                 RuntimeUpdatePolicy.Template, KeycloakEffectState.None,
                 "Review owner approval, signing authority and original authenticated fetch receipt for " + update.Platform);
 
         try
         {
-            _ = VerifyAuthorizedUri(state.IndexUri, trust);
+            _ = VerifyAuthorizedUri(update.IndexUri, trust);
         }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException)
         {
@@ -281,15 +319,13 @@ public static partial class KeycloakSecurity
                 RuntimeUpdatePolicy.Template, KeycloakEffectState.None,
                 "Restore approval for the exact Alpine repository origin and path for " + update.Platform);
         }
-        if (state.HighWater is null || (state.FirstUse
-                ? state.PreviousReceiptDigest is not null || !state.HighWater.IsEmpty
-                : !RuntimeUpdatePolicy.Digest(state.PreviousReceiptDigest)
-                    || !state.HighWater.Keys.Order(StringComparer.Ordinal).SequenceEqual(RuntimeUpdatePolicy.Names)
-                    || state.HighWater.Values.Any(x => !AlpinePackageSelection.ValidVersion(x))))
-            throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Conflict, KeycloakSafePhase.Acquisition,
-                RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Restore the protected accepted receipt and its complete version floors.");
-
         var rolling = RollingIds(seed);
+        var images = seed.RuntimeFrontendOciIdentities.Concat(Profile(seed).RuntimeOciIdentities);
+        if (rolling.Contains(seed.SourceImage.IndexMaterialId!) || rolling.Contains(seed.SourceImage.ArchiveMaterialId!)
+            || images.Any(x => rolling.Contains(x.ArchiveMaterialId!) || rolling.Contains(x.IndexMaterialId!))
+            || seed.ThemeInputs.Any(x => rolling.Contains(x.LocalInputId!))
+            || seed.TemplateBaseline is { } baseline && rolling.Contains(baseline.MaterialId))
+            throw RuntimeDenial();
         foreach (var item in seed.MaterialReferences)
             if (!item.CapturedHostInput || item.Id is RuntimePackageResolution.MaterialId or RuntimeUpdatePolicy.MaterialId
                 || (!rolling.Contains(item.Id) && trust.MaterialSha256ByIdentity.GetValueOrDefault(item.Id) != item.Sha256))
@@ -298,9 +334,21 @@ public static partial class KeycloakSecurity
                     "Require local material and independent exact approval for all fixed inputs.");
     }
 
+    private static void ValidateHistory(RuntimeUpdateState state)
+    {
+        if (state.HighWater is null || (state.FirstUse
+                ? state.PreviousReceiptDigest is not null || !state.HighWater.IsEmpty
+                : !RuntimeUpdatePolicy.Digest(state.PreviousReceiptDigest)
+                    || !state.HighWater.Keys.Order(StringComparer.Ordinal).SequenceEqual(RuntimeUpdatePolicy.Names)
+                    || state.HighWater.Values.Any(x => !AlpinePackageSelection.ValidVersion(x))))
+            throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Conflict, KeycloakSafePhase.Acquisition,
+                RuntimeUpdatePolicy.Template, KeycloakEffectState.None, "Restore the protected accepted receipt and its complete version floors.");
+    }
+
     private static async Task<RuntimePackageResolution> ResolveAlpineAsync(KeycloakSecurityRecipe seed,
         RuntimeUpdatePolicy update, RuntimeUpdateState state, KeycloakCaptureInputs bindings,
-        ObservedOciImage baseline, Func<string, string> path, CancellationToken token)
+        ObservedOciImage baseline, Func<string, string> path, CancellationToken token,
+        Func<AlpinePackage, Task>? acquire = null, RuntimeProfile? retained = null)
     {
         var limits = seed.ResourceLimits;
         var profile = Profile(seed);
@@ -310,7 +358,9 @@ public static partial class KeycloakSecurity
         Require(Hash(index) == state.SnapshotDigest, "Acquired snapshot differs.");
         var candidates = AlpineRepository.Index(index, key, update, limits, token);
         var architecture = RuntimeUpdatePolicy.Architecture(update.Platform);
-        var selected = AlpinePackageSelection.Select(update.Packages, candidates, installed, state.HighWater, architecture, token);
+        // Replay has an independently pinned, previously verified resolution. Check only its exact members.
+        var selected = AlpinePackageSelection.Select(update.Packages, candidates, installed, state.HighWater,
+            architecture, token, retained);
         // The signed busybox-binsh control may say noarch, but the recipe binds the target-specific index.
         if (selected.Any(item => item.Architecture != architecture))
             throw KeycloakDiagnostics.Failure(KeycloakFailureCode.Unsupported, KeycloakSafePhase.Acquisition,
@@ -322,6 +372,8 @@ public static partial class KeycloakSecurity
         foreach (var item in selected.OrderBy(x => x.Name, StringComparer.Ordinal))
         {
             var id = RuntimeUpdatePolicy.PackageMaterialId(item.Name);
+            if (acquire is not null)
+                await acquire(item).ConfigureAwait(false);
             var bytes = await ReadAsync(id, AlpineRepository.PackageLimit).ConfigureAwait(false);
             var hash = Hash(bytes);
             var rule = update.Packages.Single(x => x.Name == item.Name);
