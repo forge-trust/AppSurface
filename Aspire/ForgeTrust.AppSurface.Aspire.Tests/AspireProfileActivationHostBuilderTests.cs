@@ -3,6 +3,7 @@ using Autofac.Extensions.DependencyInjection;
 using ForgeTrust.AppSurface.Aspire;
 using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Dependency.Autofac;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -52,7 +53,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var primary = new InvalidOperationException("unique-configuration-failure");
         var later = new ProbeProvider { LoadError = primary };
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureAppConfiguration((_, config) =>
         {
             config.Add(new ProbeSource(prior));
@@ -128,7 +129,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var factory = new ProbeFactory();
         var primary = new InvalidOperationException("unique-IHost-resolution-failure");
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(factory);
         builder.ConfigureServices((_, services) => services.AddSingleton<IHost>(_ => throw primary));
 
         Assert.Same(primary, Assert.Throws<InvalidOperationException>(() => builder.Build()));
@@ -166,7 +167,7 @@ public sealed class AspireProfileActivationHostBuilderTests
             await release.Task;
             if (cleanupFails) throw cleanup;
         };
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(factory);
         builder.ConfigureServices((_, services) => services.AddSingleton<IHost>(_ => throw primary));
         Assert.Same(primary, Assert.Throws<InvalidOperationException>(() => builder.Build()));
 
@@ -214,7 +215,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         provider.Seed("cross-thread-registration", "available");
         var factory = new ProbeFactory();
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(factory);
         IConfigurationRoot? configuration = null;
         builder.ConfigureAppConfiguration((_, config) => config.Add(new ProbeSource(provider)));
         builder.ConfigureServices((context, services) =>
@@ -269,7 +270,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         using var joined = new ManualResetEventSlim();
         var factory = new ProbeFactory();
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(factory);
         IHost? host = null;
         Task? independentCleanup = null;
         var joinedDuringCleanup = false;
@@ -306,7 +307,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var replacement = new ProbeFileProvider();
         var ownedConfiguration = new ProbeProvider();
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(_ => factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(_ => factory);
         builder.ConfigureAppConfiguration((context, config) =>
         {
             context.HostingEnvironment.ContentRootFileProvider = replacement;
@@ -330,7 +331,7 @@ public sealed class AspireProfileActivationHostBuilderTests
     {
         var provider = new AsyncOnlyProbeProvider("async-only", "present", holdDisposal: true);
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureAppConfiguration((_, config) => config.Add(new ProbeSource(provider)));
         var host = builder.Build();
         var root = Assert.IsAssignableFrom<IConfigurationRoot>(host.Services.GetRequiredService<IConfiguration>());
@@ -378,7 +379,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var cleanup = new InvalidOperationException("unique-async-provider-cleanup-failure");
         var failing = new AsyncOnlyProbeProvider("failing-async-only", "present", primary, cleanup, holdDisposal: true);
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureAppConfiguration((_, config) =>
         {
             config.Add(new ProbeSource(prior));
@@ -507,7 +508,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var factory = new ProbeFactory();
         var suppliedHost = new SynchronousOwnedHost(() => factory.Returned!);
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(_ => factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(_ => factory);
         builder.ConfigureServices((_, services) => services.AddSingleton<IHost>(_ => suppliedHost));
 
         var host = builder.Build();
@@ -531,7 +532,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         using var callerRoot = new ConfigurationRoot([callerProvider]);
         using var callerSingleton = new CallerSingleton();
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureAppConfiguration((_, config) => config.AddConfiguration(callerRoot));
         builder.ConfigureServices((_, services) => services.AddSingleton(callerSingleton));
         var host = builder.Build();
@@ -551,7 +552,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var later = new ProbeProvider { DisposeError = cleanupError };
         var primary = new InvalidOperationException("unique-services-failure");
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureAppConfiguration((_, config) => config.Add(new ProbeSource(first)).Add(new ProbeSource(later)));
         builder.ConfigureServices((_, _) => throw primary);
 
@@ -571,7 +572,7 @@ public sealed class AspireProfileActivationHostBuilderTests
     public async Task RealHost_DefaultProviderRetainsEnvironmentValidation(string environment, bool rejectsInvalidScope)
     {
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseEnvironment(environment);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseEnvironment(environment);
         builder.ConfigureServices((_, services) => services.AddScoped<ScopedProbe>().AddSingleton<InvalidSingleton>());
         if (rejectsInvalidScope) Assert.Throws<AggregateException>(() => builder.Build());
         else Assert.IsType<InvalidSingleton>(builder.Build().Services.GetRequiredService<InvalidSingleton>());
@@ -585,7 +586,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var cleanup = new InvalidOperationException("returned-host-cleanup-failure");
         var later = new ProbeProvider { DisposeError = cleanup };
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureAppConfiguration((_, config) => config.Add(new ProbeSource(earlier)).Add(new ProbeSource(later)));
         builder.Build();
 
@@ -602,7 +603,7 @@ public sealed class AspireProfileActivationHostBuilderTests
     {
         var sentinel = new HostedSentinel();
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults();
         builder.ConfigureServices((_, services) => services.AddHostedService(_ => sentinel));
         var host = builder.Build();
 
@@ -621,7 +622,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         var factory = new ProbeFactory();
         var suppliedHost = new SynchronousOwnedHost(() => factory.Returned!);
         var ownership = new AspireProfileActivationHostBuilder();
-        var builder = ownership.ConfigureDefaults([]).UseServiceProviderFactory(factory);
+        var builder = ownership.ConfigureDefaults([]).WithTestConfigurationDefaults().UseServiceProviderFactory(factory);
         builder.ConfigureServices((_, services) => services.AddSingleton<IHost>(suppliedHost));
 
         Assert.Same(suppliedHost, builder.Build());
@@ -666,7 +667,7 @@ public sealed class AspireProfileActivationHostBuilderTests
         {
             OverrideEntryPointAssembly = typeof(TModule).Assembly,
             HostBuilderFactory = ownership.ConfigureDefaults
-        });
+        }).WithTestConfigurationDefaults();
 
     public sealed class ProbeModule : IAppSurfaceHostModule
     {

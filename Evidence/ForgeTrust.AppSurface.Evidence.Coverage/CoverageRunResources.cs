@@ -37,7 +37,8 @@ internal sealed partial class CoverageRunWorkflow
         CoverageRunOperation operation,
         CoverageResourceGrant? grant,
         string? copy = null,
-        IReadOnlyDictionary<string, string?>? environmentOverrides = null)
+        IReadOnlyDictionary<string, string?>? environmentOverrides = null,
+        bool appendOutput = false)
     {
         VerifyLaunch(context.Request, context.Resources, copy, context.CancellationToken);
         return _dependencies.ProcessRunner.RunAsync(
@@ -45,6 +46,7 @@ internal sealed partial class CoverageRunWorkflow
                 operation.ObserveBytes, operation.ReserveProcess())
             {
                 ResourceGrant = grant,
+                AppendOutput = appendOutput,
                 EnvironmentOverrides = environmentOverrides,
             },
             context.CancellationToken);

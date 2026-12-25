@@ -1,6 +1,8 @@
 using System.Text.Json;
 using CliFx;
 using CliFx.Infrastructure;
+using CliWrap;
+using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
@@ -146,6 +148,47 @@ public sealed class EvidenceReuseCommandTests
         var plan = new EvidencePlan("1.0", "policy", "", "", new("profile", EvidenceProfileScope.Targeted, [], [], []), [], [], "");
 
         EvidenceReuseCommandOptions.ValidateContext(true, plan, _ => null);
+    }
+
+    [Theory]
+    [InlineData("explain")]
+    [InlineData("run")]
+    public async Task ScopedCoverageReuseIsRefusedBeforeEitherCommandWrites(string command)
+    {
+        using var directory = TestDirectory.Create();
+        var policy = TestPathUtils.PathUnder(directory.Path, "evidence.policy.json");
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
+        var store = TestPathUtils.PathUnder(directory.Path, "store");
+        var scopedPolicy = EvidenceScopedCoveragePlannerTests.CreatePolicy(EvidenceScopedCoveragePlannerTests.CreateProducer());
+        await File.WriteAllBytesAsync(policy, EvidenceCanonicalJson.Serialize(scopedPolicy));
+
+        // Isolate CI and step-summary settings. No solution or diff is supplied, so this cannot run tests.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var result = await global::CliWrap.Cli.Wrap(TestDotnetHost.ResolveExisting())
+            .WithArguments([
+                "exec", "--runtimeconfig",
+                TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.runtimeconfig.json"),
+                "--depsfile", TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.Tests.deps.json"),
+                TestPathUtils.PathUnder(AppContext.BaseDirectory, "ForgeTrust.AppSurface.Cli.dll"), "evidence", command,
+                "--policy", policy, "--path", "Config/ForgeTrust.AppSurface.Config/Feature.cs",
+                "--reuse", "--output", output, "--receipt-store", store,
+            ])
+            .WithWorkingDirectory(directory.Path)
+            .WithEnvironmentVariables(new Dictionary<string, string?>
+            {
+                ["GITHUB_ACTIONS"] = null,
+                ["GITHUB_STEP_SUMMARY"] = null,
+            })
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteBufferedAsync(deadline.Token);
+
+        var diagnostic = result.StandardOutput + "\n" + result.StandardError;
+        Assert.True(result.ExitCode != 0, diagnostic);
+        Assert.Contains("ASEVD220", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("reuse.scoped_coverage_requires_fresh", diagnostic, StringComparison.Ordinal);
+        Assert.Contains("without --reuse", diagnostic, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(output));
+        Assert.False(Directory.Exists(store));
     }
 
     [Theory]

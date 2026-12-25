@@ -630,20 +630,30 @@ internal sealed partial class CoverageRunWorkflow
     private sealed class TestHostProjectRun(
         CoverageRunWorkflow workflow,
         ProjectRunContext context,
-        CoverageRunScheduleEntry entry,
         CoverageRunTestHostPlan plan,
         CoverageRunDriverInvocation driverInvocation,
         IReadOnlyList<CoverageRunTestResultArtifact> testResults,
         CoverageRunHangPlan hangPlan,
         string logFile)
     {
-        private readonly CoverageRunScheduleEntry _entry = entry;
-        private readonly CoverageRunProject _project = entry.Project;
+        private readonly CoverageRunScheduleEntry _entry = context.State.Entry;
+        private readonly CoverageRunProject _project = context.State.Entry.Project;
+        private readonly CoverageReloadPlan _reload = context.State.Reload;
         private readonly CoverageArtifactInventory? _inventory = context.Request.ArtifactSession?.Inventory;
         private readonly string _hostsDirectory = PathUtils.PathUnder(driverInvocation.ProjectOutputDirectory, "hosts");
 
         private static readonly IReadOnlyDictionary<string, string?> ListingEnvironment =
             new Dictionary<string, string?>(StringComparer.Ordinal) { ["DOTNET_CLI_UI_LANGUAGE"] = "en" };
+
+        /// <summary>Preserves the projected resource environment while forcing English listing output.</summary>
+        private IReadOnlyDictionary<string, string?> ListingOverrides()
+        {
+            if (context.Request.ResourceInputs is not { } inputs) return ListingEnvironment;
+            var overrides = new Dictionary<string, string?>(inputs.EnvironmentOverrides,
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            overrides["DOTNET_CLI_UI_LANGUAGE"] = "en";
+            return overrides;
+        }
 
         internal async Task<CoverageRunTestHostsOutcome> RunAsync()
         {
@@ -807,12 +817,19 @@ internal sealed partial class CoverageRunWorkflow
                 {
                     "test", _project.FullPath, "--configuration", context.Request.Configuration, "--no-build", "--no-restore", "--nologo", "-tl:off", "--list-tests",
                 };
-                if (context.Request.ResourceInputs is { } inputs) args.AddRange(inputs.ListingArguments);
                 if (host is not null)
                 {
                     args.Add("--filter");
                     args.Add(CoverageRunTestHosts.Filter(host, plan.Hosts));
                 }
+
+                // Only a single-framework project can have a host plan. Its choice is either
+                // explicit or inline, so the listing environment stays private to the SDK.
+                // Resource-aware runs project the build identity once for all commands.
+                // The reload projection handles the same listing options for unrestricted runs.
+                if (context.Request.ResourceInputs is { } inputs) args.AddRange(inputs.ListingArguments);
+                else args.AddRange(_reload.Inputs.ListingArguments);
+                _reload.Complete(args);
 
                 using var operation = context.Supervisor.Start(
                     "discovery",
@@ -822,7 +839,7 @@ internal sealed partial class CoverageRunWorkflow
                     commandOptions: ["test", "--configuration", "--list-tests", "--filter"]);
                 // ParseListing requires the English header even when a resource grant guards this listing.
                 var listed = await workflow.RunVerifiedCommandAsync(context, args, listLog, operation, grant,
-                    environmentOverrides: ListingEnvironment);
+                    environmentOverrides: ListingOverrides());
                 if (listed.ExitCode != 0 || !File.Exists(listLog))
                 {
                     return null;
@@ -904,8 +921,10 @@ internal sealed partial class CoverageRunWorkflow
                     hostTestResults,
                     skipBuildDuringTests: true,
                     hangPlan,
+                    _reload,
                     new CoverageRunTestHostArguments(CoverageRunTestHosts.Filter(host, plan.Hosts), copy));
-                var processResult = await workflow.RunVerifiedCommandAsync(context, args, hostLog, operation, grant, copy);
+                var processResult = await workflow.RunVerifiedCommandAsync(context, args, hostLog, operation, grant, copy,
+                    context.Request.ResourceInputs?.EnvironmentOverrides);
                 operation.Transition("finalizing");
                 var (normalization, json) = await NormalizeHostAsync(invocation);
                 return new HostRun(

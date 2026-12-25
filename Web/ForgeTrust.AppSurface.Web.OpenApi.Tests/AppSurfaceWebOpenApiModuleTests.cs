@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using ForgeTrust.AppSurface.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -180,7 +181,7 @@ public sealed class AppSurfaceWebOpenApiModuleTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try
@@ -252,7 +253,7 @@ public sealed class AppSurfaceWebOpenApiModuleTests
         var module = new AppSurfaceWebOpenApiModule();
         var context = CreateContext(module);
         var hostBuilder = Host.CreateDefaultBuilder();
-        var appBuilder = WebApplication.CreateBuilder();
+        var appBuilder = TestHostDefaults.CreateWebBuilder();
         await using var app = appBuilder.Build();
 
         var exception = Record.Exception(() =>
@@ -290,7 +291,7 @@ public sealed class AppSurfaceWebOpenApiModuleTests
         StartupContext context,
         Action<IServiceCollection>? configureServices = null)
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         module.ConfigureServices(context, builder.Services);
         configureServices?.Invoke(builder.Services);
         await using var app = builder.Build();
@@ -320,7 +321,7 @@ public sealed class AppSurfaceWebOpenApiModuleTests
         var builder = ((IAppSurfaceStartup)startup).CreateHostBuilder(context);
         builder.ConfigureWebHost(webHost => webHost.UseUrls("http://127.0.0.1:0"));
 
-        using var host = builder.Build();
+        using var host = builder.WithTestWebConfigurationDefaults().Build();
         await host.StartAsync();
 
         try

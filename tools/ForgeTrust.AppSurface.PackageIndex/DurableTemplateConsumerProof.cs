@@ -41,7 +41,9 @@ internal sealed record DurableTemplateProofPhase(string Id, double ElapsedSecond
 /// <remarks>Local receipts reuse trusted workflow provenance; this format asserts no portable authenticity.
 /// RunnerImage contains the hosted runner's ImageOS/ImageVersion identity, or is empty for a local diagnostic
 /// without those observations. An empty identity cannot authorize publication. Failed native proofs use a fixed
-/// native stage identifier in FailurePhase. NativeAcquisition independently records validated tools before setup,
+/// native stage identifier in FailurePhase. When cleanup alone fails, FailurePhase distinguishes tree
+/// validation, removal and deadline expiry. An earlier failure retains its original phase.
+/// NativeAcquisition independently records validated tools before setup,
 /// without certifying a running server; absent validation leaves it unset. Raw exception messages and child
 /// output are never projected.</remarks>
 internal sealed record DurableTemplateProofReceipt(
@@ -252,15 +254,14 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
                 catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
                 { succeeded = false; failure = "TemplateCleanupFailed"; }
             }
-            try
+            var cleanupFailure = CleanupOwnedRoot(root, cleanupBudget.Token);
+            cleanup = cleanupFailure is null;
+            if (cleanupFailure is not null)
             {
-                DurableTemplateStaging.RequireRegularTree(root);
-                Directory.Delete(root, recursive: true);
-                cleanup = !Directory.Exists(root) && !cleanupBudget.IsCancellationRequested;
-                if (!cleanup) { succeeded = false; failure = "TemplateCleanupFailed"; }
+                succeeded = false;
+                failure = "TemplateCleanupFailed";
+                if (failurePhase.Length == 0) failurePhase = cleanupFailure;
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PackageIndexException)
-            { succeeded = false; failure = "TemplateCleanupFailed"; }
         }
         var receipt = new DurableTemplateProofReceipt(1, source, request.PackageVersion, RuntimeInformation.RuntimeIdentifier, sdk,
             PostgreSqlImage, request.Mode, identities, phases, pathInstalled, feedInstalled, authored, native,
@@ -419,6 +420,29 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
             hash.AppendData([0]);
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    /// <summary>Validates and removes the isolated template workspace before certifying cleanup.</summary>
+    /// <param name="root">The unique, canonical temporary directory created for this proof only.</param>
+    /// <param name="deadline">The same 20-second budget used by any remaining uninstall commands.</param>
+    /// <returns>Null on timely removal, or a fixed, path-free failure phase for the receipt.</returns>
+    /// <remarks>Expiry still permits best-effort removal. A linked entry prevents recursive deletion entirely.</remarks>
+    internal static string? CleanupOwnedRoot(string root, CancellationToken deadline)
+    {
+        var phase = "cleanup-validation";
+        try
+        {
+            DurableTemplateStaging.RequireRegularTree(root);
+            DurableTemplateStaging.RequireRegularPath(root);
+            phase = "cleanup-delete";
+            Directory.Delete(root, recursive: true);
+            if (Path.Exists(root)) return phase;
+            return deadline.IsCancellationRequested ? "cleanup-timeout" : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or PackageIndexException)
+        {
+            return phase;
+        }
     }
 
     private static void RequireSource(string source)

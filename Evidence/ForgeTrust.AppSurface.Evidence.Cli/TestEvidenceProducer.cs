@@ -70,6 +70,9 @@ internal sealed record TestProjectOutcome(
     IReadOnlyList<string> Command,
     string? Detail)
 {
+    /// <summary>Optional action from the deciding step. It affects console advice only and stays out of the receipt.</summary>
+    internal string? NextAction { get; init; }
+
     /// <summary>Gets the declared test group ID, or <see langword="null"/> for an entry without a group.</summary>
     public string? Group { get; init; }
 
@@ -463,7 +466,7 @@ internal sealed class TestEvidenceProducer : IEvidenceProducer
     }
 
     private static TestProjectOutcome Outcome(EvidenceTestProject declared, TestRunReason reason, TestRunStep step) =>
-        Outcome(declared, reason, step.Phase, step.Command, step.SubReason, step.Detail);
+        Outcome(declared, reason, step.Phase, step.Command, step.SubReason, step.Detail) with { NextAction = step.NextAction };
 
     private static TestProjectOutcome Outcome(
         EvidenceTestProject declared,

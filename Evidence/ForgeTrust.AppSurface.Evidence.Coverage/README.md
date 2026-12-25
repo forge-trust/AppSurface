@@ -14,6 +14,88 @@ For eligible split projects, identifiable standard xUnit v2 `MemberData` and `Cl
 
 The built-in in-process Evidence producer creates its own request and retains the empty-map default. It does not inherit CLI arguments or producer-policy settings. An EvidenceHost wrapper that invokes the CLI can pass `--resource-capacity` through to that coverage command. The [Evidence producer guide](../ForgeTrust.AppSurface.Evidence.Cli/README.md) describes its independent configuration surface. This internal request property and dispatcher do not add a consumer API or an Evidence policy field.
 
+## Test reload snapshots
+
+[Parallel test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) use the same snapshot for partition checks and collection. A solution or explicit project build can replace settings or change the host declarations. Both are evaluated again before discovery. Projects that declare multiple target frameworks continue to use one invocation.
+
+The [shared decision](../../tests/Shared/TestConfigurationReload.cs) and
+[TestReloadSnapshot](TestReloadSnapshot.cs) are internal inputs to the test adapters. Neither starts a process
+or inspects the environment. Capture the invocation once. For each selected framework, resolve overrides
+separately for each prefix, including inherited values, before applying .NET precedence over the web prefix.
+Pass the resulting decisions for one project to the snapshot. Exclude the outer cross-target evaluation.
+
+| Selected choices | Launch decision |
+| --- | --- |
+| All explicit, including web-only choices | Preserve the invocation. |
+| All absent | Supply the inline VSTest default. |
+| Some absent, others explicitly .NET | Supply the lower-priority default only to the test process after building. |
+| Any absent alongside web-only | Refuse the mix because a .NET fallback would mask the web setting. |
+| Missing, ambiguous or inconsistent evaluation | Refuse launch. Pass null for a failed inspection. |
+
+Preserve explicit malformed values for the framework to diagnose. An absent choice is a resolved default,
+whereas an unknown choice cannot authorize a fallback. Use the immutable, ordinally sorted target array
+for launch and the versioned `ReuseDigest` for [receipt key material](#local-receipt-coordination). For a file,
+provide a repository-relative path and the lowercase SHA-256 of the exact bytes inspected only when the
+file is a stable, declared input. Keep a path but omit its digest for a known choice from an unverified file.
+Never log file paths, raw settings or environment values. A null digest always requires a miss, including
+when the previous digest was also null. Recapture and check for drift before accepting or publishing proof.
+
+### Applying the decision to coverage
+
+[Driver preflight](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs) queries the configuration, framework list and both settings properties. Only selected inner evaluations contribute to a cross-target decision. [CoverageReloadSettings](CoverageReloadSettings.cs) uses the [shared file resolver](../../Cli/ForgeTrust.AppSurface.Cli/CoverageArtifactSettings.cs) and reads at most 64 KiB of regular XML, rejecting DTDs, external entities and ambiguous settings. An oversized or unreadable file cannot establish absence. See the [CLI precedence and opt-in guide](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload).
+
+[Test argument parsing](CoverageTestArgumentSyntax.cs) limits a run to 1,024 forwarded tokens, 16,384
+characters per token and 65,536 characters overall. Reload planning counts the entire vector.
+Settings resolution stops at the VSTest separator. The driver and settings resolver use the same
+MSBuild assignment parser so a quoted comma or semicolon stays inside its property value.
+
+[CoverageReloadPlan](CoverageReloadPlan.cs) keeps the snapshot beside the caller's build inputs. For a mixed invocation, a supervised evaluation-only probe checks whether the private test environment changes the selected frameworks, settings or driver capabilities. It runs no restore, build or test target. Unknown or incompatible selections stop before artifact creation with `ASCOV117`. The [project workflow](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs) uses the original slot and deadline for any necessary build and test, with separate process leases. It computes blame time after building. A failed or cancelled build cannot start a test. Never add the fallback to the shared SDK process runner or to implicit build arguments.
+
+In addition to mixed launches, an unset selection with an existing settings file requires a separate build
+before adding the inline default. A build target can replace that file with an explicit opt-in.
+After a separate solution or project build, the workflow repeats the affected outer, inner and fallback
+queries without restoring, including driver and required collector checks. A changed setting can remove
+the need for a fallback or make the launch unsafe. A refusal at this point stops scheduling, drains
+active siblings and preserves [terminal timings](../../Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload). Even if the
+new plan is uniform, a separately built project still runs with `--no-build --no-restore`.
+
+When [resource capacities](#run-scoped-resource-dispatch) apply, preflight uses the scheduler's build
+inputs for restore and evaluation. Output and runtime switches carry their SDK markers so a conditional
+settings file resolves the same way during discovery and execution. The post-build check refreshes
+reload choices while retaining the original host plan for [output verification](CoverageRunResources.cs).
+Each listing and execution still requires its own grant.
+
+When an implicit build runs separately, it replaces any previous project log. The test child sets
+`CoverageRunProcessRequest.AppendOutput` only after that build succeeds. This keeps both streams in
+the [ordered project replay](../../Cli/ForgeTrust.AppSurface.Cli/README.md#project-log-replay).
+A nonzero build exit completes that project with its actual code and no test results. Active and queued
+projects keep their normal slots. Process startup failures and cancellation still use the terminal path.
+
+### Checking reload inputs for reuse
+
+[CoverageReloadIdentity.CaptureAsync](CoverageReloadIdentity.cs) takes a trusted selection, a declared-file
+predicate and a supervised evaluator. Use `QueryArguments` with the same SDK, working directory and configuration
+as the tests. A null framework reads the outer properties. A plural target declaration requires an inner query
+for each selected target. Empty list entries, including a trailing semicolon, are ignored as in driver preflight.
+Duplicate or nonliteral targets still prevent reuse. Capture accepts up to 1,024 projects and 64 frameworks per project with at most four
+concurrent project evaluations. The caller owns the deadline and the process output limit. Caller cancellation
+propagates. Missing properties, ambiguous choices and unreadable inputs yield no reusable identity.
+
+[CoverageReloadSettings.Resolve](CoverageReloadSettings.cs) checks declared paths before opening settings for
+reuse. It hashes the same bounded bytes it parses, comparing the open file's native state with the current name.
+The [settings resolver](../../Cli/ForgeTrust.AppSurface.Cli/CoverageArtifactSettings.cs) resolves relative
+MSBuild properties in each test project's directory. Only the SDK's `--settings` and `-s` options use the
+invocation directory. Declare the resolved project file even if a same-named file exists by the solution.
+Fresh preflight can inspect external settings. Its inspection digest alone cannot authorize reuse.
+`CoverageReloadAdmission.Bind` compares fresh preflight with the immutable lookup before and after the build.
+A mismatch keeps the current launch decisions and permanently disqualifies that invocation from publication.
+
+Only the [CLI coverage adapter](../ForgeTrust.AppSurface.Evidence.Cli/CoverageReloadProbe.cs) opts into
+`RecheckCoverageInputs`. The [coordinator](EvidenceProducerReuseSession.cs) can query that adapter through
+publication. It checks read-only candidates again before reporting a hit. If a restored result becomes stale
+before normal execution, the coordinator verifies and retires the restored files and runs fresh. A changed
+audit or repository identity requires new preparation. Consumer callbacks keep their existing lifetime.
+
 ## Local receipt coordination
 
 The CLI workflow and [prepared EvidenceHost](../ForgeTrust.AppSurface.Evidence.Aspire/README.md) share the internal receipt coordinator. Consumers use those entry points; they must not call this private assembly through reflection or build a second receipt protocol. The [reuse guide](../../guides/evidence-reuse.md) defines opt-in input, capacity, audit, output and cooperative-child rules.
@@ -71,6 +153,12 @@ The shared [process runner](https://github.com/forge-trust/AppSurface/blob/main/
 `CoverageRunWatchdogSupervisor.DisposeAsync` cancels artifact publication and joins the internal monitor without capturing the caller's synchronization context. In-flight monitor work retains its existing bounds, including the ten-second default process-cleanup bound. After the monitor finishes, disposal drains an active writer for its configured incident-write bound (two seconds by default). A delayed writer keeps the artifact commit gate, console, and bootstrap directory alive until its observed completion performs deferred cleanup; disposal completion is not artifact publication or cleanup confirmation. State/deadline waits, console diagnostics, and shared process draining also avoid caller-context capture so a busy UI or test continuation queue cannot prevent shutdown. See the [watchdog reference](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-watchdog) for stall behavior, diagnostics, and artifact interpretation.
 
 The [coverage storage guide](../../guides/coverage-storage.md) documents the in-progress retention contract shared by CLI and Evidence coverage producers. Its `managed` default permits removal only of verified redundant collector XML after canonical publication; `full` retains it. A CLI run using `--no-clean` preserves prior artifacts in either mode, so retained output can include files from earlier invocations. The Evidence declaration's additive `coverageArtifactRetention` property defaults to `managed`; older JSON omitting it remains valid. The [domain identity validation record](../../docs/plans/issue-899-progress.md) records the installed CLI domain-lifecycle proof and its scope. No universal storage-saving percentage is promised.
+
+### Primary report reuse in v3
+
+During [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path), fresh v3 primary captures normalize class filenames once. The verifier resolves the original paths independently before the writer changes them. The captured report retains its original line and branch counters, including summary-only points.
+
+`CoverageFanInEngine` reuses a primary report only within the current invocation. Composition checks that the paths already match the portable projection. Acceptance and verification check the retained bytes against the capture after validating both generations. Different bytes require a separate XML admission and independent comparison. This preserves the [record and byte limits](../../guides/coverage-fan-in.md#budgets-diagnostics-and-maintainer-recovery), native collector inputs and v2 behavior.
 
 ### ReportGenerator runtime payload
 

@@ -20,7 +20,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void AddTarget_RegistersPublishAndNamedVerifySteps()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var bindings = AddParameter(builder, "bindings", "bindings.json", secret: false);
         var revision = AddParameter(builder, "revision", Revision, secret: false);
 
@@ -103,7 +103,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void AddTarget_RejectsSecretMetadataParameter()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var bindings = AddParameter(builder, "bindings", "not-read", secret: true);
         var revision = AddParameter(builder, "revision", Revision, secret: false);
 
@@ -119,7 +119,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void AddTarget_RejectsSecretSourceRevisionParameter()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var bindings = AddParameter(builder, "bindings", "bindings.json", secret: false);
         var revision = AddParameter(builder, "revision", Revision, secret: true);
 
@@ -135,8 +135,8 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void AddTarget_RejectsParametersFromAnotherBuilder()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
-        var otherBuilder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
+        var otherBuilder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var bindings = AddParameter(otherBuilder, "bindings", "bindings.json", secret: false);
         var revision = AddParameter(builder, "revision", Revision, secret: false);
 
@@ -152,8 +152,8 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void AddTarget_RejectsSourceRevisionFromAnotherBuilder()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
-        var otherBuilder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
+        var otherBuilder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var bindings = AddParameter(builder, "bindings", "bindings.json", secret: false);
         var revision = AddParameter(otherBuilder, "revision", Revision, secret: false);
 
@@ -227,7 +227,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public async Task BuildIntent_RejectsTargetWithNoMigrationAnnotations()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var bindings = AddParameter(builder, "bindings", "bindings.json", secret: false);
         var revision = AddParameter(builder, "revision", Revision, secret: false);
         var target = builder.AddAppSurfaceDeploymentTarget(
@@ -569,7 +569,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void MigrationOptions_RequireCompleteExplicitContract()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var project = builder.AddResource(new ProjectResource("migration"));
 
         var exception = Assert.Throws<InvalidOperationException>(() =>
@@ -582,8 +582,8 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void MigrationOptions_RejectParameterFromAnotherBuilder()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
-        var otherBuilder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
+        var otherBuilder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var project = builder.AddResource(new ProjectResource("migration"));
         var image = AddParameter(otherBuilder, "image", Image, secret: false);
 
@@ -596,7 +596,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void MigrationOptions_RejectSecretImageAndNonSecretConnection()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var project = builder.AddResource(new ProjectResource("migration"));
         var secretImage = AddParameter(builder, "image", Image, secret: true);
         var connection = AddParameter(builder, "connection", "metadata", secret: false);
@@ -613,7 +613,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [Fact]
     public void MigrationOptions_ReportEachMissingRequiredField()
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var image = AddParameter(builder, "image", Image, secret: false);
         var connection = AddParameter(builder, "connection", "not-read", secret: true);
 
@@ -648,7 +648,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     [InlineData(false, "", "ASDEPLOY213")]
     public async Task BuildIntent_RejectsSecretOrMissingSourceMetadata(bool secret, string value, string diagnostic)
     {
-        var builder = DistributedApplication.CreateBuilder([]);
+        var builder = DistributedApplication.CreateBuilder(TestHostDefaults.GenericArguments());
         var target = new FakeTarget(AllCapabilities);
         var binding = new ParameterResource("bindings", _ => "bindings.json", secret: false);
         var revision = new ParameterResource("revision", _ => value, secret);
@@ -730,7 +730,7 @@ public sealed class AppSurfaceDeploymentBuilderExtensionsTests
     {
         var builder = DistributedApplication.CreateBuilder(new DistributedApplicationOptions
         {
-            Args = [],
+            Args = TestHostDefaults.GenericArguments(),
         });
         var bindings = AddParameter(builder, "bindings", "bindings.json", secret: false);
         var revision = AddParameter(builder, "revision", sourceValue ?? (() => Revision), secret: false);

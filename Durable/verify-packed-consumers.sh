@@ -268,7 +268,7 @@ run_external_activation_test_project() {
       print_sanitized_activation_test_log "$log_file" >&2
       fail "$label did not produce a strict passing test report"
     fi
-    print_sanitized_activation_test_log "$log_file" | rg -i "Passed!|Test Run Successful|Total tests|Passed:" || true
+    print_sanitized_activation_test_log "$log_file" | grep -Ei "Passed!|Test Run Successful|Total tests|Passed:" || true
   else
     test_exit_code=$?
   fi

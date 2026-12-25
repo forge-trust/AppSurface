@@ -20,6 +20,8 @@ public sealed class AppSurfaceAspireTestingOptions
     /// Gets the application-configuration callback applied after module callbacks and before activation services.
     /// </summary>
     /// <remarks>
+    /// Default JSON sources have already selected their reload flags. Use the invocation setting or
+    /// the module's host configuration to change that choice before activation.
     /// Defaults to null. Add a per-call overlay here when profile or component constructors consume IConfiguration.
     /// The callback receives the activation configuration builder, not Aspire's ConfigurationManager. Later sources
     /// have normal configuration precedence. Configuration built explicitly by the callback is caller-owned.
@@ -42,6 +44,8 @@ public sealed class AppSurfaceAspireTestingOptions
     /// Gets the Aspire-builder callback applied after profile activation and before composition on the same guarded builder.
     /// </summary>
     /// <remarks>
+    /// The graph's default JSON sources already exist. Set the reload choice in profile pass-through
+    /// arguments before graph construction when a test needs live edits.
     /// Defaults to null. Configuration, services, resources and resource-builder creation are available during this
     /// callback and composition. Build, BuildAsync, Dispose and DisposeAsync throw InvalidOperationException while
     /// factory preparation is in progress. Catching that rejection permits preparation to continue. An escaping

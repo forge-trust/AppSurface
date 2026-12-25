@@ -29,6 +29,16 @@ internal static class EvidenceProducerCatalog
     internal static IReadOnlyList<string> RepositoryIds { get; } =
         [PackedStorageId, InstalledConsumerId, SolutionCoverageId, PackageChecksId];
 
+    /// <summary>Whether every producer is supported by the local archive's verification contract.</summary>
+    /// <param name="profile">The resolved local profile.</param>
+    /// <returns>False for test producers and any other producer outside the repository's closed set.</returns>
+    internal static bool AllowsLocalArchiveReuse(EvidenceProfile profile) => profile.Producers.All(producer =>
+        ScopedCoverageProducer.IsScoped(producer)
+        || (producer.Id is SolutionCoverageId or PackageChecksId
+            && producer.Kind == "repository-validation")
+        || (producer.Id is PackedStorageId or InstalledConsumerId
+            && producer.Kind == "native-validation"));
+
     /// <summary>
     /// Returns the declaration this tool implements for a policy producer: the closed fixed declaration for a fixed id,
     /// or, for a <c>scoped-</c> coverage producer, the canonical scoped declaration of its own projects and sources.

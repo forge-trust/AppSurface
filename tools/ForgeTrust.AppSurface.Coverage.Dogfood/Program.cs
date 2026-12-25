@@ -371,9 +371,9 @@ internal static class CoverageDogfood
         var resolution = new CoverageProjectResolution(null, root, projects.Select((path, index) =>
             new CoverageRunProject(path, Path.GetFullPath(path, root), "profile-" + index, false)).ToArray(), []);
         var started = Stopwatch.GetTimestamp();
-        await CoverageRunDriverPreflight.ValidateAsync(CoverageRunDriver.Collector, configuration, resolution,
-            processRunner ?? new CliWrapCoverageRunProcessRunner(), supervisor, deadline.Token,
-            requiredCollectorVersion: NativeCoverageProducerInventory.V3CollectorPackageVersion);
+        await CoverageRunDriverPreflight.ValidateAsync(
+            new(CoverageRunDriver.Collector, configuration, NativeCoverageProducerInventory.V3CollectorPackageVersion),
+            resolution, processRunner ?? new CliWrapCoverageRunProcessRunner(), supervisor, deadline.Token);
         measurements.Record("collector-profile", Stopwatch.GetElapsedTime(started).TotalMilliseconds, null, 0);
         measurements.VerifiedCollectorVersion = NativeCoverageProducerInventory.V3CollectorPackageVersion;
     }

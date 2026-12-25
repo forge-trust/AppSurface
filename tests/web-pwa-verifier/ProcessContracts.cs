@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -196,7 +197,7 @@ internal static class ProcessContracts
     private static async Task CheckForeignListenerAsync(string evidence)
     {
         const string manifest = """{"name":"Foreign listener","start_url":"/","scope":"/","display":"standalone"}""";
-        var builder = WebApplication.CreateSlimBuilder();
+        var builder = TestHostDefaults.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
         await using var foreign = builder.Build();

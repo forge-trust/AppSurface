@@ -1,4 +1,5 @@
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -265,6 +266,7 @@ public sealed class AppSurfaceObservabilityRegistrationTests
     {
         var context = CreateContext("Catalog API");
         using var host = Host.CreateDefaultBuilder([])
+            .WithTestConfigurationDefaults()
             .ConfigureAppConfiguration(configuration =>
             {
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -341,6 +343,7 @@ public sealed class AppSurfaceObservabilityRegistrationTests
         var module = new AppSurfaceObservabilityModule();
         var context = CreateContext("Catalog API");
         using var host = Host.CreateDefaultBuilder([])
+            .WithTestConfigurationDefaults()
             .ConfigureAppConfiguration(configuration =>
             {
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>

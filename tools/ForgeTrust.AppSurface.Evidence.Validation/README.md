@@ -86,6 +86,8 @@ MSBuild can drop the explicit framework when it builds a dependency. For a singl
 
 Both [inventory paths](./PathPolicyInventoryTask.cs) retain the per-framework `PathPolicyStagedSource` declarations used by the [Keycloak replay fixtures](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/README.md). The [compiler](./PathPolicyCompilation.cs) schedules the declaring project before nested builds and binds each staged directory separately. A staged program shares the owner's references and source context. Specify one `AssemblyName` per directory when a program needs a different assembly identity. Keep staged files outside the project's ordinary `Compile` items.
 
+The [Config package verifier](https://github.com/forge-trust/AppSurface/blob/main/scripts/verify_config_package_consumer.py) and [packed CLI proof](./EvidenceReusePackageProof.cs) create consumer projects outside the checkout. Keep each program's copied C# files together in the [explicit fixture mappings](./PathPolicyStagedPrograms.cs). The [Config testing library](../../Config/ForgeTrust.AppSurface.Config.Testing/README.md) supplies the compiler context for the generated console program and its helpers. Aspire tests supply it for both packed CLI tests. These mappings apply only to path analysis. The package proofs still build their isolated consumers.
+
 The [installed Coverage library proof](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Coverage.Dogfood/README.md#installed-library-proof)
 creates its consumer project outside the checkout. The [path-policy compiler](./PathPolicyCompilation.cs)
 maps the headless fixture's `Program.cs` and its API example to the Coverage dogfood project in both snapshots.
@@ -254,6 +256,24 @@ selected inputs and confirms that the retained path still names the file it hash
 The original manifest, timing, and archive stay intact. If reuse is skipped, the command reports the reason
 before running the selected checks. If the retained receipt or archive is a named pipe or another
 non-regular input, validation runs fresh.
+
+For coverage, the worktree receipt also binds the [shared reload identity](../../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageReloadIdentity.cs).
+The solution gate selects the solution's test projects in Release. A scoped gate selects its declared
+projects and uses its coverage configuration, which defaults to Debug. The validator evaluates each selected
+framework with the same SDK, working directory and configuration as the coverage command. The identity includes
+the inherited reload choice, effective framework choices and the digest of each declared settings file.
+The archive check repeats this evaluation before admitting a hit and before publishing a reusable pass.
+A fresh run also checks the identity immediately before starting its producers. If that check changes or fails,
+the run can proceed without recording a reusable receipt.
+
+Only plain, repository-relative, Git-visible solution and project inputs are eligible. Settings files must
+also be declared in the worktree. Missing, linked, external, malformed or unstable inputs require fresh
+execution. Evaluation uses bounded `dotnet msbuild -getProperty` commands without restore, build or targets,
+and participates in the worktree's child-cleanup tracking. Each command has a 15-second deadline and a 32 KiB
+output limit, and a capture has a two-minute deadline. The SDK's own inherited paths for `MSBuild.dll`
+and `Sdks` must match the selected SDK directory. Extended MSBuild property functions, additional
+resolver folders or mismatched SDK paths disable reuse. Test producers remain fresh-only even when selected alongside coverage.
+Profiles without coverage do not launch coverage evaluations.
 
 The identity covers HEAD, the index, working-tree changes, the resolved comparison revision, the policy
 snapshot, the selected plan and scope, the validator build, OS and runtime, and the inherited environment.
@@ -480,7 +500,16 @@ scratch selection.
 
 The [planner](../../Evidence/ForgeTrust.AppSurface.Evidence.Planner/README.md) considers both names in a
 rename. This policy opts into `combineProfiles`: mixed changes select the union of their required
-producers and obligations. Identical declarations are deduplicated; conflicting IDs fail planning.
+producers and obligations. Identical declarations are deduplicated. Conflicting IDs fail planning.
+If scoped routes push the union above the [32-producer limit](../../Evidence/ForgeTrust.AppSurface.Evidence.Contracts/EvidenceContracts.cs),
+the repository validator can select `native-acceptance` for the complete diff. For example, 29 scoped
+routes plus the four repository producers would exceed that limit. Solution coverage can replace only
+the [generated scoped obligations](ScopedCoverageRoutes.cs). The fallback must retain every other
+selected producer and obligation, including requirements matched by the old name of a renamed file.
+The validator checks this before projecting the coverage, package and native lanes. The root plan
+records the matched rules and conservative selection. Resources, an obligation overflow, an oversized
+individual profile or an incomplete fallback still fail planning.
+
 Documentation plus a test edit therefore requires coverage without unrelated package checks. Keycloak
 test-only coverage selects native fan-in on pull requests and pushes. The [replay fixtures](../../guides/coverage-fan-in.md#diagnosing-consecutive-keycloak-merges) also select it on pushes. The source-code profile combines coverage and package checks and does select native fan-in on CI pull requests.
 Unmatched files still select the conservative profile, and policy edits cannot exempt themselves.
@@ -1254,6 +1283,15 @@ The output path must be fresh and outside both the checkout and candidate feed. 
 An already-cancelled caller or a deadline that truncates to zero milliseconds stops the stage before it
 writes a startup marker or launches a child process.
 
+[Packed proof commands](PackedProofProcess.cs) disable MSBuild node reuse, the MSBuild server,
+shared compilation and background workload update checks in the child environment. This reduces the
+chance that an SDK helper keeps a redirected pipe open after the command exits. The proof still
+requires both streams to reach EOF within the stage deadline, even when the exit code is zero.
+Only candidate packing and the installed package proof use `CreatePackedStartInfo`.
+The [path-policy compiler](PathPolicyCompilerBatch.cs) uses `CreateStartInfo` to retain the caller's
+shared compilation settings when capturing a batch of projects. Both launchers disable MSBuild node
+reuse and the CLI build server.
+
 The runner captures up to 4 Mi characters per stream and caps the final redacted transcript at the combined
 8 Mi-character budget. Redaction matches values in the original output and writes one marker for each
 merged span of overlapping matches. If a command is interrupted, a trailing fragment at either stream
@@ -1265,6 +1303,19 @@ The best-effort `packed-progress.jsonl` journal flushes each boundary as the pro
 When a stage is interrupted, its `InterruptedWhile` field in `proof.json` records whether the process was still running or which output stream had yet to finish. A child exit code of zero can appear in a failed proof when output collection was interrupted. If writing a diagnostic log fails as well, the command's original exception or nonzero exit code takes precedence. A successful command still requires its redacted log.
 
 Candidate dependency keys in the installed tool and prepared host must use a nonempty `package-id/version` with a single separator and exact casing. The tool may bundle a coherent build version that differs from the archive version, because the proof also verifies the bundled assembly bytes. The proof checks two mutated feeds through the same admission code before it installs the candidate CLI. Each entry in `proof.json` under `negatives` records the exact contract that rejected the feed.
+
+For the [packed CLI reuse journey](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs),
+`proof.json` records the producer key for each coverage run. The fresh, warm and audit stages share one key with
+both reload variables absent. Two further coverage stages use the same store and inputs with explicit
+`DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE` values of true and then false. Each must execute and publish
+fresh evidence with a distinct key. Only the fixture processes receive these environment changes.
+
+The [installed CLI test fixture](./fixtures/packed-cli/AlphaDecisionTests.cs) also checks the setting
+inside the test process. It loads a real JSON value, checks the default sources and edits the file.
+The host keeps the initial value by default and picks up the edit when the run opts in. The
+[test producer](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+runs the same filtered test with each choice. Both runs require fresh discovery and execution.
+The coverage warm hit restores the original reports without starting another test host.
 
 The [neutral and packed reuse proofs](../ForgeTrust.AppSurface.Coverage.Dogfood/README.md#installed-library-proof)
 both require a single private dependency pin with exact ID casing and a closed version range in each framework

@@ -50,6 +50,30 @@ public sealed class EvidenceCoverageChildLifetimeRunnerTests
         Assert.Empty(inner.Requests);
     }
 
+    [Fact]
+    public async Task TestFallbackSurvivesCooperativeWrappingWithoutChangingBuildOrRestore()
+    {
+        var inner = new CaptureRunner();
+        var wrapper = new EvidenceCoverageProcessRunner(inner, new Dictionary<string, string> { ["channel"] = "invocation" });
+        string[] operations = ["restore", "build", "test"];
+        var requests = operations.Select(operation => Request("dotnet", [operation, "project.csproj"]) with
+        {
+            EnvironmentOverrides = operation == "test" ? CoverageReloadPlan.WithFallback() : null,
+        });
+        foreach (var request in requests)
+        {
+            await wrapper.RunAsync(request, CancellationToken.None);
+        }
+
+        Assert.Equal(3, inner.Requests.Count);
+        foreach (var child in inner.Requests)
+        {
+            Assert.Equal("invocation", child.EnvironmentOverrides!["channel"]);
+            Assert.Equal(child.Arguments[0] == "test" ? "false" : null,
+                child.EnvironmentOverrides.GetValueOrDefault(ForgeTrust.AppSurface.Evidence.Coverage.TestConfigurationReload.DotNetKey));
+        }
+    }
+
     [Theory]
     [InlineData("msbuild", false)]
     [InlineData("build", true)]
@@ -373,8 +397,7 @@ public sealed class EvidenceCoverageChildLifetimeRunnerTests
             if (request.Arguments[0] == "sln") return new(0, "Project(s)\n----------\ntests/Sample.Tests/Sample.Tests.csproj\n");
             if (request.Arguments[0] == "msbuild")
             {
-                const string capabilities = """{"Properties":{"TestingPlatformDotnetTestSupport":"false","TargetFramework":"net10.0"},"Items":{"PackageReference":[{"Identity":"coverlet.collector"}]}}""";
-                return new(0, capabilities, StandardOutput: capabilities);
+                return CoverageCapabilityFixture.Evaluate(request);
             }
             if (request.OutputFile is not null) await File.WriteAllTextAsync(request.OutputFile, "fake output", cancellationToken);
             if (request.Arguments[0] == "test")

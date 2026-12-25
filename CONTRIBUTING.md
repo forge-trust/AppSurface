@@ -96,7 +96,7 @@ The verifier checks resolved `System.IO.Path.Combine` and `Path.Join` calls dire
 
 The hand-built string rule permits strings used only as URLs, display text, or file contents. Arbitrary absolute-destination normalization with one-argument `Path.GetFullPath`, temporary-directory lookup, and filename extraction also pass. A deliberate platform-semantics exception is allowed only for its exact reviewed occurrence. The occurrence identity uses its source file, containing member, rule, normalized expression, and unique anchor. Line shifts can preserve an unchanged occurrence. Edited expressions, copied occurrences, and new uses require review. The verifier checks every exception for a valid category and reason, uniqueness, and stale or expired entries, including entries outside changed files.
 
-Run this committed-head comparison from the repository root before opening a pull request.
+Run this committed-head comparison from the repository root before opening a pull request. When the affected projects include an [Aspire AppHost](./Aspire/ForgeTrust.AppSurface.Aspire/README.md), compiler capture needs the SDK's matching dashboard and DCP. CI runs the [pinned Aspire bundle installer](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/setup-pinned-aspire-bundle.sh) before the check. Run the same script locally if the SDK reports `ASPIRE009`.
 
 ```bash
 dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- path-policy --repository . --base origin/main
@@ -119,6 +119,23 @@ Build first-party command-line tools, including executables under `tools/`, on [
 - When renaming commands, update workflows, scripts and docs in the same change. Leave callers that check out a pinned older commit on that commit's syntax.
 
 This rule covers executables that a person or workflow runs. MSBuild tasks, file-based example programs and test fixtures may use what fits. Put the reason for any other exception in the tool README. Existing tools that still need migration: [PackageIndex](https://github.com/forge-trust/AppSurface/issues/977), [Coverage.Dogfood](https://github.com/forge-trust/AppSurface/issues/978), [MarkdownSnippets](https://github.com/forge-trust/AppSurface/issues/979), [Durable.AdoptionMetrics](https://github.com/forge-trust/AppSurface/issues/980).
+
+## Test host configuration
+
+Use the [test host helpers](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#resolve-automatic-reload-before-creating-a-test-host)
+when a fixture owns the host. Apply the fallback before creating an eager web builder or building a deferred
+host. Default JSON files still load at startup. To exercise live edits, pass
+`--hostBuilder:reloadConfigOnChange=true` to the host or set `DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true`
+for the test invocation. Keep application entry points and caller-owned factories independent.
+
+Choose the narrowest opt-in that covers the test. A host argument takes precedence over the run setting.
+In [typed Aspire tests](./Aspire/ForgeTrust.AppSurface.Aspire.Testing/README.md#configuration-reload-in-typed-tests),
+profile arguments affect the graph only. Use the invocation setting to enable both activation and graph reload.
+[Coverage](./Cli/ForgeTrust.AppSurface.Cli/README.md#test-configuration-reload) and
+[test evidence](./Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#test-producer-preview)
+set the default in the test host. Its children and [auth factories](./Auth/ForgeTrust.AppSurface.Auth.Testing/README.md#configuration-reload-in-a-factory)
+can inherit it. Run production-default checks in an isolated child with both the `DOTNET_` and
+`ASPNETCORE_` reload variables absent. Keep the parent environment unchanged.
 
 ## Testing child processes
 

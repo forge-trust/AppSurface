@@ -745,13 +745,6 @@ public sealed partial class CoverageEvidenceProducerTests
 
     private class ScopedTestRunner(int testExitCode) : ICoverageRunProcessRunner
     {
-        private const string CapabilityOutput = """
-            {
-              "Properties": { "TestingPlatformDotnetTestSupport": "false", "TargetFramework": "net10.0" },
-              "Items": { "PackageReference": [{ "Identity": "coverlet.collector" }] }
-            }
-            """;
-
         public List<IReadOnlyList<string>> TestArguments { get; } = [];
 
         public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
@@ -760,7 +753,7 @@ public sealed partial class CoverageEvidenceProducerTests
             {
                 return request.Arguments.FirstOrDefault() switch
                 {
-                    "msbuild" => new CoverageRunProcessResult(0, CapabilityOutput, StandardOutput: CapabilityOutput),
+                    "msbuild" => CoverageCapabilityFixture.Evaluate(request),
                     "test" => await RunTestAsync(request, cancellationToken),
                     _ => new CoverageRunProcessResult(0, "build output"),
                 };

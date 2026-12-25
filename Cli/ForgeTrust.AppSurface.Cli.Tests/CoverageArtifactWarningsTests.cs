@@ -1,5 +1,6 @@
 using System.Text;
 using ForgeTrust.AppSurface.Evidence.Coverage;
+using Microsoft.Extensions.Time.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -107,6 +108,22 @@ public sealed class CoverageArtifactWarningsTests
     }
 
     [Fact]
+    public async Task ObserveAsync_ExpiredInspectionBudgetWarnsEvenForAHealthyRepository()
+    {
+        using var fixture = new WarningFixture(repositoryWarningBytes: 1024, domainWarningBytes: 1_000_000);
+        using var store = fixture.OpenStore();
+        using var errors = new StringWriter();
+        var warnings = new CoverageArtifactWarnings(fixture.RepositoryPath, store, fixture.Clock, errors);
+        fixture.Clock.AutoAdvanceAmount = TimeSpan.FromSeconds(2);
+
+        await warnings.ObserveAsync(terminal: true, inventory: null, CancellationToken.None);
+
+        var output = errors.ToString();
+        Assert.Contains("ASCOV203 inspect:", output, StringComparison.Ordinal);
+        Assert.Contains("Cause: inspection budget.", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ObserveAsync_IncompleteInspectionReportsInventoryAsLowerBound()
     {
         using var fixture = new WarningFixture(repositoryWarningBytes: 1, domainWarningBytes: 1_000_000);
@@ -142,14 +159,15 @@ public sealed class CoverageArtifactWarningsTests
             _domainWarningBytes = domainWarningBytes;
             StorePath = Path.Join(_temp.Path, "private-store");
             RepositoryPath = _temp.CreateDirectory("repository");
-            Clock = new WarningClock(DateTimeOffset.Parse("2026-10-21T12:00:00Z"));
             using (CoverageArtifactStore.Open(StorePath, Clock)) { }
             WritePolicy();
         }
 
         internal string StorePath { get; }
         internal string RepositoryPath { get; }
-        internal WarningClock Clock { get; }
+
+        // Control elapsed inspection time as well as UTC cooldowns so a slow runner cannot spend the scan budget.
+        internal FakeTimeProvider Clock { get; } = new(DateTimeOffset.Parse("2026-10-21T12:00:00Z"));
 
         internal CoverageArtifactStore OpenStore() => CoverageArtifactStore.Open(StorePath, Clock);
 
@@ -179,14 +197,5 @@ public sealed class CoverageArtifactWarningsTests
         }
 
         public void Dispose() => _temp.Dispose();
-    }
-
-    private sealed class WarningClock(DateTimeOffset initialUtc) : TimeProvider
-    {
-        private DateTimeOffset _utcNow = initialUtc;
-
-        public override DateTimeOffset GetUtcNow() => _utcNow;
-
-        internal void Advance(TimeSpan duration) => _utcNow += duration;
     }
 }

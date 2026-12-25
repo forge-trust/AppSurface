@@ -31,6 +31,7 @@ public sealed class PrebuiltTestProducerTests
             Assert.Equal("test", request.Arguments[0]);
             Assert.Contains("--no-build", request.Arguments);
             Assert.Contains("--no-restore", request.Arguments);
+            Assert.DoesNotContain("--", request.Arguments);
             Assert.Contains("Release", request.Arguments);
             Assert.Equal(group ? "TestGroup=pilot" : "Name~selected", request.Arguments[request.Arguments.ToList().IndexOf("--filter") + 1]);
             Assert.Equal(fixture.ProjectDirectory, request.WorkingDirectory);
@@ -225,7 +226,8 @@ public sealed class PrebuiltTestProducerTests
         var result = await producer.ProduceAsync(new EvidenceProducerContext(plan, declaration, TimeProvider.System), CancellationToken.None);
 
         Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
-        Assert.Equal(["msbuild", "restore", "build", "test", "test"], fixture.Runner.Requests.Select(request => request.Arguments[0]));
+        Assert.Equal(["msbuild", "restore", "build", "msbuild", "test", "test"],
+            fixture.Runner.Requests.Select(request => request.Arguments[0]));
         Assert.Equal(TestRunReason.Complete, Assert.Single(producer.LastProjects).Reason);
     }
 

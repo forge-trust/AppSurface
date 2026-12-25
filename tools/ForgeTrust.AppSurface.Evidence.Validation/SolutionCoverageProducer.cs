@@ -14,6 +14,10 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Runs the complete repository solution coverage workflow and closes its aggregate and optional patch gates.</summary>
 internal sealed class SolutionCoverageProducer : IEvidenceProducer
 {
+    /// <summary>The configuration used to evaluate, execute and verify the full solution's test projects.</summary>
+    /// <remarks>Keep the local reload fingerprint on this configuration. Scoped producers specify their own.</remarks>
+    internal const string TestConfiguration = "Release";
+
     private const string ProducerId = EvidenceProducerCatalog.SolutionCoverageId;
     private const int MaxJson = 2 * 1024 * 1024;
     private const int MaxTimingsJson = 16 * 1024 * 1024;
@@ -127,8 +131,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             await RequireUnchangedSourceAsync(root, identity.Commit, proof, cancellationToken).ConfigureAwait(false);
 
             stage = "aggregate-gate";
-            var aggregateGate = Path.Join(coverage, "aggregate-gate");
-            var aggregateJson = Path.Join(aggregateGate, "coverage-gate.json");
+            var aggregateGate = PathUtils.PathUnder(coverage, "aggregate-gate");
+            var aggregateJson = PathUtils.PathUnder(aggregateGate, "coverage-gate.json");
             Directory.CreateDirectory(aggregateGate);
             var aggregateArgs = GateArgs(report, root, aggregateGate, null, null, patch: false,
                 installed: _settings.CoverageCliPath is not null);
@@ -146,9 +150,9 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 var run = selectedRun!;
                 var dogfoodArgs = new List<string>
                 {
-                    "run", "--project", Path.Join(root, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "ForgeTrust.AppSurface.Coverage.Dogfood.csproj"),
+                    "run", "--project", PathUtils.PathUnder(root, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "ForgeTrust.AppSurface.Coverage.Dogfood.csproj"),
                     "--configuration", "Release", "--", "--operation", "fanin", "--repository", root,
-                    "--cli", _settings.CoverageCliPath!, "--output", fanInOutput, "--configuration", "Release",
+                    "--cli", _settings.CoverageCliPath!, "--output", fanInOutput, "--configuration", TestConfiguration,
                     "--contract-version", nativeContract.ToString(CultureInfo.InvariantCulture),
                     "--primary", report, "--timings", timings, "--native-inputs", _settings.NativeCoverageDirectory!,
                     "--diff-base", _settings.DiffBase!, "--run-scope", run.Repository,
@@ -178,8 +182,8 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             else if (!string.IsNullOrWhiteSpace(_settings.DiffBase) || !string.IsNullOrWhiteSpace(_settings.DiffFile))
             {
                 stage = "patch-gate";
-                var patchGate = Path.Join(coverage, "patch-gate");
-                patchJson = Path.Join(patchGate, "coverage-gate.json");
+                var patchGate = PathUtils.PathUnder(coverage, "patch-gate");
+                patchJson = PathUtils.PathUnder(patchGate, "coverage-gate.json");
                 Directory.CreateDirectory(patchGate);
                 await ExecuteAsync("patch-gate", GateArgs(report, root, patchGate, _settings.DiffBase, _settings.DiffFile,
                     patch: true, installed: _settings.CoverageCliPath is not null), root, proof, cancellationToken,
@@ -209,7 +213,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
                 commit = identity.Commit,
                 tree = identity.Tree,
                 sdk = identity.Sdk,
-                configuration = "Release",
+                configuration = TestConfiguration,
                 fullSolution = true,
                 nativeFanInContractVersion = nativeFanIn ? (int?)nativeContract : null,
                 nativeFanInProofSha256 = nativeProof?.ReceiptSha256,
@@ -312,7 +316,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
         if (_settings.IncludeKeycloakNativeCoverage)
         {
             await RequireUnchangedSourceAsync(root, commit, proof, cancellationToken).ConfigureAwait(false);
-            var symbols = await KeycloakCompilerSymbolHandoff.StageCompilerSymbolsAsync(root, coverage, "Release", cancellationToken).ConfigureAwait(false);
+            var symbols = await KeycloakCompilerSymbolHandoff.StageCompilerSymbolsAsync(root, coverage, TestConfiguration, cancellationToken).ConfigureAwait(false);
             collectedOutputs = collectedOutputs with { CompilerSymbols = symbols };
         }
         if (replay is not null)
@@ -336,7 +340,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             ]
             : [];
         runArgs.AddRange(["coverage", "run", "--solution", RepositorySolution.PathIn(root),
-            "--output", coverage, "--configuration", "Release"]);
+            "--output", coverage, "--configuration", TestConfiguration]);
         // An exclusive or sole project uses its own host budget instead of the shared project budget.
         var slots = RepositoryCheckSettings.CoverageParallelism.ToString(CultureInfo.InvariantCulture);
         runArgs.AddRange(["--parallelism", slots, "--test-host-parallelism", slots]);
@@ -424,12 +428,12 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     /// <summary>Returns project entries from the validated timings snapshot, owned by the caller's JSON document.</summary>
     private static JsonElement[] ValidateCollectedCoverage(JsonElement root, IReadOnlyList<string> expected, string report)
     {
-        var failure = CoverageTimingInventory.GetFailure(root, expected, "Release", "collector",
+        var failure = CoverageTimingInventory.GetFailure(root, expected, TestConfiguration, "collector",
             normalizeProjectSeparators: true);
         if (failure is not null)
             throw new InvalidDataException(failure switch
             {
-                CoverageTimingInventory.Failure.Summary => "Coverage timings do not prove a successful Release collector run.",
+                CoverageTimingInventory.Failure.Summary => $"Coverage timings do not prove a successful {TestConfiguration} collector run.",
                 CoverageTimingInventory.Failure.ProjectCount or CoverageTimingInventory.Failure.ProjectInventory
                     => "Coverage timings do not contain the exact full solution test-project inventory.",
                 _ => "A solution test project did not complete with coverage artifacts."
@@ -481,7 +485,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
     {
         static string Number(decimal value) => value.ToString(CultureInfo.InvariantCulture);
 
-        var args = installed ? new List<string> { "coverage", "gate" } : new List<string> { "run", "--project", Path.Join(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"), "--configuration", "Release", "--no-build", "--no-restore", "--", "coverage", "gate" };
+        var args = installed ? new List<string> { "coverage", "gate" } : new List<string> { "run", "--project", PathUtils.PathUnder(root, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj"), "--configuration", "Release", "--no-build", "--no-restore", "--", "coverage", "gate" };
         args.AddRange([
             "--coverage", report, "--repository-root", root, "--output", output,
             "--min-line", Number(patch ? 0 : GateRequirements.MinLinePercent),
@@ -542,7 +546,7 @@ internal sealed class SolutionCoverageProducer : IEvidenceProducer
             throw new InvalidDataException("Native acceptance receipt does not match the verified contract version.");
         if (receipt.GetProperty("policyDigest").GetString() != policyDigest
             || source.GetProperty("commit").GetString() != identity.Commit || source.GetProperty("tree").GetString() != identity.Tree
-            || source.GetProperty("sdk").GetString() != identity.Sdk || source.GetProperty("configuration").GetString() != "Release"
+            || source.GetProperty("sdk").GetString() != identity.Sdk || source.GetProperty("configuration").GetString() != TestConfiguration
             || workflow.GetProperty("runScope").GetString() != run.Repository
             || workflow.GetProperty("runId").GetString() != run.RunId
             || workflow.GetProperty("attempt").GetInt32() != int.Parse(run.EvidenceAttempt, CultureInfo.InvariantCulture))
