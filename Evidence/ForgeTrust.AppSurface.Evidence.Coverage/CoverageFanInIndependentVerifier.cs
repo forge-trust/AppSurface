@@ -95,6 +95,23 @@ internal static partial class CoverageFanInIndependentVerifier
         catch (Exception ex) when (IsMalformedInput(ex)) { throw new InvalidDataException(CompositionError); }
     }
 
+    /// <summary>Checks the proposed primary path rewrite against the original class inventory and source bases
+    /// before a v3 capture replaces them. A missing class or disagreement rejects the capture.</summary>
+    internal static void VerifyPrimaryPaths(XDocument original, string sourceRoot,
+        IReadOnlyList<(XAttribute Attribute, string RelativePath)> changes)
+    {
+        var index = 0;
+        foreach (var element in Root(original, CompositionError).Descendants().Where(x => x.Name.LocalName == "class"))
+        {
+            var filename = RequiredAttribute(element, "filename");
+            Require(index < changes.Count && changes[index].Attribute == element.Attribute("filename")
+                && changes[index].RelativePath == ResolveSourcePath(original, filename, sourceRoot, CompositionError),
+                CompositionError);
+            index++;
+        }
+        Require(index == changes.Count, CompositionError);
+    }
+
     /// <summary>Requires one successful, complete timing entry for every trusted test project.</summary>
     internal static void VerifyPrimaryInventory(JsonElement timings, IReadOnlyList<string> expectedProjects,
         string configuration, string driver)

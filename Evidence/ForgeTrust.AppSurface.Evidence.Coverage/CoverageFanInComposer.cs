@@ -118,8 +118,10 @@ internal static class CoverageFanInComposer
     /// </summary>
     /// <param name="document">Cobertura document to normalize in place.</param>
     /// <param name="sourceRoot">Explicit absolute source root, in either Windows or POSIX spelling.</param>
+    /// <param name="verifyOriginal">For fresh v3 primary captures, independently check every mapping before
+    /// replacing the producer's source bases. Other projections retain the original for later verification.</param>
     /// <exception cref="InvalidDataException">A filename is an alias, escapes the source root, or has an invalid spelling.</exception>
-    internal static XDocument NormalizePaths(XDocument document, string sourceRoot)
+    internal static XDocument NormalizePaths(XDocument document, string sourceRoot, bool verifyOriginal = false)
     {
         ArgumentNullException.ThrowIfNull(document);
         var portableRoot = CoverageSourcePath.ParseRoot(sourceRoot);
@@ -136,6 +138,9 @@ internal static class CoverageFanInComposer
             changes.Add((filename, ResolveFilename(document, filename.Value, portableRoot)));
         }
 
+        if (verifyOriginal)
+            CoverageFanInIndependentVerifier.VerifyPrimaryPaths(document, sourceRoot, changes);
+
         foreach (var (attribute, relativePath) in changes)
         {
             attribute.Value = relativePath;
@@ -145,6 +150,17 @@ internal static class CoverageFanInComposer
             new XElement("sources", new XElement("source", portableRoot.Prefix)));
 
         return document;
+    }
+
+    /// <summary>Checks whether a captured primary already has exactly the source bases and filenames
+    /// that path normalization would produce. Older or imported captures can still require a projection.</summary>
+    internal static bool HasNormalizedPaths(XDocument document, string sourceRoot)
+    {
+        var root = CoverageSourcePath.ParseRoot(sourceRoot);
+        var sources = document.Root?.Element("sources");
+        return (sources is null || XNode.DeepEquals(sources, new XElement("sources", new XElement("source", root.Prefix))))
+            && GetClasses(document).All(c => c.Attribute("filename") is { } name
+                && name.Value == ResolveFilename(document, name.Value, root));
     }
 
     private static XDocument WriteComposition(Dictionary<ClassIdentity, ClassAccumulator> classes)

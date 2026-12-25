@@ -141,6 +141,8 @@ public sealed class CoverageRunTestHostsTests
     [InlineData("-p:OutDir=/elsewhere/", true)]
     [InlineData("--output", true)]
     [InlineData("-o", true)]
+    [InlineData("-o:/elsewhere", true)]
+    [InlineData("-o=/elsewhere", true)]
     [InlineData("-o:elsewhere", true)]
     [InlineData("-o=elsewhere", true)]
     [InlineData("--output=/elsewhere", true)]
@@ -195,6 +197,21 @@ public sealed class CoverageRunTestHostsTests
         Assert.Equal(TestPathUtils.PathUnder(same.Root, "proj"), same.Directory);
         Assert.Equal(shallow + ".host-a-0f", top.Root);
         Assert.Equal(top.Root, top.Directory);
+    }
+
+    [CoverageUnixFact]
+    public void CopyOutput_PreservesWhitespaceOnlyFileNames()
+    {
+        using var temp = TestDirectory.Create();
+        var source = temp.CreateDirectory("source");
+        temp.WriteFile("source/   ", "payload");
+        var destination = TestPathUtils.PathUnder(temp.Path, "copy");
+
+        CoverageRunTestHosts.CopyOutput(source, destination, CancellationToken.None);
+
+        var copied = Assert.Single(Directory.EnumerateFiles(destination));
+        Assert.Equal("   ", Path.GetFileName(copied));
+        Assert.Equal("payload", File.ReadAllText(copied));
     }
 
     [Fact]

@@ -357,8 +357,10 @@ internal static class EvidenceProducerIdentityBuilder
         }
     }
 
-    private static string ResolveContainedPath(string root, string relative)
+    /// <summary>Resolves an existing repository-relative input, refusing links in any segment beneath the root.</summary>
+    internal static string ResolveContainedPath(string root, string relative)
     {
+        if (!IsValidInputRelativePath(relative)) throw new InvalidOperationException("Invalid input path.");
         var current = root;
         var segments = relative.Split('/');
         for (var i = 0; i < segments.Length; i++)
@@ -531,7 +533,7 @@ internal static class EvidenceProducerIdentityBuilder
         }
     }
 
-    private static async Task<string[]> ReadExistingInventoryAsync(string root, CancellationToken token)
+    internal static async Task<string[]> ReadExistingInventoryAsync(string root, CancellationToken token)
     {
         var listed = await GitAsync(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], token, raw: true).ConfigureAwait(false);
         return ExistingPaths(root, listed.Split('\0', StringSplitOptions.RemoveEmptyEntries));
@@ -570,7 +572,7 @@ internal static class EvidenceProducerIdentityBuilder
     /// <param name="value">String to inspect.</param>
     /// <param name="token">Optional cancellation token checked during long inputs.</param>
     /// <returns><see langword="true"/> when every surrogate belongs to a valid pair or is absent.</returns>
-    private static bool IsWellFormedUtf16(string value, CancellationToken token)
+    internal static bool IsWellFormedUtf16(string value, CancellationToken token)
     {
         for (var index = 0; index < value.Length; index++)
         {

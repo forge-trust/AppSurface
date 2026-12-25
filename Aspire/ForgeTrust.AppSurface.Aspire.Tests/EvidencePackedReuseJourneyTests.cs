@@ -1,5 +1,7 @@
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -23,8 +25,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var temporaryRoot = new DirectoryInfo(Path.GetTempPath()).Root;
         var applicationRoot = new DirectoryInfo(AppContext.BaseDirectory).Root;
 
-        Assert.Equal(temporaryRoot.FullName, PhysicalDirectory(temporaryRoot));
-        Assert.Equal(applicationRoot.FullName, PhysicalDirectory(applicationRoot));
+        Assert.Equal(temporaryRoot.FullName, TestPathUtils.ResolveDirectoryAliases(temporaryRoot.FullName));
+        Assert.Equal(applicationRoot.FullName, TestPathUtils.ResolveDirectoryAliases(applicationRoot.FullName));
     }
 
     [Fact]
@@ -79,7 +81,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             var first = CreateScratchDirectory(repository, parent);
             var second = CreateScratchDirectory(repository, parent);
             Assert.NotEqual(first, second);
-            Assert.Equal(PhysicalDirectory(new DirectoryInfo(parent)), Directory.GetParent(first)!.FullName);
+            Assert.Equal(TestPathUtils.ResolveDirectoryAliases(parent), Directory.GetParent(first)!.FullName);
             Assert.True(Directory.Exists(first));
             Assert.True(Directory.Exists(second));
             if (OperatingSystem.IsWindows())
@@ -241,7 +243,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var installedCore = Assert.Single(proof.GetProperty("installedTool").GetProperty("assemblies").EnumerateArray(),
             assembly => assembly.GetProperty("Name").GetString() == PackedCandidatePackages.CoreId);
         Assert.Equal(core.GetProperty("AssemblySha256").GetString(), installedCore.GetProperty("Sha256").GetString());
-        Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit"],
+        Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit",
+                "cli-reload-enabled", "cli-reload-disabled", "cli-test-default", "cli-test-reload-enabled"],
             proof.GetProperty("stages").EnumerateArray()
                 .Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())
                 .Select(stage => stage.GetProperty("Stage").GetString()));
@@ -270,22 +273,87 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             Assert.Equal("Reused", host.GetProperty("secondOutcome").GetString());
         }
 
-        var runs = proof.GetProperty("cli").GetProperty("runs").EnumerateArray().ToArray();
-        Assert.Equal(["fresh", "warm", "audit"], runs.Select(run => run.GetProperty("mode").GetString()));
-        Assert.Equal(["Passed", "Reused", "Passed"], runs.Select(run => run.GetProperty("outcome").GetString()));
-        Assert.Equal(runs[0].GetProperty("coverageSha256").GetString(), runs[1].GetProperty("coverageSha256").GetString());
-        Assert.All(runs, run =>
+        AssertCliRuns(proof.GetProperty("cli").GetProperty("runs"));
+    }
+
+    private static void AssertCliRuns(JsonElement runs)
+    {
+        // The expected order and identities are independent of the producer's case definitions.
+        // A warm hit has no reload observation. Test-only runs have no coverage key.
+        (string Mode, string Outcome, bool? Reload, string? CoverageGroup)[] expected =
+        [
+            ("fresh", "Passed", false, "default"),
+            ("warm", "Reused", null, "default"),
+            ("audit", "Passed", false, "default"),
+            ("reload-enabled", "Passed", true, "enabled"),
+            ("reload-disabled", "Passed", false, "disabled"),
+            ("test-default", "Passed", false, null),
+            ("test-reload-enabled", "Passed", true, null),
+        ];
+        Assert.Equal(expected.Select(item => item.Mode), runs.EnumerateArray().Select(run => run.GetProperty("mode").GetString()));
+        var byMode = runs.EnumerateArray().ToDictionary(run => run.GetProperty("mode").GetString()!, StringComparer.Ordinal);
+        var keys = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var (mode, outcome, reload, coverageGroup) in expected)
         {
-            Assert.Equal(6, run.GetProperty("testCaseCount").GetInt32());
-            Assert.Equal(2, run.GetProperty("testProjectCount").GetInt32());
-            var inventory = run.GetProperty("inventory").EnumerateArray().ToArray();
-            Assert.True(run.GetProperty("artifactCount").GetInt32() > 5);
-            Assert.Equal(inventory.Sum(artifact => artifact.GetProperty("LengthBytes").GetInt64()),
-                run.GetProperty("artifactBytes").GetInt64());
-            var coverage = Assert.Single(inventory,
-                artifact => artifact.GetProperty("RelativePath").GetString() == "coverage/coverage.cobertura.xml");
-            Assert.Equal(coverage.GetProperty("Sha256").GetString(), run.GetProperty("coverageSha256").GetString());
-        });
+            var run = byMode[mode];
+            Assert.Equal(outcome, run.GetProperty("outcome").GetString());
+            if (reload is { } enabled)
+                AssertReload(run.GetProperty("reload"), enabled);
+            else
+                Assert.Equal(JsonValueKind.Null, run.GetProperty("reload").ValueKind);
+
+            if (coverageGroup is null)
+            {
+                AssertTestReceipt(run.GetProperty("receipt"));
+                continue;
+            }
+
+            AssertCoverageArtifacts(run);
+            var key = run.GetProperty("producerKey").GetString();
+            if (!keys.TryAdd(coverageGroup, key))
+                Assert.Equal(keys[coverageGroup], key);
+        }
+
+        Assert.Distinct(keys.Values);
+        Assert.Equal(byMode["fresh"].GetProperty("coverageSha256").GetString(), byMode["warm"].GetProperty("coverageSha256").GetString());
+    }
+
+    private static void AssertCoverageArtifacts(JsonElement run)
+    {
+        Assert.Equal(6, run.GetProperty("testCaseCount").GetInt32());
+        Assert.Equal(2, run.GetProperty("testProjectCount").GetInt32());
+        var inventory = run.GetProperty("inventory").EnumerateArray().ToArray();
+        Assert.True(run.GetProperty("artifactCount").GetInt32() > 5);
+        Assert.Equal(inventory.Sum(artifact => artifact.GetProperty("LengthBytes").GetInt64()),
+            run.GetProperty("artifactBytes").GetInt64());
+        var coverage = Assert.Single(inventory,
+            artifact => artifact.GetProperty("RelativePath").GetString() == "coverage/coverage.cobertura.xml");
+        Assert.Equal(coverage.GetProperty("Sha256").GetString(), run.GetProperty("coverageSha256").GetString());
+    }
+
+    private static void AssertReload(JsonElement reload, bool enabled)
+    {
+        Assert.Equal("Consumer.Alpha.Tests.AlphaDecisionTests.DescribesNonNegativeValue", reload.GetProperty("testIdentity").GetString());
+        Assert.Equal(enabled ? "true" : "false", reload.GetProperty("dotNetReload").GetString());
+        Assert.Equal(enabled, reload.GetProperty("sourceReloadOnChange").GetBoolean());
+        Assert.Equal("before", reload.GetProperty("initialValue").GetString());
+        Assert.Equal("after", reload.GetProperty("fileValue").GetString());
+        Assert.Equal(enabled ? "after" : "before", reload.GetProperty("finalValue").GetString());
+    }
+
+    private static void AssertTestReceipt(JsonElement receipt)
+    {
+        Assert.Equal(1, receipt.GetProperty("schemaVersion").GetInt32());
+        var project = Assert.Single(receipt.GetProperty("projects").EnumerateArray());
+        Assert.Equal("Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj", project.GetProperty("path").GetString());
+        const string filter = "FullyQualifiedName=Consumer.Alpha.Tests.AlphaDecisionTests.DescribesNonNegativeValue";
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(filter))), project.GetProperty("filterSha256").GetString());
+        Assert.Equal(1, project.GetProperty("discovered").GetInt32());
+        Assert.Equal(1, project.GetProperty("executed").GetInt32());
+        Assert.Equal(1, project.GetProperty("passed").GetInt32());
+        Assert.Equal(0, project.GetProperty("failed").GetInt32());
+        Assert.Equal(0, project.GetProperty("skipped").GetInt32());
+        Assert.Equal("Complete", project.GetProperty("reason").GetString());
     }
 
     /// <summary>Creates private test scratch, optionally beneath an existing diagnostics parent outside the checkout.</summary>
@@ -293,6 +361,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
     /// A configured parent receives a random private child (Unix mode 0700 or protected current-user Windows ACL),
     /// including when runner diagnostics and platform temporary storage occupy different volumes.
     /// Successful journeys delete only their child; failures retain it. Without a parent, BCL temporary creation is used.
+    /// <see cref="TestPathUtils.ResolveDirectoryAliases"/> follows aliases in each component with a 40-level recursion limit.
     /// Physical paths reject a diagnostics parent that resolves into the checkout. This is trusted runner setup,
     /// not an adversarial filesystem sandbox. The caller owns cleanup and must not treat retained logs as acceptance.
     /// </remarks>
@@ -303,8 +372,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         {
             if (!Path.IsPathFullyQualified(diagnosticsParent) || !Directory.Exists(diagnosticsParent))
                 throw new ArgumentException("Packed journey diagnostics require an existing absolute parent.", nameof(diagnosticsParent));
-            parent = PhysicalDirectory(new DirectoryInfo(diagnosticsParent));
-            var checkout = Path.TrimEndingDirectorySeparator(PhysicalDirectory(new DirectoryInfo(repository)));
+            parent = TestPathUtils.ResolveDirectoryAliases(diagnosticsParent);
+            var checkout = Path.TrimEndingDirectorySeparator(TestPathUtils.ResolveDirectoryAliases(repository));
             using var checkoutLease = CoverageRunOutputLease.AcquireArtifactDirectory(checkout, false, false)
                 ?? throw new IOException("The checkout identity is unavailable.");
             for (var ancestor = new DirectoryInfo(parent); ancestor is not null; ancestor = ancestor.Parent)
@@ -316,8 +385,8 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             }
         }
 
-        if (parent is null) return PhysicalDirectory(Directory.CreateTempSubdirectory("evidence-packed-journey-"));
-        var destination = Path.Join(parent, "evidence-packed-journey-" + Guid.NewGuid().ToString("N"));
+        if (parent is null) return TestPathUtils.ResolveDirectoryAliases(Directory.CreateTempSubdirectory("evidence-packed-journey-").FullName);
+        var destination = TestPathUtils.PathUnder(parent, "evidence-packed-journey-" + Guid.NewGuid().ToString("N"));
         if (OperatingSystem.IsWindows())
         {
             var owner = WindowsIdentity.GetCurrent().User ?? throw new IOException("Current Windows user has no security identifier.");
@@ -329,15 +398,6 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             new DirectoryInfo(destination).Create(security);
         }
         else Directory.CreateDirectory(destination, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        return PhysicalDirectory(new DirectoryInfo(destination));
-    }
-
-    private static string PhysicalDirectory(DirectoryInfo directory)
-    {
-        // Volume and UNC roots are terminal; Windows cannot inspect them as links.
-        if (directory.Parent is not { } parent) return directory.FullName;
-        if (directory.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-            return PhysicalDirectory(new DirectoryInfo(target.FullName));
-        return TestPathUtils.PathUnder(PhysicalDirectory(parent), directory.Name);
+        return TestPathUtils.ResolveDirectoryAliases(destination);
     }
 }

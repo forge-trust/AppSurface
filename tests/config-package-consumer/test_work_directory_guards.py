@@ -91,7 +91,7 @@ class ConsumerOutputGuardTests(unittest.TestCase):
             "pack-ForgeTrust.AppSurface.Core.log", "pack-ForgeTrust.AppSurface.Config.log",
             "pack-ForgeTrust.AppSurface.Config.Testing.log", "domain-restore.log",
             "pack-domain-fixture.log", "restore.log", "build.log", "baseline-run.log",
-            "file-run.log", "override-run.log",
+            "file-run.log", "override-run.log", "host-reload.log",
         )
         for destination in destinations:
             for kind in ("file", "directory", "symlink", "dangling-symlink"):

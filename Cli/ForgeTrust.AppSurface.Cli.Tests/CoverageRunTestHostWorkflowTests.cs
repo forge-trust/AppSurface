@@ -31,6 +31,11 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             listings.Select(Filter).OrderBy(filter => filter, StringComparer.Ordinal));
         var tests = runner.Commands.Where(command => command.Contains("--collect:XPlat Code Coverage")).ToArray();
         Assert.Equal(3, tests.Length);
+        Assert.All(listings.Concat(tests), command =>
+        {
+            Assert.Single(command, token => token == "--");
+            Assert.Equal(CoverageReloadPlan.InlineDefault, command[^1]);
+        });
         Assert.Equal(["TestHost!=a&TestHost!=b", "TestHost=a", "TestHost=b"], tests.Select(Filter).OrderBy(filter => filter, StringComparer.Ordinal));
         foreach (var test in tests)
         {
@@ -86,6 +91,64 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         Assert.Contains("runs 3 hosts (default, a, b), at most 2 at once", console.ReadOutputString(), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_ParallelHostListingsAndCollectionKeepExplicitEnvironment(bool limitResources)
+    {
+        using var fixture = Fixture.Create();
+        var runner = limitResources ? fixture.ResourceRunner() : fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+        const string setting = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=true";
+        var request = fixture.Request() with { TestArguments = ["--environment", setting, "--verbosity", "normal"] };
+        if (limitResources)
+            request = request with { ResourceCapacities = new Dictionary<string, int> { ["postgres"] = 1 } };
+
+        var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var launches = runner.Commands.Where(command => command[0] == "test").ToArray();
+        Assert.Equal(7, launches.Length);
+        Assert.All(launches, command =>
+        {
+            Assert.Single(command, argument => argument == "--environment");
+            Assert.Single(command, argument => argument == setting);
+            Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, command);
+            Assert.Equal(!command.Contains("--list-tests"), command.Contains("--verbosity"));
+        });
+    }
+
+    [Fact]
+    public async Task RunAsync_RefreshesHostSelectionAndSettingsTogetherAfterBuild()
+    {
+        using var fixture = Fixture.Create();
+        var runner = fixture.Runner();
+        using var console = new FakeInMemoryConsole();
+        var path = TestPathUtils.PathUnder(fixture.Root, "generated.runsettings");
+        File.WriteAllText(path, "<RunSettings />");
+        runner.ProjectsWithoutHosts.Add(fixture.Project);
+        runner.AfterBuild = () =>
+        {
+            runner.ProjectsWithoutHosts.Clear();
+            File.WriteAllText(path, CoverageRunSettingsFixture.Settings("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", "true"));
+        };
+        var property = "--p:RunSettingsFilePath=" + path;
+        var request = fixture.Request() with { Build = true, NoBuild = false, TestArguments = [property] };
+
+        var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Single(runner.Commands, command => command[0] == "build");
+        var launches = runner.Commands.Where(command => command[0] == "test").ToArray();
+        Assert.Equal(4, launches.Count(command => command.Contains("--list-tests")));
+        Assert.Equal(3, launches.Count(command => command.Contains("--collect:XPlat Code Coverage")));
+        Assert.All(launches, command =>
+        {
+            Assert.Contains(property, command);
+            Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, command);
+        });
+    }
+
     public static TheoryData<string, string> StepAsideCases => new()
     {
         { "off", "--no-test-hosts" },
@@ -95,6 +158,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         { "builds", "tests build their own output" },
         { "filter", "a test argument already selects tests or sets their output" },
         { "output", "a test argument already selects tests or sets their output" },
+        { "joined-output", "a test argument already selects tests or sets their output" },
         { "logger", "a --logger writes one fixed file" },
     };
 
@@ -114,6 +178,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
             "small-machine" => request,
             "builds" => request with { NoBuild = false },
             "output" => request with { TestArguments = ["-o", TestPathUtils.PathUnder(fixture.Root, "elsewhere")] },
+            "joined-output" => request with { TestArguments = ["-o=" + TestPathUtils.PathUnder(fixture.Root, "elsewhere")] },
             "logger" => request with { Loggers = [$"junit;LogFilePath={TestPathUtils.PathUnder(fixture.Root, "caller-junit.xml")}"] },
             _ => request with { TestArguments = ["--filter", "Category=Fast"] },
         };
@@ -728,7 +793,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         /// <summary>Creates the workflow. Six logical processors resolve automatic host parallelism to 3, one per host.</summary>
         public CoverageRunWorkflow Workflow(HostProcessRunner runner, int processorCount = 6) =>
-            new(runner, new FakeReportGenerator(), TimeProvider.System, processorCount: () => processorCount);
+            new(runner, new FakeReportGenerator(), TimeProvider.System, getEnvironmentVariable: _ => null, processorCount: () => processorCount);
 
         public CoverageRunRequest Request(CoverageRunTestResultFormat testResults = CoverageRunTestResultFormat.None) => new(
             null,
@@ -794,6 +859,9 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         public Dictionary<string, string> ReportScenarios { get; } = new(StringComparer.Ordinal);
 
         public HashSet<string> ProjectsWithoutHosts { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Simulates build-generated host declarations and settings before reevaluation.</summary>
+        public Action? AfterBuild { get; set; }
 
         /// <summary>Filters whose test run exits without writing its JUnit file.</summary>
         public HashSet<string> HostsWithoutResults { get; } = new(StringComparer.Ordinal);
@@ -900,6 +968,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
                 return BuildMsbuildResponse(arguments);
             }
 
+            if (arguments[0] == "build") AfterBuild?.Invoke();
             if (arguments[0] != "test")
             {
                 return new CoverageRunProcessResult(0, string.Empty);
@@ -983,7 +1052,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
 
         private CoverageRunProcessResult BuildMsbuildResponse(IReadOnlyList<string> arguments)
         {
-            if (PostBuildItems is not null && !arguments.Contains("-getItem:PackageReference"))
+            if (PostBuildItems is not null && !arguments.Any(a => a.StartsWith("-getItem:PackageReference", StringComparison.Ordinal)))
             {
                 var properties = new { TargetFramework = "net10.0", TargetFrameworks = "", TargetPath };
                 var refreshed = JsonSerializer.Serialize(new { Properties = properties, Items = JsonSerializer.Deserialize<JsonElement>(PostBuildItems) });
@@ -999,11 +1068,16 @@ public sealed partial class CoverageRunTestHostWorkflowTests
                 Properties = new
                 {
                     TestingPlatformDotnetTestSupport = "false",
+                    Configuration = arguments.LastOrDefault(a => a.StartsWith("-property:Configuration=", StringComparison.Ordinal))
+                        ?["-property:Configuration=".Length..] ?? "Debug",
                     TargetFramework = "net10.0",
                     TargetFrameworks = "",
+                    VSTestSetting = "",
+                    RunSettingsFilePath = "",
+                    VSTestCLIRunSettings = "",
                     TestHosts = ProjectsWithoutHosts.Contains(arguments[1]) ? string.Empty : hosts,
                     TargetDir = arguments.FirstOrDefault(a => a.StartsWith("-property:OutputPath=", StringComparison.Ordinal))
-                        ?["-property:OutputPath=".Length..] ?? targetDirectory,
+                        ?["-property:OutputPath=".Length..].Trim('"') ?? targetDirectory,
                     TargetPath = SelectTarget is null ? TargetPath : SelectTarget(arguments[1]),
                 },
                 Items = items,

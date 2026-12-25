@@ -27,6 +27,7 @@
   </ItemGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../../tests/ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
     <ProjectReference Include="../ForgeTrust.AppSurface.Web.Push/ForgeTrust.AppSurface.Web.Push.csproj" />
     <None Include="../ForgeTrust.AppSurface.Web/Assets/Pwa/pwa-path-vectors.json"
           Link="pwa-path-vectors.json"

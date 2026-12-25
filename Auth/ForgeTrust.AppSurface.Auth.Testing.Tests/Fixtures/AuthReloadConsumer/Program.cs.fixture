@@ -1,0 +1,152 @@
+using System.Collections;
+using System.Diagnostics;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Configuration.Json;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace AuthReloadConsumer;
+
+/// <summary>Provides the consumer-owned Web entry point used by the packed auth proof.</summary>
+public sealed class Program
+{
+    /// <summary>Indicates that the caller is starting this entry point with a WebApplicationFactory.</summary>
+    public static bool FactoryMode { get; set; }
+
+    /// <summary>Supplies the caller's host switches before the Web builder is constructed.</summary>
+    public static string[] FactoryArguments { get; set; } = [];
+
+    /// <summary>Starts the ordinary Web host or the host owned by the caller's factory.</summary>
+    public static async Task Main(string[] args)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            Args = [.. args, .. FactoryArguments],
+            ContentRootPath = Directory.GetCurrentDirectory()
+        });
+        if (!FactoryMode)
+        {
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+        }
+
+        await using var app = builder.Build();
+        app.MapGet("/value", (IConfiguration configuration) => Results.Text(configuration["Issue998:Value"] ?? "<missing>"));
+        app.MapGet("/subject", async (HttpContext context) =>
+        {
+            var result = await context.AuthenticateAsync();
+            return Results.Text(result.Principal?.FindFirst("sub")?.Value ?? "<anonymous>");
+        });
+
+        if (FactoryMode)
+        {
+            await app.RunAsync();
+            return;
+        }
+
+        await app.StartAsync();
+        try
+        {
+            var server = app.Services.GetRequiredService<IServer>();
+            var addresses = server.Features.Get<IServerAddressesFeature>()?.Addresses
+                ?? throw new InvalidOperationException("The ordinary Web host did not publish an address.");
+            using var client = new HttpClient { BaseAddress = new Uri(addresses.Single()) };
+            await ReloadProbe.VerifyAsync(app.Configuration, client, checkPersona: false);
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+}
+
+/// <summary>Verifies default JSON sources and observes an edit through the running consumer.</summary>
+public static class ReloadProbe
+{
+    /// <summary>Checks the process setting, initial JSON, authentication and the result of a real file edit.</summary>
+    public static async Task VerifyAsync(IConfiguration configuration, HttpClient client, bool checkPersona)
+    {
+        var mode = Environment.GetEnvironmentVariable("ISSUE998_AUTH_CASE");
+        var expectedReload = mode switch
+        {
+            "independent" or "override" => true,
+            "inherit" => false,
+            _ => throw new InvalidOperationException("Unknown proof case.")
+        };
+        var reloadVariables = Environment.GetEnvironmentVariables().Cast<DictionaryEntry>()
+            .Where(entry =>
+            {
+                var name = ((string)entry.Key).Replace("__", ":", StringComparison.Ordinal);
+                return name.Equals("DOTNET_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("ASPNETCORE_HOSTBUILDER:RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase);
+            })
+            .ToArray();
+        if (mode == "independent"
+            ? reloadVariables.Length != 0
+            : reloadVariables.Length != 1
+                || !((string)reloadVariables[0].Key).Equals(
+                    "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", StringComparison.OrdinalIgnoreCase)
+                || !Equals(reloadVariables[0].Value, "false"))
+        {
+            throw new InvalidOperationException("The child received an unexpected reload setting.");
+        }
+
+        var root = configuration as IConfigurationRoot
+            ?? throw new InvalidOperationException("The host did not expose a configuration root.");
+        var sources = root.Providers.OfType<JsonConfigurationProvider>().Select(provider => provider.Source).ToArray();
+        if (sources.Count(source => source.Path == "appsettings.json") != 1
+            || sources.Any(source => source.ReloadOnChange != expectedReload))
+        {
+            throw new InvalidOperationException($"Unexpected default JSON sources for {mode}.");
+        }
+
+        if (configuration["Issue998:Value"] != "initial" || await client.GetStringAsync("/value") != "initial")
+        {
+            throw new InvalidOperationException("The initial JSON value was not loaded.");
+        }
+
+        if (checkPersona && await client.GetStringAsync("/subject") != "reader-998")
+        {
+            throw new InvalidOperationException("The caller-owned factory did not authenticate the test persona.");
+        }
+
+        var token = configuration.GetReloadToken();
+        var settingsFile = Environment.GetEnvironmentVariable("ISSUE998_AUTH_SETTINGS_FILE")
+            ?? throw new InvalidOperationException("Missing settings file.");
+        var stagingFile = Environment.GetEnvironmentVariable("ISSUE998_AUTH_STAGING_FILE")
+            ?? throw new InvalidOperationException("Missing staging file.");
+        await File.WriteAllTextAsync(stagingFile, """{"Issue998":{"Value":"changed"}}""");
+        File.Move(stagingFile, settingsFile, overwrite: true);
+
+        if (expectedReload)
+        {
+            var wait = Stopwatch.StartNew();
+            while (await client.GetStringAsync("/value") != "changed" && wait.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                await Task.Delay(100);
+            }
+
+            if (!token.HasChanged || configuration["Issue998:Value"] != "changed"
+                || await client.GetStringAsync("/value") != "changed")
+            {
+                throw new InvalidOperationException("The host did not reload the edited JSON file.");
+            }
+        }
+        else
+        {
+            // Keep the negative control alive past the JSON provider's debounce interval.
+            await Task.Delay(TimeSpan.FromMilliseconds(1250));
+            if (token.HasChanged || configuration["Issue998:Value"] != "initial"
+                || await client.GetStringAsync("/value") != "initial")
+            {
+                throw new InvalidOperationException("The inherited setting allowed an unexpected JSON reload.");
+            }
+        }
+
+        Console.WriteLine($"ISSUE998_AUTH_PROOF case={mode} factory={checkPersona} reload={expectedReload} edit=verified");
+    }
+}

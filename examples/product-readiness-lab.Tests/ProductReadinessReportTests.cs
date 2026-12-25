@@ -110,7 +110,7 @@ public sealed class ProductReadinessReportTests
     [Fact]
     public void WorkflowMutationEndpoints_RequireOperatorPolicy()
     {
-        var builder = WebApplication.CreateBuilder();
+        var builder = TestHostDefaults.CreateWebBuilder();
         builder.Services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
         builder.Services.AddProductReadinessLab("Development", isDevelopment: true);
         using var app = builder.Build();

@@ -25,6 +25,37 @@ internal enum PathPolicyStageKind
     ForcedCapture,
 }
 
+/// <summary>Identifies which solution build owns the compiler inputs for one comparison.</summary>
+internal enum SolutionBuildMode
+{
+    /// <summary>Build the restored head in the live checkout and verify it against the committed sources.</summary>
+    SharedCheckout,
+    /// <summary>Restore and build the selected predecessor projects inside the merge-base snapshot.</summary>
+    FilteredBaseline,
+}
+
+/// <summary>Explicit build policy for one solution capture. A scoped scan omits this configuration.</summary>
+/// <param name="Mode">Determines restore, project filtering, generated outputs and checkout validation.</param>
+/// <param name="Root">Absolute build directory. Only the filtered baseline may build inside its own snapshot.</param>
+internal sealed record PathPolicySolutionBuild(SolutionBuildMode Mode, string Root)
+{
+    /// <summary>Whether coverage will reuse the verified checkout's Release outputs.</summary>
+    internal bool IsShared => Mode == SolutionBuildMode.SharedCheckout;
+
+    /// <summary>Rejects an inconsistent build location before any SDK work touches the snapshot.</summary>
+    /// <param name="snapshotRoot">Absolute root of the materialized Git tree.</param>
+    internal void Validate(string snapshotRoot)
+    {
+        if (!Path.IsPathFullyQualified(Root) || !Enum.IsDefined(Mode))
+            throw new ArgumentException("Solution capture requires an absolute root and a known build mode.");
+
+        var sameRoot = PathComparer.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(Root)),
+            Path.TrimEndingDirectorySeparator(snapshotRoot));
+        if (sameRoot == IsShared)
+            throw new ArgumentException("The shared checkout must be separate from the snapshot and the filtered baseline must use its snapshot.");
+    }
+}
+
 /// <summary>Controls source selection and compiler capture for a single snapshot and configuration.</summary>
 /// <param name="ExpandOwners">Project or file-based entry paths whose full authored source sets are required. Defaults to none.</param>
 /// <param name="LateSourceCandidates">Sources eligible for nearest-project discovery. Null includes all requested paths, an empty set disables it.</param>
@@ -40,7 +71,11 @@ internal sealed record PathPolicyCompilationOptions(
     string Configuration = "Release",
     PathPolicyProjectSettings? ProjectSettings = null,
     Action<string>? ReportProgress = null,
-    Action<PathPolicyStageKind>? RecordStage = null);
+    Action<PathPolicyStageKind>? RecordStage = null)
+{
+    /// <summary>Build the specified Release solution before isolated captures. Null keeps the scoped SDK route.</summary>
+    internal PathPolicySolutionBuild? SolutionBuild { get; init; }
+}
 
 /// <summary>Loads semantic models from the SDK-evaluated compiler inputs for one isolated repository snapshot.</summary>
 internal static partial class PathPolicyCompilation
@@ -73,6 +108,7 @@ internal static partial class PathPolicyCompilation
             throw new DirectoryNotFoundException($"Compiler snapshot root does not exist: '{snapshotRoot}'.");
 
         options ??= new();
+        options.SolutionBuild?.Validate(snapshotRoot);
         var workspace = new CompilerWorkspace(snapshotRoot, dotnet, scratch, options);
         Directory.CreateDirectory(workspace.LogDirectory);
 
@@ -135,22 +171,32 @@ internal static partial class PathPolicyCompilation
                 scriptSelections.Add(scriptPath);
         }
 
-        var fixtures = ExplicitFixtureMappings(snapshotRoot);
-        // The declared owner supplies references for staged programs, even when a different
-        // project is closer to the file. Order its capture before nested builds too.
-        var stagedOwners = graph.Projects.Values.SelectMany(project => project.Contexts
-            .Where(context => context.StagedSources.Any(source => requestedByFullPath.ContainsKey(source.Path)))
-            .Select(context => new ProjectCaptureKey(project.ProjectPath, context.TargetFramework)));
+        var fixtures = new Dictionary<string, string>(PathComparer);
+        PathPolicyStagedPrograms.AddMappings(snapshotRoot, fixtures);
+        var fixturePlan = new PathPolicyFixturePlan(snapshotRoot, fixtures, requestedByFullPath.ContainsKey,
+            graph.Projects, expandedProjectPaths);
         var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
-        var fallbackKeys = FallbackCaptureKeys(graph, fixtures, requestedByFullPath, unclaimed).Concat(stagedOwners);
+        // An explicit mapping takes precedence over the nearest project, even for nested builds.
+        unclaimed.ExceptWith(fixtures.Keys);
+        var fallbackKeys = fixturePlan.Owners.Union(LateCaptureKeys(graph, unclaimed)).ToArray();
         options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {scriptSelections.Count} file-based entries");
+        if (options.SolutionBuild is { } solutionBuild)
+        {
+            var owners = selectedKeys.Union(fallbackKeys).ToHashSet();
+            // Config packs its own Git archives with private caches. Join both operations before
+            // supplemental restores consume those packages or scratch cleanup removes their inputs.
+            await Task.WhenAll(
+                new SolutionCapture(workspace, solutionBuild, requestedByFullPath).RunAsync(graph, owners, fixturePlan.Owners, cancellationToken),
+                workspace.ProjectSettings.PrepareCompatibilityAsync(
+                    owners.Select(key => workspace.OwnerFor(key).EntryPath), cancellationToken)).ConfigureAwait(false);
+        }
         await CaptureProjectsAsync(workspace, selectedKeys, fallbackKeys, graph, cancellationToken).ConfigureAwait(false);
 
         var result = new Dictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext>();
         foreach (var selection in projectSelections.OrderBy(item => workspace.OwnerFor(item.Key).ToString(), StringComparer.Ordinal))
         {
             var loaded = await workspace.GetOrLoadAsync(selection.Key, cancellationToken).ConfigureAwait(false);
-            var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, selection.IsExpanded);
+            var selected = SelectCompilerSources(loaded.CompilerSourcePaths, requestedByFullPath, snapshotRoot, snapshotSources, selection.IsExpanded);
             AddOwnedContexts(selected, loaded, result, selection.IsExpanded);
         }
 
@@ -160,13 +206,12 @@ internal static partial class PathPolicyCompilation
             var isExpanded = expandedScriptPaths.Contains(scriptPath);
             var loaded = await LoadScriptContextAsync(workspace, scriptPath, cancellationToken)
                 .ConfigureAwait(false);
-            var selected = SelectCompilerSources(loaded, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
+            var selected = SelectCompilerSources(loaded.CompilerSourcePaths, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
             AddOwnedContexts(selected, loaded, result, isExpanded);
         }
 
         options.ReportProgress?.Invoke("checking fixture and fallback source ownership");
-        await AddExplicitFixtureContextsAsync(workspace, fixtures, requestedByFullPath, graph.Projects, expandedProjectPaths,
-            result, cancellationToken)
+        await AddExplicitFixtureContextsAsync(workspace, fixturePlan, requestedByFullPath, result, cancellationToken)
             .ConfigureAwait(false);
         await AddNearestProjectFallbackContextsAsync(workspace, lateSources, graph.Projects, result, cancellationToken)
             .ConfigureAwait(false);
@@ -227,13 +272,12 @@ internal static partial class PathPolicyCompilation
     {
         var shared = new List<string>();
         var inventories = new List<ProjectInventory>(projectPaths.Count);
-        var directoryResponses = new Dictionary<string, bool>(PathComparer);
+        // The SDK can load a response file above the snapshot when invoked on a project directly.
+        var responses = new ResponseFileLookup();
         foreach (var project in projectPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var directory = Path.GetDirectoryName(project)!;
-            if (HasDirectoryResponseFile(directory)
-                || File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile)))
+            if (responses.AppliesTo(project))
                 inventories.Add(await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
             else
                 shared.Add(project);
@@ -242,18 +286,31 @@ internal static partial class PathPolicyCompilation
         if (shared.Count > 0)
             inventories.AddRange(await EvaluateSharedProjectsAsync(workspace, shared, cancellationToken).ConfigureAwait(false));
         return new PathPolicyProjectGraph(inventories);
+    }
 
-        // The SDK searches beyond the snapshot. Probe each shared ancestor once per inventory.
-        bool HasDirectoryResponseFile(string? directory)
+    /// <summary>Finds automatic MSBuild response files, probing each shared ancestor once per pass.</summary>
+    /// <param name="root">Last directory to check, inclusive. Omit for SDK inventory. Solution capture checks only the snapshot.</param>
+    private sealed class ResponseFileLookup(string? root = null)
+    {
+        private readonly Dictionary<string, bool> _directoryResponses = new(PathComparer);
+
+        /// <summary>Checks the project's own MSBuild.rsp and the Directory.Build.rsp files in scope.</summary>
+        internal bool AppliesTo(string project)
         {
-            if (directory is null)
-                return false;
-            if (!directoryResponses.TryGetValue(directory, out var found))
-            {
-                found = File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile))
-                    || HasDirectoryResponseFile(Path.GetDirectoryName(directory));
-                directoryResponses.Add(directory, found);
-            }
+            var directory = Path.GetDirectoryName(project)!;
+            return File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile))
+                || HasDirectoryResponseFile(directory);
+        }
+
+        private bool HasDirectoryResponseFile(string directory)
+        {
+            if (_directoryResponses.TryGetValue(directory, out var found))
+                return found;
+
+            found = File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile))
+                || (!PathComparer.Equals(directory, root) && Path.GetDirectoryName(directory) is { } parent
+                    && HasDirectoryResponseFile(parent));
+            _directoryResponses.Add(directory, found);
             return found;
         }
     }
@@ -325,7 +382,7 @@ internal static partial class PathPolicyCompilation
         return inventories;
     }
 
-    private static async Task<LoadedProjectContext> LoadProjectContextAsync(CompilerWorkspace workspace, ProjectCaptureKey key,
+    private static async Task<CapturedProject> LoadProjectContextAsync(CompilerWorkspace workspace, ProjectCaptureKey key,
         CancellationToken cancellationToken)
     {
         var owner = workspace.OwnerFor(key);
@@ -346,7 +403,7 @@ internal static partial class PathPolicyCompilation
             .ConfigureAwait(false);
     }
 
-    private static async Task<LoadedProjectContext> LoadScriptContextAsync(CompilerWorkspace workspace, string scriptPath,
+    private static async Task<CapturedProject> LoadScriptContextAsync(CompilerWorkspace workspace, string scriptPath,
         CancellationToken cancellationToken)
     {
         var scriptRelative = RelativePath(workspace.SnapshotRoot, scriptPath);
@@ -417,8 +474,7 @@ internal static partial class PathPolicyCompilation
         var arguments = settings.EvaluationArguments(scriptPath);
         arguments.AddRange(["--artifacts-path", artifacts, "-getItem:Compile,ProjectReference", "-getProperty:TargetFramework"]);
 
-        var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
-        var json = await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
+        var json = await RunSdkQueryAsync(workspace, stage, arguments, cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         return ReadEvaluationContext(document.RootElement);
     }
@@ -437,24 +493,18 @@ internal static partial class PathPolicyCompilation
         };
     }
 
-    private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, LoadedProjectContext loaded,
+    private static void AddOwnedContexts(IEnumerable<(string FullPath, string RelativePath)> selectedSources, CapturedProject loaded,
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, bool expandedOwner = false)
     {
         foreach (var (fullPath, relativePath) in selectedSources.OrderBy(source => source.FullPath, PathComparer))
-        {
-            if (!loaded.SyntaxTrees.TryGetValue(fullPath, out var tree))
-                throw new InvalidOperationException($"The SDK compiler inputs for '{loaded.Owner}' omitted selected source '{fullPath}'.");
-            result[(relativePath, loaded.Owner)] = new(relativePath, loaded.Owner, loaded.IsTest,
-                loaded.Compilation.GetSemanticModel(tree), expandedOwner);
-        }
+            result[(relativePath, loaded.Owner)] = loaded.Source(fullPath, relativePath, expandedOwner);
     }
 
-    /// <summary>Includes potential late-source and fixture owners in build ordering without expanding their source sets.</summary>
-    private static IEnumerable<ProjectCaptureKey> FallbackCaptureKeys(PathPolicyProjectGraph graph,
-        IReadOnlyDictionary<string, string> fixtures, IReadOnlyDictionary<string, string> requested, IReadOnlySet<string> unclaimed)
+    /// <summary>Includes potential late-source owners in build ordering without expanding their source sets.</summary>
+    private static IEnumerable<ProjectCaptureKey> LateCaptureKeys(PathPolicyProjectGraph graph, IReadOnlySet<string> unclaimed)
     {
-        var fallback = fixtures.Where(pair => requested.ContainsKey(pair.Key)).Select(pair => pair.Value).ToHashSet(PathComparer);
-        foreach (var path in unclaimed.Where(path => !fixtures.ContainsKey(path)))
+        var fallback = new HashSet<string>(PathComparer);
+        foreach (var path in unclaimed)
             fallback.UnionWith(NearestProjects(graph.Projects.Values, path).Select(project => project.ProjectPath));
 
         return graph.Projects.Values.Where(project => fallback.Contains(project.ProjectPath))
@@ -475,7 +525,7 @@ internal static partial class PathPolicyCompilation
         IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result,
         CancellationToken cancellationToken)
     {
-        var coveredPaths = result.Keys.Select(key => key.Path).ToHashSet(StringComparer.Ordinal);
+        var coveredPaths = result.Values.Select(source => source.Path).ToHashSet(StringComparer.Ordinal);
         var fallbackProjects = new Dictionary<string, (ProjectInventory Inventory, HashSet<string> Paths)>(PathComparer);
         foreach (var (relativePath, fullPath) in lateSources)
         {
@@ -509,10 +559,10 @@ internal static partial class PathPolicyCompilation
 
     // Both SDK entry kinds use the captured compiler inputs. A requested path
     // retains its repository spelling, and expansion adds authored sources only.
-    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(LoadedProjectContext loaded,
+    private static IEnumerable<(string FullPath, string RelativePath)> SelectCompilerSources(IEnumerable<string> compilerSourcePaths,
         IReadOnlyDictionary<string, string> requestedByFullPath, string snapshotRoot, IReadOnlySet<string> snapshotSources, bool isExpanded)
     {
-        foreach (var path in loaded.CompilerSourcePaths)
+        foreach (var path in compilerSourcePaths)
         {
             if (requestedByFullPath.TryGetValue(path, out var relativePath))
                 yield return (path, relativePath);
@@ -521,119 +571,25 @@ internal static partial class PathPolicyCompilation
         }
     }
 
-    private static IReadOnlyDictionary<string, string> ExplicitFixtureMappings(string snapshotRoot)
-    {
-        var dogfoodProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood",
-            "ForgeTrust.AppSurface.Coverage.Dogfood.csproj");
-        var validationProject = PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation",
-            "ForgeTrust.AppSurface.Evidence.Validation.csproj");
-        var aspireTestsProject = PathUtils.PathUnder(snapshotRoot, "Aspire", "ForgeTrust.AppSurface.Aspire.Tests",
-            "ForgeTrust.AppSurface.Aspire.Tests.csproj");
-        var docsTestsProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests",
-            "ForgeTrust.AppSurface.Docs.Tests.csproj");
-        var razorIntegrationProject = PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests",
-            "ForgeTrust.RazorWire.IntegrationTests.csproj");
-
-        return new Dictionary<string, string>(PathComparer)
-        {
-            // InstalledPackageProof creates Fixture.csproj outside the repository from a template.
-            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Coverage.Dogfood", "fixtures", "headless", "Program.cs")]
-                = dogfoodProject,
-            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-host", "Program.cs")]
-                = validationProject,
-            [PathUtils.PathUnder(snapshotRoot, "tools", "ForgeTrust.AppSurface.Evidence.Validation", "fixtures", "packed-cli", "OwnedChildTests.cs")]
-                = aspireTestsProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "Issue164CSharpApi", "ApiFixtures.cs")]
-                = docsTestsProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.AppSurface.Docs.Tests", "TestData", "Issue164CSharpApi", "ChildFixtures.cs")]
-                = docsTestsProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests", "TestData", "Issue164CSharpApi", "ApiFixtures.cs")]
-                = razorIntegrationProject,
-            [PathUtils.PathUnder(snapshotRoot, "Web", "ForgeTrust.RazorWire.IntegrationTests", "TestData", "Issue164CSharpApi", "ChildFixtures.cs")]
-                = razorIntegrationProject,
-        };
-    }
-
-    private static async Task AddExplicitFixtureContextsAsync(CompilerWorkspace workspace,
-        IReadOnlyDictionary<string, string> fixtureMappings,
-        IReadOnlyDictionary<string, string> requestedByFullPath, IReadOnlyDictionary<string, ProjectInventory> inventories,
-        IReadOnlySet<string> expandedProjects, IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result,
-        CancellationToken cancellationToken)
+    private static async Task AddExplicitFixtureContextsAsync(CompilerWorkspace workspace, PathPolicyFixturePlan plan,
+        IReadOnlyDictionary<string, string> requestedByFullPath,
+        IDictionary<(string Path, PathPolicyOwner Owner), PathPolicySourceContext> result, CancellationToken cancellationToken)
     {
         var snapshotRoot = workspace.SnapshotRoot;
-        await AddMappedFixtureContextsAsync().ConfigureAwait(false);
-        await AddDeclaredStagedSourceContextsAsync().ConfigureAwait(false);
-
-        async Task AddMappedFixtureContextsAsync()
+        foreach (var (owner, directory, fixturePaths, assemblyName, expanded) in plan.Groups)
         {
-            // A fixture directory is one staged compilation. Different programs that share project references
-            // must get separate syntax trees so multiple top-level entry points cannot change binding.
-            foreach (var fixtureGroup in fixtureMappings
-                         .GroupBy(item => (Project: item.Value, Directory: Path.GetDirectoryName(item.Key)!))
-                         .OrderBy(group => group.Key.Project, PathComparer)
-                         .ThenBy(group => group.Key.Directory, PathComparer))
-            {
-                var fixtures = fixtureGroup
-                    .Select(item => item.Key)
-                    .Where(File.Exists)
-                    .OrderBy(path => path, PathComparer)
-                    .ToArray();
-                var project = fixtureGroup.Key.Project;
-                var expanded = expandedProjects.Contains(project);
-                if (fixtures.Length == 0 || (!expanded && !fixtures.Any(requestedByFullPath.ContainsKey)))
-                    continue;
-
-                if (!inventories.TryGetValue(project, out var inventory))
-                    throw new InvalidOperationException(
-                        $"Path policy could not find the compiler project for explicit fixtures: '{RelativePath(snapshotRoot, project)}'.");
-                foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
-                    await AddFixtureGroupAsync(project, context.TargetFramework, fixtureGroup.Key.Directory, fixtures,
-                        assemblyName: null, expanded: expanded).ConfigureAwait(false);
-            }
-        }
-
-        async Task AddDeclaredStagedSourceContextsAsync()
-        {
-            foreach (var inventory in inventories.Values.OrderBy(item => item.ProjectPath, PathComparer))
-            {
-                var expanded = expandedProjects.Contains(inventory.ProjectPath);
-                foreach (var context in inventory.Contexts.OrderBy(item => item.TargetFramework, StringComparer.Ordinal))
-                {
-                    foreach (var source in context.StagedSources)
-                    {
-                        if (!IsContainedBy(snapshotRoot, source.Path) || !File.Exists(source.Path)
-                            || !source.Path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidOperationException($"'{RelativePath(snapshotRoot, inventory.ProjectPath)}' declares a staged source that is not a C# file in the snapshot.");
-                    }
-
-                    foreach (var group in context.StagedSources.GroupBy(source => Path.GetDirectoryName(source.Path)!, PathComparer)
-                                 .OrderBy(group => group.Key, PathComparer))
-                    {
-                        var fixturePaths = group.Select(source => source.Path).OrderBy(path => path, PathComparer).ToArray();
-                        if (!expanded && !fixturePaths.Any(requestedByFullPath.ContainsKey))
-                            continue;
-                        var assemblyNames = group.Select(source => source.AssemblyName).Distinct(StringComparer.Ordinal).ToArray();
-                        if (assemblyNames.Length != 1 || fixturePaths.Distinct(PathComparer).Count() != fixturePaths.Length)
-                            throw new InvalidOperationException($"Staged fixtures in '{RelativePath(snapshotRoot, group.Key)}' require one assembly name and distinct source paths.");
-                        await AddFixtureGroupAsync(inventory.ProjectPath, context.TargetFramework, group.Key, fixturePaths,
-                            assemblyNames[0], expanded).ConfigureAwait(false);
-                    }
-                }
-            }
-        }
-
-        async Task AddFixtureGroupAsync(string project, string framework, string directory, string[] fixturePaths,
-            string? assemblyName, bool expanded)
-        {
-            var loaded = await workspace.GetOrLoadAsync(new(project, framework), cancellationToken).ConfigureAwait(false);
-            var compilePaths = fixturePaths.Where(loaded.SyntaxTrees.ContainsKey).ToArray();
+            var captured = await workspace.GetOrLoadAsync(owner, cancellationToken).ConfigureAwait(false);
+            var loaded = captured.FixtureModel
+                ?? throw new InvalidOperationException("Staged fixtures require the original owner compilation.");
+            var compilePaths = fixturePaths.Where(captured.CompilerSourcePaths.Contains).ToArray();
             if (compilePaths.Length > 0)
                 throw new InvalidOperationException($"Explicit compiler fixtures unexpectedly became normal Compile items in '{loaded.Owner}': "
                     + string.Join(", ", compilePaths.Select(path => RelativePath(snapshotRoot, path))));
 
             var fixtureTrees = await workspace.Models.ParseSyntaxTreesAsync(string.Empty, fixturePaths,
                 loaded.Arguments, cancellationToken).ConfigureAwait(false);
-            var fixtureCompilation = loaded.Compilation.AddSyntaxTrees(fixtureTrees);
+            var symbols = await PathPolicyStagedPrograms.PrepareFixtureCompilationAsync(snapshotRoot, directory, loaded, workspace.Models, cancellationToken);
+            var fixtureCompilation = symbols.AddSyntaxTrees(fixtureTrees);
             if (fixtureTrees.Any(tree => tree.GetRoot(cancellationToken).ChildNodes().OfType<GlobalStatementSyntax>().Any()))
                 fixtureCompilation = fixtureCompilation.WithOptions(fixtureCompilation.Options.WithOutputKind(OutputKind.ConsoleApplication));
             if (assemblyName is not null)
@@ -646,7 +602,7 @@ internal static partial class PathPolicyCompilation
                     if (!expanded) continue;
                     relativePath = RelativePath(snapshotRoot, fixturePath);
                 }
-                if (!result.TryAdd((relativePath, fixtureOwner), new(relativePath, fixtureOwner, loaded.IsTest,
+                if (!result.TryAdd((relativePath, fixtureOwner), new BoundSourceContext(relativePath, fixtureOwner, loaded.IsTest,
                         fixtureCompilation.GetSemanticModel(fixtureTree), expanded)))
                     throw new InvalidOperationException($"Multiple fixture contexts from '{fixtureOwner}' claim '{relativePath}'.");
             }
@@ -806,6 +762,34 @@ internal static partial class PathPolicyCompilation
             new($"{Operation} failed for '{ResolveOwner?.Invoke(detail) ?? Subject}' with exit code {exitCode}. {detail}");
     }
 
+    /// <summary>Reads an individual build or script query independently of its console diagnostics.</summary>
+    /// <remarks>Each attempt needs a fresh file, including forced recompilation. Unlike direct MSBuild,
+    /// dotnet build strips quotes before splitting the result switch on commas and semicolons.
+    /// Never let it truncate a path and overwrite an unrelated file.</remarks>
+    private static Task<string> RunSdkQueryAsync(CompilerWorkspace workspace, SdkStage stage, List<string> arguments,
+        CancellationToken cancellationToken)
+    {
+        return HasSeparator(workspace.ScratchRoot)
+            ? PathPolicyScratch.RunAsync("appsurface-query-", directory => QueryAsync(directory.FullName))
+            : QueryAsync(workspace.ScratchRoot);
+
+        static bool HasSeparator(string path) => path.AsSpan().ContainsAny(',', ';', '"');
+
+        async Task<string> QueryAsync(string root)
+        {
+            var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet, arguments, workspace.SnapshotRoot);
+            // A system temporary path can also contain separators. In that case keep strict stdout
+            // parsing instead of passing an ambiguous output switch or accepting a partial response.
+            if (HasSeparator(root))
+                return await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
+
+            var output = PathUtils.PathUnder(root, Guid.NewGuid().ToString("N") + ".json");
+            start.ArgumentList.Add("-getResultOutputFile:" + output);
+            await RunSdkAsync(workspace, stage, start, cancellationToken).ConfigureAwait(false);
+            return await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private static async Task<string> RunSdkAsync(CompilerWorkspace workspace, SdkStage stage,
         System.Diagnostics.ProcessStartInfo start, CancellationToken cancellationToken)
     {
@@ -842,7 +826,7 @@ internal static partial class PathPolicyCompilation
 
         /// <summary>Shares fixture inputs across inventory, ordering restores and captures in this configuration only.</summary>
         internal PathPolicyProjectSettings ProjectSettings { get; } = options.ProjectSettings ?? new();
-        private readonly Dictionary<ProjectCaptureKey, LoadedProjectContext> _captures = [];
+        private readonly Dictionary<ProjectCaptureKey, CapturedProject> _captures = [];
         internal string SnapshotRoot { get; } = snapshotRoot;
         internal string Dotnet { get; } = dotnet;
         internal string ScratchRoot { get; } = scratchRoot;
@@ -863,7 +847,7 @@ internal static partial class PathPolicyCompilation
         internal bool IsCaptured(ProjectCaptureKey key) => _captures.ContainsKey(key);
 
         /// <summary>Records a completed project capture and reports its count once, before any reuse.</summary>
-        internal void RecordCapture(ProjectCaptureKey key, LoadedProjectContext context)
+        internal void RecordCapture(ProjectCaptureKey key, CapturedProject context)
         {
             _captures.Add(key, context);
             ReportProgress?.Invoke($"captured project context {_captures.Count}");
@@ -871,7 +855,7 @@ internal static partial class PathPolicyCompilation
 
         /// <summary>Reuses a completed capture or builds this project and framework individually on a cache miss.</summary>
         /// <remarks>Sequential callers share the context across normal, late source and explicit fixture selection.</remarks>
-        internal async Task<LoadedProjectContext> GetOrLoadAsync(ProjectCaptureKey key, CancellationToken cancellationToken)
+        internal async Task<CapturedProject> GetOrLoadAsync(ProjectCaptureKey key, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!_captures.TryGetValue(key, out var loaded))
@@ -920,7 +904,7 @@ internal static partial class PathPolicyCompilation
 
 /// <summary>Supplies project-specific SDK arguments for one snapshot and build configuration.</summary>
 /// <param name="docsOverlayPath">Absolute path to the committed Docs project-reference overlay. Null uses the generated Docs feed.</param>
-/// <param name="compatibilityInputs">Prepares verified Config feeds on the first Config compiler capture in this snapshot.</param>
+/// <param name="compatibilityInputs">Prepares verified Config feeds once per snapshot that needs them.</param>
 internal sealed class PathPolicyProjectSettings(
     string? docsOverlayPath = null,
     Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? compatibilityInputs = null)
@@ -944,10 +928,31 @@ internal sealed class PathPolicyProjectSettings(
     private string? OverlayFor(PathPolicyFixturePackages? family) =>
         family == PathPolicyFixturePackages.DocsCandidate ? DocsOverlayPath : null;
 
+    /// <summary>Uses the same feed selection for early preparation and the actual compiler restore.</summary>
+    /// <param name="family">Fixture family of a selected project, or null for an ordinary build.</param>
+    /// <returns>True for LikeC4 and for Docs consumers without the source overlay.</returns>
+    internal bool RequiresDocsFeed(PathPolicyFixturePackages? family) =>
+        family is (PathPolicyFixturePackages.DocsCandidate or PathPolicyFixturePackages.DocsLikeC4Candidate)
+        && OverlayFor(family) is null;
+
     /// <summary>Gets the MSBuild argument that binds Docs consumers to the source project in the snapshot.</summary>
     /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
     /// <returns>The overlay argument for a Docs consumer, or null to use the regular compiler inputs.</returns>
     internal string? GetDocsOverlayArgument(string project) => GetDocsOverlayArgument(PathPolicyFixtureFeed.GetPackageFamily(project));
+
+    /// <summary>Prepares the isolated Config packages alongside the solution build only for selected Config owners.</summary>
+    /// <param name="projects">Repository-relative project paths selected for this snapshot.</param>
+    /// <param name="cancellationToken">Cancels package preparation.</param>
+    /// <remarks>Call after inventory and before ordering restores. Scoped checks use the same provider on demand.</remarks>
+    internal async Task PrepareCompatibilityAsync(IEnumerable<string> projects, CancellationToken cancellationToken)
+    {
+        if (projects.FirstOrDefault(PathPolicyCompatibilityInputs.AppliesTo) is { } project)
+            await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task<PathPolicyCompatibilityInputs> GetCompatibilityInputsAsync(string project, CancellationToken cancellationToken) =>
+        _preparedCompatibilityInputs ??= compatibilityInputs?.Invoke(cancellationToken)
+            ?? throw new InvalidOperationException($"Config compiler capture requires verified compatibility package inputs for '{project}'.");
 
     /// <summary>Resolves the same fixture policy for compiler capture, preparing feeds only when needed.</summary>
     /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
@@ -964,14 +969,10 @@ internal sealed class PathPolicyProjectSettings(
         IReadOnlyList<string>? resolved = null;
         if (configFamily is not null)
         {
-            if (compatibilityInputs is null)
-                throw new InvalidOperationException($"Config compiler capture requires verified compatibility package inputs for '{project}'.");
-
-            _preparedCompatibilityInputs ??= compatibilityInputs(cancellationToken);
-            var inputs = await _preparedCompatibilityInputs.ConfigureAwait(false);
+            var inputs = await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
             resolved = inputs.GetRestoreArguments(project);
         }
-        else if (family is (PathPolicyFixturePackages.DocsCandidate or PathPolicyFixturePackages.DocsLikeC4Candidate) && overlay is null)
+        else if (RequiresDocsFeed(family))
         {
             var feed = await prepareDocsFeed(cancellationToken).ConfigureAwait(false);
             resolved = feed.GetRestoreArguments(project);
@@ -985,14 +986,45 @@ internal sealed class PathPolicyProjectSettings(
             : null;
 }
 
-/// <summary>A semantic model associated with one source path and the SDK compiler owner that compiled it.</summary>
+/// <summary>One selected source in a compiler context. A linked source has a separate context for each owner.</summary>
 /// <param name="Path">Repository-relative source path.</param>
 /// <param name="Owner">The compiler owner and configuration.</param>
 /// <param name="IsTest">Whether the owner is a test project.</param>
-/// <param name="Model">The source's semantic model in this compiler context.</param>
 /// <param name="ExpandedOwner">Whether the whole owner was selected for comparison.</param>
-internal readonly record struct PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model,
-    bool ExpandedOwner = false);
+internal abstract record PathPolicySourceContext(string Path, PathPolicyOwner Owner, bool IsTest, bool ExpandedOwner)
+{
+    /// <summary>Returns every occurrence, including an empty result for a verified clean source.</summary>
+    /// <param name="cancellationToken">Cancels any outstanding semantic analysis.</param>
+    internal abstract IReadOnlyList<PathPolicyVerifier.Occurrence> GetFindings(CancellationToken cancellationToken);
+}
+
+/// <summary>A bound source ready for semantic analysis in the compiler or the reconstructed compilation.</summary>
+/// <param name="Path">Repository-relative source path.</param>
+/// <param name="Owner">The compiler owner and configuration.</param>
+/// <param name="IsTest">Whether the owner is a test project.</param>
+/// <param name="Model">Roslyn model for this owner's syntax tree.</param>
+/// <param name="ExpandedOwner">Whether the whole owner was selected. Defaults to false.</param>
+internal sealed record BoundSourceContext(string Path, PathPolicyOwner Owner, bool IsTest, SemanticModel Model,
+    bool ExpandedOwner = false) : PathPolicySourceContext(Path, Owner, IsTest, ExpandedOwner)
+{
+    /// <inheritdoc />
+    internal override IReadOnlyList<PathPolicyVerifier.Occurrence> GetFindings(CancellationToken cancellationToken) =>
+        PathPolicyVerifier.AnalyzeSource(this, cancellationToken);
+}
+
+/// <summary>A source whose complete findings were verified against the SDK compiler response.</summary>
+/// <param name="Path">Repository-relative source path.</param>
+/// <param name="Owner">The compiler owner and configuration.</param>
+/// <param name="IsTest">Whether the owner is a test project.</param>
+/// <param name="Findings">Accepted compiler results. An empty list means analysis completed without findings.</param>
+/// <param name="ExpandedOwner">Whether the whole owner was selected.</param>
+internal sealed record AnalyzedSourceContext(string Path, PathPolicyOwner Owner, bool IsTest,
+    IReadOnlyList<PathPolicyVerifier.Occurrence> Findings, bool ExpandedOwner)
+    : PathPolicySourceContext(Path, Owner, IsTest, ExpandedOwner)
+{
+    /// <inheritdoc />
+    internal override IReadOnlyList<PathPolicyVerifier.Occurrence> GetFindings(CancellationToken cancellationToken) => Findings;
+}
 
 /// <summary>Identifies one compiler context independently of its diagnostic display.</summary>
 /// <param name="EntryPath">Repository-relative project or file-based entry point.</param>

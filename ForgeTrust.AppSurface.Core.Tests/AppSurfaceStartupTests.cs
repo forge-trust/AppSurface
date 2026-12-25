@@ -1,4 +1,5 @@
 using System.Reflection;
+using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -276,6 +277,7 @@ public class AppSurfaceStartupTests
 
         public void ConfigureHostBeforeServices(StartupContext context, IHostBuilder builder)
         {
+            builder.WithTestConfigurationDefaults();
         }
 
         public void ConfigureHostAfterServices(StartupContext context, IHostBuilder builder)
@@ -360,6 +362,7 @@ public class AppSurfaceStartupTests
 
         public void ConfigureHostBeforeServices(StartupContext context, IHostBuilder builder)
         {
+            builder.WithTestConfigurationDefaults();
         }
 
         public void ConfigureHostAfterServices(StartupContext context, IHostBuilder builder)
