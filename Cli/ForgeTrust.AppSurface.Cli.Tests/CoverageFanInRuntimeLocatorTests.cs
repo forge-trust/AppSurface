@@ -1,8 +1,11 @@
+extern alias DogfoodAssembly;
+
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
+using InstalledPackageProof = DogfoodAssembly::InstalledPackageProof;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -26,6 +29,26 @@ public sealed class CoverageFanInRuntimeLocatorTests
         using var deployedManifest = File.OpenRead(TestPathUtils.PathUnder(payload.RootDirectory, "runtime-manifest.json"));
         var digest = Convert.ToHexString(SHA256.HashData(deployedManifest)).ToLowerInvariant();
         Assert.Equal("sha256:" + digest, StrictReportGeneratorRuntimeLocator.GetPinnedManifestDigest());
+    }
+
+    [Fact]
+    public void InstalledPackageProofAcceptsTheDeployedRuntime()
+    {
+        InstalledPackageProof.RequireReportGeneratorPayload(AppContext.BaseDirectory);
+    }
+
+    [Theory]
+    [InlineData("runtime-manifest.json")]
+    [InlineData("ReportGenerator.dll")]
+    [InlineData("ReportGenerator.deps.json")]
+    [InlineData("ReportGenerator.runtimeconfig.json")]
+    public void InstalledPackageProofRejectsEachMissingStartupFile(string file)
+    {
+        using var temp = CopyPayloadToTemporaryDirectory();
+        InstalledPackageProof.RequireReportGeneratorPayload(temp.Path);
+        File.Delete(TestPathUtils.PathUnder(GetRuntimeDirectory(temp.Path), file));
+
+        Assert.Throws<InvalidDataException>(() => InstalledPackageProof.RequireReportGeneratorPayload(temp.Path));
     }
 
     [Fact]
