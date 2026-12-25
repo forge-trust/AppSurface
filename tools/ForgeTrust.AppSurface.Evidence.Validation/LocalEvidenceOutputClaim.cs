@@ -29,10 +29,12 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
     /// <param name="path">The requested output directory. Missing parent directories are created as needed.</param>
     /// <param name="beforeOpen">Optional race probe after exclusive publication, before reopening the final path.</param>
     /// <param name="beforeVerify">Optional race probe after acquiring both handles, before verifying their binding.</param>
+    /// <param name="beforePublish">Optional per-call observation of the pinned staging path before exclusive publication.</param>
     /// <returns>A claim that owns the directory handles without owning the output contents.</returns>
     /// <exception cref="ValidationUsageException">The final path already exists or another caller created it first.</exception>
     /// <exception cref="IOException">The parent or output cannot be safely acquired.</exception>
-    internal static LocalEvidenceOutputClaim Create(string path, Action? beforeOpen = null, Action? beforeVerify = null)
+    internal static LocalEvidenceOutputClaim Create(string path, Action? beforeOpen = null, Action? beforeVerify = null,
+        Action<string>? beforePublish = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -53,6 +55,7 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
             var identity = original.ArtifactDirectoryIdentity;
             try
             {
+                beforePublish?.Invoke(original.ArtifactDirectoryPath);
                 parent.PublishFreshOutputDirectory(stage, name, identity);
             }
             catch (IOException error)

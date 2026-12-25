@@ -96,11 +96,13 @@ internal sealed class LocalEvidenceLifecycle : IDisposable
     /// <param name="path">Absolute per-worktree control file path under a plain directory.</param>
     /// <param name="original">The invocation's writable file. On Windows it must allow delete sharing.</param>
     /// <param name="afterUnixVerification">Optional per-call race observation at the verified inactive path, before truncation.</param>
+    /// <param name="afterUnixMove">Optional per-call observation of the inactive path before checking which file moved.</param>
     /// <remarks>Call under the worktree lock after any marker content checks. Windows deletes by handle.
     /// Unix has no conditional unlink by file identity, so move to a fresh private name, check the move
     /// and empty only the retained file. Never unlink or reuse the inactive name, even after verification.</remarks>
     /// <exception cref="IOException">The control entry is missing, unsafe or no longer belongs to this run.</exception>
-    internal static void RetireControlFile(string path, FileStream original, Action<string>? afterUnixVerification = null)
+    internal static void RetireControlFile(string path, FileStream original, Action<string>? afterUnixVerification = null,
+        Action<string>? afterUnixMove = null)
     {
         var control = Path.GetDirectoryName(path)!;
         using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(control,
@@ -120,6 +122,7 @@ internal sealed class LocalEvidenceLifecycle : IDisposable
         try
         {
             parent.MoveArtifactEntry(name, retired, inactiveName, replaceFile: false, expectedSourceIdentity: identity);
+            afterUnixMove?.Invoke(inactivePath);
             using var moved = retired.OpenArtifactFile(inactiveName, createNew: false, requirePrivate: false);
             if (CoverageRunOutputLease.GetArtifactObjectIdentity(moved.SafeFileHandle) != identity)
                 throw new IOException("The control file changed during retirement.");

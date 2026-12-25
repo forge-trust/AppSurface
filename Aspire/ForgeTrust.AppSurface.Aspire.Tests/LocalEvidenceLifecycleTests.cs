@@ -233,6 +233,46 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
     }
 
     [Fact]
+    public void ControlFileRetirement_PreservesBothFilesOnUnixQuarantineIdentityMismatch()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        Directory.CreateDirectory(Control);
+        var pending = PathUnder(Control, "run.pending-cleanup");
+        var displaced = PathUnder(Control, "displaced");
+        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        marker.Write("original"u8);
+        marker.Flush();
+
+        var error = Assert.Throws<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker,
+            afterUnixMove: inactive =>
+            {
+                File.Move(inactive, displaced);
+                File.WriteAllText(inactive, "replacement");
+            }));
+
+        var replacement = Assert.Single(Directory.GetFiles(PathUnder(Control, "retired")));
+        Assert.Contains(replacement, error.Message, StringComparison.Ordinal);
+        Assert.Contains("changed during retirement", error.Message, StringComparison.Ordinal);
+        Assert.Equal("replacement", File.ReadAllText(replacement));
+        Assert.Equal("original", File.ReadAllText(displaced));
+    }
+
+    [Fact]
+    public void ControlFileRetirement_RefusesAMissingParentWithoutCreatingIt()
+    {
+        var pending = PathUnder(Control, "run.pending-cleanup");
+        var original = PathUnder(Git, "original");
+        using var marker = new FileStream(original, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        marker.Write("keep"u8);
+        marker.Flush();
+
+        Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
+        Assert.False(Directory.Exists(Control));
+        Assert.Equal("keep", File.ReadAllText(original));
+    }
+
+    [Fact]
     public void ControlFileRetirement_PreservesAReplacementAfterUnixQuarantineVerification()
     {
         if (OperatingSystem.IsWindows()) return;

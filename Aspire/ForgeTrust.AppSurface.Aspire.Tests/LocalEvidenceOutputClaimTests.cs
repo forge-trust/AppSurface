@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Security.Principal;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using static ForgeTrust.AppSurface.Testing.TestPathUtils;
 
@@ -184,6 +185,64 @@ public sealed class LocalEvidenceOutputClaimTests : IDisposable
             Assert.True(OperatingSystem.IsWindows());
             Directory.Move(output, moved);
         }
+    }
+
+    [Fact]
+    public void Create_PreservesAReplacementAtTheStagingPathWhenPublicationFails()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var output = PathUnder(_root, "output");
+        var moved = PathUnder(_root, "moved");
+        var replacement = string.Empty;
+        var error = Assert.ThrowsAny<IOException>(() => LocalEvidenceOutputClaim.Create(output, beforePublish: stage =>
+        {
+            Directory.Move(stage, moved);
+            Directory.CreateDirectory(stage);
+            replacement = PathUnder(stage, "foreign");
+            File.WriteAllText(replacement, "keep");
+        }));
+
+        Assert.Contains("source changed", error.Message, StringComparison.Ordinal);
+        Assert.False(Path.Exists(output));
+        Assert.Empty(Directory.GetFileSystemEntries(moved));
+        Assert.Equal("keep", File.ReadAllText(replacement));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Create_PreservesThePublicationWinnerAndRetiresOnlyEmptyStaging(bool populated)
+    {
+        var output = PathUnder(_root, "output");
+        var stage = string.Empty;
+        var winner = PathUnder(output, "winner");
+        Assert.Throws<ValidationUsageException>(() => LocalEvidenceOutputClaim.Create(output, beforePublish: path =>
+        {
+            stage = path;
+            Directory.CreateDirectory(output);
+            File.WriteAllText(winner, "other caller");
+            if (populated) File.WriteAllText(PathUnder(stage, "foreign"), "keep");
+        }));
+
+        Assert.Equal("other caller", File.ReadAllText(winner));
+        Assert.Equal(populated, Directory.Exists(stage));
+        if (populated) Assert.Equal("keep", File.ReadAllText(PathUnder(stage, "foreign")));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("nested/output")]
+    public void PublishFreshOutputDirectory_RejectsNonLeafNamesBeforeMovingTheStage(string name)
+    {
+        using var parent = CoverageRunOutputLease.AcquireArtifactDirectory(_root, createMissing: false, requirePrivate: false);
+        Assert.NotNull(parent);
+        using var stage = parent.CreateArtifactDirectory("stage", allowWindowsRenameSharing: true);
+        Assert.Throws<IOException>(() => parent.PublishFreshOutputDirectory("stage", name, stage.ArtifactDirectoryIdentity));
+        stage.VerifyArtifactBinding();
+        Assert.Empty(Directory.GetFileSystemEntries(stage.ArtifactDirectoryPath));
     }
 
     [Fact]
