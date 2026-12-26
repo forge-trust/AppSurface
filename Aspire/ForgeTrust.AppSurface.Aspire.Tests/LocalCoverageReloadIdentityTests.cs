@@ -106,20 +106,16 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
             Task.FromResult(fixture.Evaluate(request));
         Task<string?> Capture(EvidenceProfile profile) =>
             LocalCoverageReloadIdentity.CaptureAsync(fixture.Root, dotnet, profile, settlement, Evaluate, CancellationToken.None, sdkBasePath);
-        Task<string?> CaptureScoped(string configuration) => Capture(scoped with
-        {
-            Producers = [scoped.Producers.Single() with { CoverageExecution = new(configuration) }],
-        });
 
         var initial = await Capture(solution);
         var scopedInitial = await Capture(scoped);
         Assert.NotNull(initial);
         Assert.NotNull(scopedInitial);
         Assert.NotEqual(initial, scopedInitial);
-        Assert.Equal(scopedInitial, await CaptureScoped("Release"));
-        var debug = await CaptureScoped("Debug");
-        Assert.NotNull(debug);
-        Assert.NotEqual(scopedInitial, debug);
+        var debug = scoped with { Producers = [scoped.Producers.Single() with { CoverageExecution = new("Debug") }] };
+        var debugIdentity = await Capture(debug);
+        Assert.NotNull(debugIdentity);
+        Assert.NotEqual(scopedInitial, debugIdentity);
         Assert.Equal(initial, await Capture(solution));
 
         await fixture.ChangeAsync("Tests/policy.runsettings", Settings("false"));

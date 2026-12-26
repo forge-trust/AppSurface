@@ -44,7 +44,7 @@ public sealed class CoverageArtifactCallerTests
             CoverageTextWriters.Create(standardOutputWriter, standardErrorWriter),
             CancellationToken.None);
 
-        Assert.True(result.Outcome == EvidenceProducerOutcome.Passed, result.Diagnostic);
+        Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
         Assert.Contains("coverage/assertion@1", result.SatisfiedAssertionIds, StringComparer.Ordinal);
         var testCommand = Assert.Single(runner.Commands, command => command[0] == "test");
         Assert.Equal("Release", testCommand[Array.IndexOf(testCommand, "--configuration") + 1]);
