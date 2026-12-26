@@ -13,8 +13,8 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     private const string RequiredPackageProjectUrl = "https://appsurface.dev";
 
     // Keep fixture expectations independent of the production StableDocsDependencyContract.
-    private const string AngleSharpVersion = "1.11.3";
-    private const string AngleSharpCssVersion = "1.6.1";
+    private const string AngleSharpVersion = "1.11.4";
+    private const string AngleSharpCssVersion = "1.6.2";
     private const string HtmlSanitizerVersion = "11.0.103";
     private const string StableDocsDependencyElements = $"""
         <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />

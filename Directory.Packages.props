@@ -18,8 +18,8 @@
     <!-- Acornima is an intentional SemVer-stable NuGet pin for AppSurface Docs JavaScript API harvesting. -->
     <PackageVersion Include="Acornima" Version="1.9.6" />
     <!-- Stable Docs parser and sanitizer graph: exact pins enforced by StableDocsDependencyContract (ASPKG139). -->
-    <PackageVersion Include="AngleSharp" Version="[1.11.3]" />
-    <PackageVersion Include="AngleSharp.Css" Version="[1.6.1]" />
+    <PackageVersion Include="AngleSharp" Version="[1.11.4]" />
+    <PackageVersion Include="AngleSharp.Css" Version="[1.6.2]" />
     <PackageVersion Include="Autofac" Version="9.3.5" />
     <PackageVersion Include="Autofac.Extensions.DependencyInjection" Version="11.0.3" />
     <PackageVersion Include="CliFx" Version="3.0.1" />
