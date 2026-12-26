@@ -120,7 +120,7 @@ internal static partial class LinuxEmptyObservationExecution
                 workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
                     () => worker.Output, cleanupToken);
 #if EVIDENCE_PRIVATE_SLOT
-#if EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
             var slotSetup = server?.AllocationCheckpoint;
 #endif
             // Observe the retained objects only after the original joins, before custody can change them.

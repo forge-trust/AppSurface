@@ -1,4 +1,7 @@
-#if EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if EVIDENCE_PRIVATE_N04 && (EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09)
+#error The broker checkpoint cannot be combined with another checkpoint.
+#endif
 #if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
 #error Allocation checkpoints cannot be combined with slot collisions.
 #endif
@@ -7,6 +10,9 @@
 #endif
 
 using System.Runtime.InteropServices;
+#if EVIDENCE_PRIVATE_N04
+using ForgeTrust.AppSurface.Core;
+#endif
 using Microsoft.Win32.SafeHandles;
 using static ForgeTrust.AppSurface.Evidence.Contracts.EvidenceLinuxFileSystem;
 
@@ -14,7 +20,10 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
 internal sealed partial class LinuxRunWorkspace
 {
-#if EVIDENCE_PRIVATE_N07
+#if EVIDENCE_PRIVATE_N04
+    /// <summary>Broker continuity after the original READY exchange.</summary>
+    internal const string SlotCase = "N04";
+#elif EVIDENCE_PRIVATE_N07
     /// <summary>Parent substitution after descriptor sealing.</summary>
     internal const string SlotCase = "N07";
     private const string OriginalName = "output-original";
@@ -31,7 +40,44 @@ internal sealed partial class LinuxRunWorkspace
     private LinuxProtectedMetadata _checkpointDirectory;
 #endif
 
-    /// <summary>Retains the original named objects before READY delivery or before the sole SIGINT.</summary>
+#if EVIDENCE_PRIVATE_N04
+    /// <summary>Waits for the isolated N04 observer to finish opening its one test endpoint.</summary>
+    /// <remarks>Called after READY with the authenticated socket path. The original socket stays
+    /// in place. Only the observer's final group permissions signal readiness. The worker still
+    /// checks the connected process against the original broker before writing anything.</remarks>
+    internal static async Task<string> WaitForTestPeerAsync(string control, uint workerGid, CancellationToken token)
+    {
+        var parent = Path.GetDirectoryName(control) ?? throw LinuxWorkspaceLayout.Invalid();
+        var path = PathUtils.PathUnder(parent, "n04.sock");
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (TestPeerReady(path, workerGid)) return path;
+            await Task.Delay(10, token).ConfigureAwait(false);
+        }
+    }
+
+    private static bool TestPeerReady(string path, uint workerGid)
+    {
+        const int atFdcwd = -100;
+        const ulong noLinks = 0x02 | 0x04;
+        const ushort initialSocketMode = 0xc000 | 0x1c0; // Socket with mode 0700 before the observer listens.
+        try
+        {
+            using var handle = OpenAt2(atFdcwd, path, PathFlags, 0, noLinks);
+            var peer = LinuxProtectedMetadata.From(StatFd(handle));
+            if (peer.Mode == initialSocketMode && peer.Uid == 0) return false;
+            LinuxControlListenerPolicy.RequireSealed(peer, workerGid);
+            return true;
+        }
+        catch (IOException error) when (error.InnerException is System.ComponentModel.Win32Exception { NativeErrorCode: 2 })
+        {
+            return false; // The observer has not created the socket yet.
+        }
+    }
+#endif
+
+    /// <summary>Retains the original named objects at the selected READY or allocation boundary.</summary>
     /// <remarks>The caller owns the authenticated READY handler. The worker cannot proceed past
     /// the chosen allocation boundary until this operation completes.</remarks>
     internal byte[] CaptureAllocationCheckpoint(LinuxOwnerActivation owner, LinuxRunAccounts accounts,
@@ -103,7 +149,7 @@ internal sealed partial class LinuxRunWorkspace
 #endif
         Check(token, InspectionPurpose.Control);
         return LinuxSlotNegativeObservation.EncodeCheckpoint(SlotCase, phase, _layout.AccountData, original,
-#if EVIDENCE_PRIVATE_N08
+#if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N08
             null, signal);
 #else
             _checkpointDirectory, signal);

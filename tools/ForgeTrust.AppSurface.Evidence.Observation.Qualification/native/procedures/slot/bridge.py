@@ -21,6 +21,7 @@ C1 = HERE.parents[1]
 CASES = ("N01", "N02", "N03")
 CASE_SETS = {
     "None": CASES,
+    "N04": ("N04",),
     "N05": ("N05",),
     "N06": ("N06",),
     "N07": ("N07",),

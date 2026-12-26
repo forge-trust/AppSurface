@@ -35,7 +35,7 @@ internal sealed class LinuxEmptyObservationControlServer
     private int _localOwnersClosed;
 #if EVIDENCE_PRIVATE_SLOT
     private string? _negativeReadyDescriptorSha256;
-#if EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
     /// <summary>Gets the original workspace observation only after the selected operation completed.</summary>
     internal byte[]? AllocationCheckpoint { get; private set; }
     /// <summary>Gets the successful pidfd signal number, or zero when the case sent no signal.</summary>
@@ -385,9 +385,8 @@ internal sealed class LinuxEmptyObservationControlServer
                         response = _worker.CreateReadyData(io.Token).ReadyBytes;
 #if EVIDENCE_PRIVATE_SLOT
                         readyDescriptorSha256 = _workspace.DescriptorSha256 ?? throw Rejected();
-#if EVIDENCE_PRIVATE_N07
-                        // Substitute only after sealing READY against the original parent, before the
-                        // authenticated worker can read that response and begin its allocation.
+#if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07
+                        // Retain the empty parent before READY delivery. Only N07 changes it.
                         AllocationCheckpoint = _workspace.CaptureAllocationCheckpoint(_owner, _accounts, io.Token);
 #endif
 #endif
