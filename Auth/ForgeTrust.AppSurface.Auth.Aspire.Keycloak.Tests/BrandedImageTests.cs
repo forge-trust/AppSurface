@@ -1,8 +1,11 @@
+using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakOwnership;
+using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests.BrandedFixture;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests;
 
@@ -46,7 +49,25 @@ public sealed class BrandedImageTests
     [InlineData("changed-check")]
     [InlineData("baseline")]
     [InlineData("missing-origin")]
-    [InlineData("wrong-origin")]
+    [InlineData("runtime-config")]
+    [InlineData("wrong-expected-config")]
+    [InlineData("runtime-handoff")]
+    [InlineData("runtime-platform")]
+    [InlineData("missing-baseline-check")]
+    [InlineData("stale-baseline-check")]
+    [InlineData("stale-pin")]
+    [InlineData("duplicate-check")]
+    [InlineData("extra-bin")]
+    [InlineData("extra-metadata")]
+    [InlineData("unrelated-theme")]
+    [InlineData("missing-template")]
+    [InlineData("extra-jar")]
+    [InlineData("alias-original")]
+    [InlineData("alias-pristine")]
+    [InlineData("alias-derived")]
+    [InlineData("derived-url")]
+    [InlineData("missing-binding")]
+    [InlineData("changed-coordinate")]
     [InlineData("secret")]
     [InlineData("http")]
     [InlineData("fragment")]
@@ -60,7 +81,184 @@ public sealed class BrandedImageTests
     }
 
     [Theory]
+    [InlineData("null-review")]
+    [InlineData("null-image")]
+    [InlineData("null-profile")]
+    [InlineData("null-plan")]
+    [InlineData("null-evidence")]
+    [InlineData("null-repair")]
+    public void IncompleteHandoffPreservesThePreviouslyApprovedImage(string fault)
+    {
+        var execution = new AppSurfaceKeycloakSupervisedOptions();
+        var approved = Orchard.Bind(execution: execution);
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => Harbor.Bind(fault, execution: execution));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        Assert.Same(approved, execution.BrandedImage);
+        Assert.Equal(Orchard.Reference.Value, execution.KeycloakImage);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("/bin/sh")]
+    [InlineData("/opt/keycloak/bin/kc.sh")]
+    [InlineData("/opt/keycloak/bin/../harbor-entrypoint.sh")]
+    [InlineData("/opt/keycloak/bin/harbor-entrypoint.sh -c sensitive")]
+    [InlineData("/opt/keycloak/bin/harbor-entrypoint.sh\n")]
+    [InlineData("/opt/keycloak/bin/other-entrypoint.sh")]
+    public void RejectsUnregisteredOrUnsafeWrapperPaths(string? wrapper) =>
+        RejectApproval(Harbor.Profile with { EntrypointPath = wrapper! });
+
+    [Theory]
+    [InlineData("KC")]
+    [InlineData("KCRAW")]
+    [InlineData("JAVA")]
+    [InlineData("JDK")]
+    [InlineData("OTEL")]
+    [InlineData("QUARKUS")]
+    [InlineData("HARBOR=secret")]
+    [InlineData("HARBOR_OTHER")]
+    [InlineData("harbor")]
+    [InlineData("HARBOR\n")]
+    [InlineData("1NAME")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void RejectsArbitraryOrReservedSettingNames(string? prefix) =>
+        RejectApproval(Harbor.Profile with { SettingPrefix = prefix! });
+
+    [Theory]
+    [InlineData("https://legal.harbor.example:443")]
+    [InlineData("https://legal.harbor.example/")]
+    [InlineData("https://legal.harbor.example.")]
+    [InlineData("https://legal.harbor.example\n")]
+    [InlineData("https://legal.harbor.example?")]
+    [InlineData("https://legal.harbor.example/#")]
+    [InlineData("https://LEGAL.harbor.example")]
+    [InlineData("https://user:sensitive@legal.harbor.example")]
+    [InlineData("https://*.harbor.example")]
+    [InlineData("https://127.0.0.1")]
+    [InlineData("https://[::1]")]
+    [InlineData("https://harbor.localhost")]
+    [InlineData(null)]
+    public void RejectsNoncanonicalPublicOrigins(string? origin)
+    {
+        RejectApproval(Harbor.Profile with { LegalOrigin = origin! });
+        RejectApproval(Harbor.Profile with { SupportOrigin = origin! });
+    }
+
+    [Fact]
+    public void RejectsSwappedProfilesAndUnsupportedTemplateDestinations()
+    {
+        RejectApproval(Orchard.Profile);
+        RejectApproval(Harbor.Profile with { ThemeName = null! });
+        RejectApproval(Harbor.Profile with { ThemeName = "../harbor" });
+        RejectApproval(Harbor.Profile with { ThemeName = "orchard" });
+        RejectApproval(Harbor.Profile with { TemplatePath = "login/footer.ftl" });
+        RejectApproval(Harbor.Profile with { TemplatePath = "login/other.ftl" });
+        RejectApproval(Harbor.Profile with { EntrypointSha256 = Orchard.Profile.EntrypointSha256 });
+    }
+
+    private static void RejectApproval(AppSurfaceKeycloakBrandedProfile profile)
+    {
+        var execution = new AppSurfaceKeycloakSupervisedOptions();
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => Harbor.Bind(execution: execution, approval: profile));
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        Assert.DoesNotContain("sensitive", error.ToString());
+        Assert.Null(execution.BrandedImage);
+        Assert.Equal(AppSurfaceKeycloakSupervisedOptions.QualifiedKeycloakImage, execution.KeycloakImage);
+    }
+
+    [Fact]
+    public async Task HarborUsesThePublicRepairAndLoginRegistrationThroughStoppedInventory()
+    {
+        using var temp = new TempDirectory();
+        var source = WriteApi("1.62.0", "internal/ConfigUtil.class", "internal/InstrumentationUtil.class");
+        var pristine = WriteApi("1.67.0", "trace/propagation/W3CTraceContextPropagator.class");
+        var output = TestPathUtils.PathUnder(temp.Path, "repaired.jar");
+        var repair = await OpenTelemetryApiRepair.CreateAsync(source, pristine, output);
+        var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
+        Harbor.Configure(options, repair: repair);
+        var snapshot = options.CreateRegistrationSnapshot();
+        Assert.Equal("harbor", snapshot.Theme!.Manifest.ThemeName);
+        Assert.Equal(Harbor.Reference.Value, snapshot.Options.SupervisedExecution!.KeycloakImage);
+        var image = snapshot.Options.SupervisedExecution.BrandedImage!;
+        Assert.Equal(Harbor.Manifest, image.ManifestDigest);
+        Assert.Equal(3, image.Environment.Count);
+        Assert.Equal("https://legal.harbor.example/privacy/", image.Environment["HARBOR_PRIVACY_URL"]);
+        Assert.Equal("https://legal.harbor.example/terms/", image.Environment["HARBOR_TERMS_URL"]);
+        Assert.Equal("https://desk.harbor.example/support/", image.Environment["HARBOR_SUPPORT_URL"]);
+
+        var intent = BrandedServer(image);
+        var profile = new SupervisedKeycloakContainerProfile(intent);
+        var json = InspectServer(intent, image);
+        Assert.Contains("/opt/keycloak/bin/harbor-entrypoint.sh", json);
+        var observed = SupervisedDockerInspectDecoder.ContainerInventory(json, intent.Name, "id", "owner");
+        observed.State.RequireStoppedState();
+        Assert.True(profile.Matches(observed.Profile));
+        Assert.False(profile.Matches(observed.Profile with { BrandedLaunchDigest = Orchard.Bind().ExpectedLaunchDigest }));
+        Assert.Throws<InvalidOperationException>(() => profile.CreateArguments("owner", false, [], image.Environment));
+        Assert.Throws<InvalidOperationException>(() => profile.CreateArguments("owner", false, [], Orchard.Bind().Environment, image));
+
+        (string Path, string Sha256) WriteApi(string version, params string[] classes)
+        {
+            var path = TestPathUtils.PathUnder(temp.Path, version + ".jar");
+            using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
+            {
+                using (var manifest = archive.CreateEntry("META-INF/MANIFEST.MF").Open())
+                    manifest.Write(Encoding.UTF8.GetBytes($"Manifest-Version: 1.0\r\nImplementation-Version: {version}\r\n\r\n"));
+                foreach (var name in classes)
+                {
+                    using var entry = archive.CreateEntry("io/opentelemetry/api/" + name).Open();
+                    entry.Write(Encoding.UTF8.GetBytes(name));
+                }
+            }
+            return (path, Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))));
+        }
+    }
+
+    [Theory]
+    [InlineData("stale-checksums")]
+    [InlineData("modified-catalog")]
+    [InlineData("unreviewed-json")]
+    [InlineData("stock")]
+    public void OnlyTheReviewedBrandedCatalogAndMatchingChecksumsAreEligible(string fault)
+    {
+        using var temp = new TempDirectory();
+        var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
+        Harbor.Configure(options);
+        var login = options.LoginTheme!;
+        var manifest = options.CreateRegistrationSnapshot().Theme!.Manifest;
+        Assert.Contains(manifest.Files, file => file.RelativePath == "login/resources/img/assets.json");
+        if (fault == "stale-checksums")
+            Harbor.Bind(fault, execution: options.SupervisedExecution);
+        else if (fault == "stock")
+            options.SupervisedExecution = new() { KeycloakImage = Harbor.Reference.Value };
+        else
+        {
+            CopyTheme(manifest, login, temp.Path);
+            var name = fault == "modified-catalog" ? "assets.json" : "extra.json";
+            File.WriteAllText(TestPathUtils.PathUnder(temp.Path, "login", "resources", "img", name), "{}");
+        }
+
+        var error = Assert.Throws<AppSurfaceKeycloakException>(options.Validate);
+        Assert.Equal(fault is "stock" or "unreviewed-json"
+            ? AppSurfaceKeycloakDiagnosticCodes.ThemeSourceInvalid
+            : AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+    }
+
+    private static void CopyTheme(AppSurfaceKeycloakThemeManifest manifest, AppSurfaceKeycloakThemeOptions login, string destination)
+    {
+        foreach (var entry in manifest.Files)
+        {
+            var path = TestPathUtils.PathUnder(destination, entry.RelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.Copy(TestPathUtils.PathUnder(login.SourceDirectory, entry.RelativePath), path);
+        }
+        login.SourceDirectory = destination;
+    }
+
+    [Theory]
     [InlineData("theme")]
+    [InlineData("renamed")]
     [InlineData("repository")]
     [InlineData("stale-baseline")]
     [InlineData("changed-file")]
@@ -73,6 +271,7 @@ public sealed class BrandedImageTests
         options.Validate();
         var login = options.LoginTheme!;
         if (fault == "theme") options.LoginTheme = null;
+        if (fault == "renamed") login.Name = "harbor";
         if (fault == "repository")
         {
             var other = AppSurfaceKeycloakImageReference.Parse("registry.example/other:26.8.2@" + Orchard.Manifest);
@@ -87,18 +286,38 @@ public sealed class BrandedImageTests
         }
         if (fault is "changed-file" or "extra-file")
         {
-            foreach (var entry in AppSurfaceKeycloakThemeManifest.Create(login.Name, login.SourceDirectory).Files)
-            {
-                var path = TestPathUtils.PathUnder(temp.Path, entry.RelativePath);
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.Copy(TestPathUtils.PathUnder(login.SourceDirectory, entry.RelativePath), path);
-            }
-            login.SourceDirectory = temp.Path;
+            CopyTheme(AppSurfaceKeycloakThemeManifest.Create(login.Name, login.SourceDirectory), login, temp.Path);
             File.WriteAllText(TestPathUtils.PathUnder(temp.Path, "login",
                 fault == "changed-file" ? "footer.ftl" : "extra.css"), "drift");
         }
         var error = Assert.Throws<AppSurfaceKeycloakException>(options.Validate);
         if (fault == "theme") Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidOptions, error.Code);
+    }
+
+    [Fact]
+    public void BrandedThemeRequiresExactlyTheReviewedBaselineMember()
+    {
+        var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
+        Orchard.Configure(options);
+        var login = options.LoginTheme!;
+        var image = options.SupervisedExecution.BrandedImage!;
+        var manifest = AppSurfaceKeycloakThemeManifest.Create(login.Name, login.SourceDirectory);
+        var baseline = AppSurfaceKeycloakThemeManifest.CreateTemplateBaseline(login.Name, login.TemplateBaselineDirectory!);
+        var member = Assert.Single(baseline.Files);
+        image.ValidateTheme(Orchard.Reference, manifest, baseline);
+
+        var renamed = member with { RelativePath = Harbor.Profile.TemplatePath };
+        Reject(null);
+        Reject(baseline with { Files = null! });
+        Reject(baseline with { Files = [] });
+        Reject(baseline with { Files = [member, renamed] });
+        Reject(baseline with { Files = [renamed] });
+
+        void Reject(AppSurfaceKeycloakThemeManifest? candidate)
+        {
+            var error = Assert.Throws<AppSurfaceKeycloakException>(() => image.ValidateTheme(Orchard.Reference, manifest, candidate));
+            Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        }
     }
 
     [Fact]
@@ -138,7 +357,7 @@ public sealed class BrandedImageTests
         fresh.VerifyVolume("daemon", null);
         fresh.VerifyVolumeRoot(identity);
         RejectVolume(() => fresh.VerifyVolume("daemon", volume));
-        var approved = Orchard.Bind(existing: new("daemon", identity));
+        var approved = Orchard.Bind(existing: ReviewVolume("daemon", identity));
         approved.VerifyVolume("daemon", volume);
         approved.VerifyVolumeRoot(identity);
         RejectVolume(() => approved.VerifyVolume("other", volume));
@@ -157,16 +376,14 @@ public sealed class BrandedImageTests
     {
         var identity = new VolumeIdentity("fixture", "created", "/sensitive", new(1, 2, 3, 4, 5));
         var volume = new SupervisedVolume(identity.Name, "local", "local", identity.CreatedAt, identity.Mountpoint);
-        var missing = Orchard.Bind(existing: new("daemon", null!));
-        RejectVolume(() => missing.VerifyVolume("daemon", volume));
-        RejectVolume(() => missing.VerifyVolumeRoot(null));
-        var unnamed = Orchard.Bind(existing: new("daemon", identity with { Name = null! }));
+        var review = ReviewVolume("daemon", identity);
+        var unnamed = Orchard.Bind(existing: review with { Name = null! });
         RejectVolume(() => unnamed.VerifyVolume("daemon", null));
         RejectVolume(() => unnamed.VerifyVolume("daemon", volume with { Name = null! }));
-        var noRoot = identity with { Root = null! };
-        var incomplete = Orchard.Bind(existing: new("daemon", noRoot));
-        RejectVolume(() => incomplete.VerifyVolume("daemon", volume));
-        RejectVolume(() => incomplete.VerifyVolumeRoot(noRoot));
+        foreach (var incomplete in new[] { review with { Inode = 0 }, review with { BirthSeconds = 0 },
+            review with { BirthNanoseconds = 1_000_000_000 } })
+            RejectVolume(() => Orchard.Bind(existing: incomplete).VerifyVolume("daemon", volume));
+        RejectVolume(() => Orchard.Bind(existing: review).VerifyVolumeRoot(identity with { Root = null! }));
     }
 
     [Theory]
@@ -179,7 +396,7 @@ public sealed class BrandedImageTests
     public void MatchingInvalidVolumeFieldsCannotAuthorizeReuse(string daemon, string name, string created, string? mount)
     {
         var identity = new VolumeIdentity(name, created, mount!, new(1, 2, 3, 4, 5));
-        var image = Orchard.Bind(existing: new(daemon, identity));
+        var image = Orchard.Bind(existing: ReviewVolume(daemon, identity));
         RejectVolume(() => image.VerifyVolume(daemon, new(name, "local", "local", created, mount!)));
     }
 
@@ -233,6 +450,46 @@ public sealed class BrandedImageTests
         Assert.Throws<JsonException>(() => SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner"));
     }
 
+    [Fact]
+    public void ApprovedLaunchDigestCannotAuthorizeAWorkerOrAnotherServerImage()
+    {
+        var image = Harbor.Bind();
+        var server = BrandedServer(image);
+        Reject(server with { Role = WorkerRole, Server = false, HistoricalServerUser = false });
+        Reject(server with { Image = Orchard.Manifest, ImageId = Orchard.Manifest });
+
+        void Reject(OwnedContainer intent)
+        {
+            var profile = new SupervisedKeycloakContainerProfile(intent);
+            Assert.Throws<InvalidOperationException>(() => profile.CreateArguments("owner", false, [], image.Environment, image));
+        }
+    }
+
+    [Fact]
+    public void PublicLinksCannotProveALaunchWithoutAWrapper()
+    {
+        var image = Harbor.Bind();
+        var settings = image.Environment.Select(pair => pair.Key + "=" + pair.Value).ToArray();
+        Assert.Equal(image.ExpectedLaunchDigest, SupervisedKeycloakBrandedImage.LaunchDigest([image.Entrypoint], settings));
+        Assert.Null(SupervisedKeycloakBrandedImage.LaunchDigest(null!, settings));
+        Assert.Null(SupervisedKeycloakBrandedImage.LaunchDigest([null], settings));
+    }
+
+    [Fact]
+    public void RecoveryIgnoresUnrelatedImageDefaultsButRejectsAmbiguousPublicLinks()
+    {
+        var orchard = Orchard.Bind();
+        var harbor = Harbor.Bind();
+        foreach (var image in new[] { orchard, harbor })
+        {
+            var settings = image.Environment.Select(pair => pair.Key + "=" + pair.Value).Reverse();
+            Assert.Equal(image.ExpectedLaunchDigest, SupervisedKeycloakBrandedImage.LaunchDigest(
+                [image.Entrypoint], ["DOCS_SUPPORT_URL=https://docs.example/", .. settings, "KC_TERMS_URL=unused"]));
+        }
+        var ambiguous = orchard.Environment.Concat(harbor.Environment).Select(pair => pair.Key + "=" + pair.Value);
+        Assert.Null(SupervisedKeycloakBrandedImage.LaunchDigest([orchard.Entrypoint], ambiguous));
+    }
+
     [Theory]
     [InlineData("wrapper")]
     [InlineData("extra-argument")]
@@ -243,6 +500,9 @@ public sealed class BrandedImageTests
     [InlineData("null")]
     [InlineData("image")]
     [InlineData("observed-image")]
+    [InlineData("other-wrapper")]
+    [InlineData("wrong-origin")]
+    [InlineData("mixed-prefix")]
     [InlineData("missing-proof")]
     [InlineData("valid")]
     public void RecoveryUsesTheSameWrapperSettingsAndImageProof(string change)
@@ -260,6 +520,9 @@ public sealed class BrandedImageTests
         switch (change)
         {
             case "wrapper": entrypoint[0] = "/opt/keycloak/bin/kc.sh"; break;
+            case "wrong-origin": termsEntry.ReplaceWith("APPSURFACE_TERMS_URL=https://other.example/terms/"); break;
+            case "mixed-prefix": termsEntry.ReplaceWith("HARBOR_TERMS_URL=https://orchard.example/terms/"); break;
+            case "other-wrapper": entrypoint[0] = Harbor.Profile.EntrypointPath; break;
             case "extra-argument": entrypoint.Add("start-dev"); break;
             case "missing": environment.Remove(termsEntry); break;
             case "duplicate": environment.Add(terms); break;
@@ -279,7 +542,7 @@ public sealed class BrandedImageTests
 
         // Malformed launch settings must fail inventory decoding even when the server has stopped.
         var json = snapshot.ToJsonString();
-        if (change is "wrapper" or "extra-argument" or "missing" or "duplicate" or "malformed" or "null")
+        if (change is "wrapper" or "extra-argument" or "missing" or "duplicate" or "malformed" or "null" or "mixed-prefix")
         {
             SupervisedDockerInspectDecoder.ContainerState(json, "orchard", "id", "owner").RequireStoppedState();
             Assert.Throws<JsonException>(() => SupervisedDockerInspectDecoder.ContainerInventory(json, "orchard", "id", "owner"));
@@ -301,138 +564,12 @@ public sealed class BrandedImageTests
         };
 
     private static OwnedContainer BrandedServer(SupervisedKeycloakBrandedImage image) =>
-        new(ServerRole, "orchard", "id", Orchard.Manifest, Orchard.Manifest, "anchor", false, true, [], [])
+        new(ServerRole, "orchard", "id", image.ManifestDigest, image.ManifestDigest, "anchor", false, true, [], [])
         { HistoricalServerUser = true, BrandedLaunchDigest = image.ExpectedLaunchDigest };
 
     private static string InspectServer(OwnedContainer intent, SupervisedKeycloakBrandedImage image)
     {
-        var args = new SupervisedKeycloakContainerProfile(intent).CreateArguments("owner", false, ["start-dev"], image.Environment);
-        return SyntheticDockerCreateProjection.FromArguments("id", Orchard.Manifest, args).InspectJson("exited", 0, 0);
+        var args = new SupervisedKeycloakContainerProfile(intent).CreateArguments("owner", false, ["start-dev"], image.Environment, image);
+        return SyntheticDockerCreateProjection.FromArguments("id", image.ManifestDigest, args).InspectJson("exited", 0, 0);
     }
-}
-
-/// <summary>Test-only handoff with real fixture file hashes and explicitly synthetic plan and image identities.</summary>
-internal static class Orchard
-{
-    internal const string Manifest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    private const string Platform = "linux/arm64";
-    private const string Wrapper = "/opt/keycloak/bin/appsurface-entrypoint.sh";
-    internal static readonly AppSurfaceKeycloakImageReference Reference =
-        AppSurfaceKeycloakImageReference.Parse("registry.example/orchard:26.8.2@" + Manifest);
-    private static readonly string Root = TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
-        "tests", "keycloak-identity-feasibility", "branded-image");
-    internal static readonly string Theme = TestPathUtils.PathUnder(Root, "theme");
-
-    internal static void Configure(AppSurfaceKeycloakOptions options, SupervisedKeycloakVolumeReview? existing = null)
-    {
-        options.SupervisedExecution!.KeycloakImage = Reference.Value;
-        options.SupervisedExecution.BrandedImage = Bind(existing: existing);
-        options.LoginTheme = new("orchard", Theme, Reference)
-        {
-            Platform = Platform,
-            TemplateBaselineDirectory = TestPathUtils.PathUnder(Root, "baseline")
-        };
-    }
-
-    internal static SupervisedKeycloakBrandedImage Bind(string? fault = null, SupervisedKeycloakVolumeReview? existing = null)
-    {
-        var planDigest = new string('a', 64);
-        var other = new string('c', 64);
-        var review = new SupervisedKeycloakImageReview(fault == "approval" ? other : planDigest, Reference,
-            fault switch
-            {
-                "secret" => "https://sensitive@orchard.example",
-                "wrong-origin" => "https://other.example",
-                "http" => "http://orchard.example",
-                "query" => "https://orchard.example/?sensitive",
-                "fragment" => "https://orchard.example#sensitive",
-                "path" => "https://orchard.example/extra",
-                _ => "https://orchard.example"
-            }, fault == "missing-origin" ? "" : "https://help.orchard.example", existing);
-        var source = new KeycloakImageIdentity(fault == "source" ? Manifest :
-            "sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3", Manifest, Platform);
-        var runtime = new OciIdentity("docker.io/library/amazoncorretto:21-alpine", fault == "runtime" ? Manifest :
-            "sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7")
-        { Id = "runtime", Platform = Platform };
-        var profile = RuntimeProfile.Create("runtime", "1", fault == "runtime-template" ? "other" : "corretto-alpine", ["keycloak-26.8.2"]) with
-        {
-            RuntimeOciIdentities = fault == "extra-runtime" ? [runtime, runtime] : [runtime]
-        };
-        var inputs = AppSurfaceKeycloakThemeManifest.Create("orchard", Theme).Files.Select(file =>
-            new KeycloakThemeInput(file.RelativePath, file.Sha256, null, null)
-            { DestinationPath = "/opt/keycloak/themes/orchard/" + file.RelativePath }).ToList();
-        if (fault != "missing-wrapper")
-            inputs.Add(new("wrapper", fault == "changed-wrapper" ? other : Hash("entrypoint.sh"), null, null) { DestinationPath = Wrapper });
-        if (fault == "missing-path") inputs[0] = inputs[0] with { DestinationPath = null };
-        var repair = new OpenTelemetryApiRepair(new string('1', 64), new string('2', 64), new string('3', 64));
-        var operations = Java(fault, repair).ToList();
-        if (fault != "missing-runtime") operations.Add(new KeycloakOperation.RuntimeProfileOperation(profile));
-        if (fault == "extra-profile") operations.Add(new KeycloakOperation.RuntimeProfileOperation(profile));
-        var recipe = KeycloakSecurityRecipe.Create(1, source, [], operations,
-            KeycloakRecipeMode.Security, inputs, ["derived"]) with
-        {
-            MaterialReferences = [
-                new("pristine", "https://example.org/api.jar", fault == "pristine-api" ? other : repair.PristineSha256, 8192),
-                new("derived", "", fault == "unbound-derived" ? other : repair.DerivedSha256, 8192)
-                    { CapturedHostInput = fault != "remote-derived" }
-            ],
-            KeycloakVersion = fault == "version" ? "26.7.2" : "26.8.2",
-            EntrypointPath = fault == "wrapper" ? "/bin/sh" : Wrapper,
-            TemplateBaseline = new("/opt/keycloak/themes.jar", other,
-                fault == "baseline" ? "theme/base/login/login.ftl" : "theme/base/login/footer.ftl",
-                Hash("baseline/login/footer.ftl"), "baseline")
-        };
-        var snapshot = new SnapshotHandle(Root, planDigest, [], new string('d', 64), new string('e', 64));
-        using var plan = new CapturedKeycloakPlan(snapshot, recipe,
-            KeycloakMaterialTrustPolicy.Create("fixture", "fixture", [], [], [], [], [], [], [], []));
-        var image = new KeycloakInspectionImage(fault == "image" ? "sha256:" + other : Manifest, "sha256:" + other,
-            fault == "platform" ? "linux/amd64" : Platform, [Manifest]);
-        var checks = inputs.Where(input => input.DestinationPath is not null && (fault != "missing-check" || input.Id != "wrapper")).Select(input =>
-            new KeycloakObservedCheck("file:" + input.DestinationPath!.TrimStart('/'), "sha256:" + input.Sha256,
-                "sha256:" + (fault == "changed-check" ? other : input.Sha256))).ToList();
-        foreach (var jar in operations.OfType<KeycloakOperation.ArtifactReplacementGroupOperation>()
-            .SelectMany(operation => operation.Group.Replacements).Select(item => item.Replacement)
-            .Where(jar => fault != "missing-observation" || jar.Sha256 != repair.DerivedSha256))
-        {
-            checks.Add(new("file:" + jar.Destination.TrimStart('/'), "sha256:" + jar.Sha256, "sha256:" + jar.Sha256));
-        }
-        var evidence = new VerifiedKeycloakImageEvidence(fault == "plan" ? other : planDigest, image,
-            fault == "theme-only" ? KeycloakRecipeMode.ThemeOnly : KeycloakRecipeMode.Security, checks, plan);
-        return SupervisedKeycloakBrandedImage.Bind(review, plan, evidence, repair);
-    }
-
-    private static IEnumerable<KeycloakOperation> Java(string? fault, OpenTelemetryApiRepair repair)
-    {
-        ArtifactReplacement Jar(string group, string artifact, string from, string to, char digest)
-        {
-            var path = $"/opt/keycloak/lib/lib/main/{group}.{artifact}-{from}.jar";
-            var api = artifact == "opentelemetry-api";
-            if (artifact == "mariadb-java-client" && fault == "changed-mariadb-path") path += ".old";
-            return new(new(new(group, artifact, from, null, "jar"),
-                    api && fault != "original-api" ? repair.OriginalSha256 : new string('a', 64), "", path),
-                new(new(group, artifact, to, null, "jar"),
-                    api && fault != "derived-api" ? repair.DerivedSha256 : new string(digest, 64), "", path));
-        }
-
-        static KeycloakOperation Group(string name, params ArtifactReplacement[] jars) =>
-            new KeycloakOperation.ArtifactReplacementGroupOperation(
-                ArtifactReplacementGroup.Create(name, jars, jars.Select(jar => jar.Replacement.Coordinate)));
-        var guava = Jar("com.google.guava", "guava", "33.6.0-jre", "33.7.2-jre", '4');
-        var api = Jar("io.opentelemetry", "opentelemetry-api", "1.62.0", "1.67.0", '6');
-        var common = Jar("io.opentelemetry", fault == "missing-common" ? "other" : "opentelemetry-common", "1.62.0", "1.67.0", '7');
-        var context = Jar("io.opentelemetry", "opentelemetry-context", "1.62.0", fault == "old-context" ? "1.63.0" : "1.67.0", '8');
-        // Keep every coordinate and observation valid while breaking only the reviewed replacement group.
-        if (fault == "split-common") (common, guava) = (guava, common);
-        if (fault == "split-context") (context, guava) = (guava, context);
-        if (fault is not ("missing-guava" or "extra-otel-member"))
-            yield return Group("guava", guava);
-        yield return Group("mariadb", Jar("org.mariadb.jdbc", "mariadb-java-client", "3.5.10", "3.5.11", '5'));
-        if (fault != "missing-group")
-            yield return fault == "extra-otel-member"
-                ? Group("otel", api, common, context, guava)
-                : Group("otel", api, common, context);
-    }
-
-    private static string Hash(string path) =>
-        Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(TestPathUtils.PathUnder(Root, path))));
 }

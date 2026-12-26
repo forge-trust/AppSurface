@@ -208,10 +208,10 @@ public static partial class KeycloakSecurity
         => await ResolveLocalImageCoreAsync(hostImageReference, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
-    /// Resolve a local image for a captured experimental runtime. Only the live plan can supply
+    /// Resolve a local image for a captured runtime. Only the live plan can supply
     /// the verified ARM64 Corretto prefix. The caller must still inspect the resolved image.
     /// </summary>
-    internal static Task<KeycloakInspectionImage> ResolveLocalImageAsync(CapturedKeycloakPlan plan,
+    public static Task<KeycloakInspectionImage> ResolveLocalImageAsync(CapturedKeycloakPlan plan,
         string hostImageReference, CancellationToken cancellationToken = default) =>
         ResolveLocalImageCoreAsync(hostImageReference, cancellationToken, plan: plan);
 

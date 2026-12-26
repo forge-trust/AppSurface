@@ -10,7 +10,7 @@
     <PackageVersion Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <!-- Coverage history ZIP reader: https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg -->
     <PackageVersion Include="SharpCompress" Version="[0.50.12]" />
-    <PackageVersion Include="ZstdSharp.Port" Version="0.8.8" />
+    <PackageVersion Include="ZstdSharp.Port" Version="0.9.1" />
     <PackageVersion Include="Aspire.Hosting" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.Testing" Version="13.6.5" />

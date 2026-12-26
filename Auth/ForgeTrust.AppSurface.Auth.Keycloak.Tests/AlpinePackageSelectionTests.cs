@@ -24,6 +24,25 @@ public sealed class AlpinePackageSelectionTests
         Assert.Equal(first.Select(x => (x.Name, x.Version, x.Checksum)), second.Select(x => (x.Name, x.Version, x.Checksum)));
     }
 
+    // A retained vector must stand on its own. Even a compatible newer signed entry cannot
+    // substitute for an incompatible retained version. Synthetic records test selection only.
+    [Fact]
+    public void ReplayChecksDependenciesWithoutChoosingAnotherRevision()
+    {
+        var original = Package("busybox", "1.37.0-r34");
+        var newer = Package("busybox", "1.37.0-r35");
+        var retained = new RuntimeProfile("runtime", "1", RuntimeUpdatePolicy.Template, ["keycloak-26.8.2"])
+        {
+            RequiredPackages = [new(original.Name, original.Version, Hash, original.Architecture)]
+        };
+        IReadOnlyList<AlpinePackage> Replay(AlpinePackage package) => AlpinePackageSelection.Select(
+            [Rule(original.Name, original.Version, "LatestRevision")], [newer, package], [],
+            new Dictionary<string, string>(), "x86_64", default, retained);
+
+        Assert.Equal(original.Version, Assert.Single(Replay(original)).Version);
+        ExpectConflict(() => Replay(Package(original.Name, original.Version, dependencies: ["unlisted"])));
+    }
+
     // Protects revision rollover without changing policy. Rejects retaining a disappeared old revision.
     // The fixture does not establish that either revision was signed by an approved authority.
     [Fact]

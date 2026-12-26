@@ -8,7 +8,11 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak;
 public sealed class CapturedKeycloakPlan : IDisposable
 {
     internal SnapshotHandle Snapshot { get; }
-    internal KeycloakSecurityRecipe Recipe { get; }
+    /// <summary>The exact reviewed or resolved recipe for this plan, without host-local paths.</summary>
+    public KeycloakSecurityRecipe Recipe { get; }
+
+    /// <summary>SHA-256 of the retained Alpine resolution.json, or null for a direct exact capture.</summary>
+    public string? ResolutionDigest { get; internal init; }
     internal KeycloakMaterialTrustPolicy Policy { get; }
     /// <summary>Private signed Alpine inventory for independent inspection of the sealed APKs.</summary>
     internal RuntimePackageResolution? Resolution { get; init; }
@@ -129,8 +133,8 @@ public static partial class KeycloakSecurity
                     "Verified inputs do not reproduce the authorized resolution.");
                 resolution = verifiedResolution;
             }
-            var sealedFiles = copied.Files.Select(x => new CaptureFile(x.Id, Path.Combine(verified, x.Id), x.Sha256, x.Length, x.Mode));
-            var snapshot = await SnapshotStore.CaptureAsync(sealedFiles, recipeDigest, policyDigest, destination, stop.Token).ConfigureAwait(false);
+            var sealedFiles = copied.Files.Select(x => new CaptureFile(x.Id, PathUtils.PathUnder(verified, x.Id), x.Sha256, x.Length, x.Mode));
+            var snapshot = await SnapshotStore.CaptureAsync(sealedFiles, recipeDigest, policyDigest, destination, stop.Token, byDigest: resolution?.State.Scope is not null).ConfigureAwait(false);
             var result = new CapturedKeycloakPlan(snapshot, recipe, trustPolicy) { Resolution = resolution, Corretto = baseline?.Corretto };
             events.SetContext(result.Digest, operationId: "capture");
             events.Complete(KeycloakEffectState.Committed);
@@ -138,7 +142,8 @@ public static partial class KeycloakSecurity
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
-            var failure = KeycloakDiagnostics.Map(ex, KeycloakSafePhase.Capture, "capture", KeycloakEffectState.None, events.CorrelationId);
+            var cause = resolution is null ? ex : RuntimeFailure(ex, KeycloakSafePhase.Capture);
+            var failure = KeycloakDiagnostics.Map(cause, KeycloakSafePhase.Capture, "capture", KeycloakEffectState.None, events.CorrelationId);
             events.Reject(failure);
             throw failure;
         }

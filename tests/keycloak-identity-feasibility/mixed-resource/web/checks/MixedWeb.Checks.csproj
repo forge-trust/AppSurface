@@ -13,6 +13,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Npgsql" />
+    <Compile Include="../../../SeedReceipt.cs" Link="SeedReceipt.cs" />
     <Compile Include="../MixedResourceSubjectProof.cs" Link="MixedResourceSubjectProof.cs" />
   </ItemGroup>
 </Project>

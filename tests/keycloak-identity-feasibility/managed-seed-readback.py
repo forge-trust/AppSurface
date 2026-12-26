@@ -7,6 +7,68 @@ import ssl
 from urllib.parse import quote, urlencode
 
 MANAGED_GOOGLE_ENDPOINTS = ('authorizationUrl', 'tokenUrl', 'userInfoUrl', 'logoutUrl')
+OWNER = 'appsurface.issue888.managed'
+OWNED = 'generic-feasibility'
+
+
+def unique_fields(pairs):
+    """Refuse ambiguous JSON and duplicate collection identities without printing server data."""
+    result = {}
+    for key, value in pairs:
+        if not isinstance(key, str) or not key.strip() or key in result:
+            raise ValueError('missing or duplicate observation key')
+        result[key] = value
+    return result
+
+
+def same_state(left, right):
+    """Compare JSON values without Python's implicit equality between booleans and numbers."""
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def require_seed_identity(receipt, *, owner, realm, client_id, issuer):
+    """Reject a stale or unrelated receipt before admitting a dependent web process."""
+    if not (receipt['createdOrPreserved'] is True and receipt['code'] == 'Seeded'
+            and receipt['username'] == 'seeded-user' and receipt['expectedRunId'] == owner
+            and receipt['realm'] == realm and receipt['clientId'] == client_id and receipt['issuer'] == issuer
+            and isinstance(receipt['expectedSubject'], str) and receipt['expectedSubject'].strip()):
+        raise ValueError('seed receipt identity mismatch')
+
+
+def require_managed_fields(state, realm, client_id):
+    """Qualify the common settings of seeded fixtures independently of the worker receipt."""
+    observed = state['realm']
+    client = state['client']
+    if not (observed['realm'] == realm and observed['enabled'] is True
+            and observed['registrationAllowed'] is False and observed['sslRequired'] == 'external'
+            and client['clientId'] == client_id and client['protocol'] == 'openid-connect'
+            and client['enabled'] is True and client['standardFlowEnabled'] is True
+            and client['implicitFlowEnabled'] is False and client['directAccessGrantsEnabled'] is False
+            and client['serviceAccountsEnabled'] is False and type(client['publicClient']) is bool
+            and (client['publicClient'] or client['clientAuthenticatorType'] == 'client-secret')
+            and all(isinstance(item['id'], str) and item['id'].strip() for item in (observed, client))):
+        raise ValueError('incomplete or unexpected managed realm or client')
+    expected_names = {'sample': {'managed-role'}, 'appsurface-dev': set(),
+                      'skoolit': {'skoolit app user id', 'skoolit identity provider alias'}}[realm]
+    if {name for name, item in state['mappers'].items() if item['config'][OWNER] == OWNED} != expected_names:
+        raise ValueError('wrong managed mapper inventory')
+    for mapper in state['mappers'].values():
+        config = mapper['config']
+        if config[OWNER] == OWNED and not (
+                isinstance(mapper['id'], str) and mapper['id'].strip()
+                and mapper['protocol'] == 'openid-connect' and config['jsonType.label'] == 'String'
+                and all(config[key] == 'true'
+                        for key in ('id.token.claim', 'access.token.claim', 'userinfo.token.claim'))
+                and sum(config[key] is not None
+                        for key in ('claim.value', 'user.attribute', 'user.session.note')) == 1):
+            raise ValueError('unexpected managed mapper settings')
+    for broker in state['brokers'].values():
+        config = broker['config']
+        if not (isinstance(broker['internalId'], str) and broker['internalId'].strip()
+                and config[OWNER] == OWNED and config['syncMode'] == 'IMPORT'
+                and config['defaultScope'] == 'openid profile email'
+                and all(broker[key] is False for key in ('trustEmail', 'storeToken', 'linkOnly'))):
+            raise ValueError('unexpected managed broker settings')
 
 
 def google_issuer_state(config):
@@ -17,7 +79,8 @@ def google_issuer_state(config):
 
 
 def observe(port, certificate, admin_password, *, realm_name='sample', client_id='sample-web', seed=False,
-            legacy_users=False):
+            legacy_users=False, managed=False):
+    """Read a pinned local fixture. Legacy bootstrap and mixed proof callers may inspect unmanaged state."""
     # Use only the generated fixture leaf as trust, with hostname verification and no redirects or proxy.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=str(certificate))
@@ -36,7 +99,7 @@ def observe(port, certificate, admin_password, *, realm_name='sample', client_id
             body = response.read(1_048_577)
             if len(body) > 1_048_576:
                 raise RuntimeError('fixture Admin API response exceeds observation limit')
-            return json.loads(body)
+            return json.loads(body, object_pairs_hook=unique_fields)
 
     try:
         token = request('/realms/master/protocol/openid-connect/token', form=urlencode({
@@ -71,21 +134,35 @@ def observe(port, certificate, admin_password, *, realm_name='sample', client_id
                     key: key in config for key in MANAGED_GOOGLE_ENDPOINTS
                 }
             return {
-                **fields(broker, 'alias providerId enabled trustEmail storeToken linkOnly'),
+                **fields(broker, 'internalId alias providerId enabled trustEmail storeToken linkOnly'),
                 'config': broker_config,
             }
 
         projection = {
             'realm': fields(realm, 'id realm enabled registrationAllowed sslRequired loginTheme'),
             'client': client_fields,
-            'mappers': {mapper['name']: {
+            'mappers': unique_fields((mapper['name'], {
                 **fields(mapper, 'id name protocol protocolMapper'),
                 'config': fields(mapper['config'], 'appsurface.issue888.managed claim.name claim.value jsonType.label '
                                                   'id.token.claim access.token.claim userinfo.token.claim '
                                                   'user.attribute user.session.note'),
-            } for mapper in mappers},
-            'brokers': {broker['alias']: project_broker(broker) for broker in brokers},
+            }) for mapper in mappers),
+            'brokers': unique_fields((broker['alias'], project_broker(broker)) for broker in brokers),
         }
+        google = projection['brokers'].get('google')
+        if google is not None:
+            direct = project_broker(read('/identity-provider/instances/google'))
+            if not same_state(google, direct):
+                raise ValueError('direct and listed Google broker disagree')
+            if google['providerId'] == 'google':
+                google['directIssuerState'] = direct['config']['googleIssuerState']
+        if managed:
+            require_managed_fields(projection, realm_name, client_id)
+            if not legacy_users:
+                for name in ('admin', 'viewer'):
+                    if read('/users?' + urlencode({'exact': 'true', 'username': name})) != []:
+                        raise ValueError('unexpected scaffold user')
+                projection['scaffoldUsers'] = []
         if legacy_users:
             projection['legacyUsers'] = {}
             for name in ('admin', 'viewer'):

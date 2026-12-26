@@ -1,5 +1,6 @@
 """Exercise the real wrapper with a test-owned replacement for kc.sh."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,10 @@ PUBLIC_SETTINGS = {
 
 
 class BrandedEntrypointTests(unittest.TestCase):
+    fixture = FIXTURE
+    settings = PUBLIC_SETTINGS
+    destination = "/opt/keycloak/bin/appsurface-entrypoint.sh"
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="orchard fixture ")
         self.addCleanup(scratch.cleanup)
@@ -33,7 +38,7 @@ class BrandedEntrypointTests(unittest.TestCase):
             "import json, os, sys\n"
             f"with open({str(self.marker)!r}, 'a', encoding='utf-8') as marker:\n"
             "    marker.write('invoked\\n')\n"
-            "links = {k: v for k, v in os.environ.items() if k.startswith('APPSURFACE_')}\n"
+            "links = {k: v for k, v in os.environ.items() if k.endswith('_URL')}\n"
             "print(json.dumps({'args': sys.argv[1:], 'pid': os.getpid(), 'links': links}))\n"
             "sys.exit(19 if sys.argv[1:] == ['stand-in-failure'] else 0)\n",
             encoding="utf-8",
@@ -45,7 +50,7 @@ class BrandedEntrypointTests(unittest.TestCase):
         )
         stand_in.chmod(0o700)
 
-        original = FIXTURE / "entrypoint.sh"
+        original = self.fixture / "entrypoint.sh"
         source = original.read_text(encoding="utf-8")
         self.assertTrue(source.startswith("#!/bin/sh\n"))
         self.assertTrue(os.access(original, os.X_OK))
@@ -60,7 +65,7 @@ class BrandedEntrypointTests(unittest.TestCase):
         self.wrapper.chmod(stat.S_IMODE(original.stat().st_mode))
 
     def environment(self):
-        return {"PATH": os.defpath, "LC_ALL": "C", **PUBLIC_SETTINGS}
+        return {"PATH": os.defpath, "LC_ALL": "C", **self.settings}
 
     def run_wrapper(self, environment, *args):
         return subprocess.run(
@@ -106,7 +111,7 @@ class BrandedEntrypointTests(unittest.TestCase):
             self.assertEqual(0, process.returncode)
             self.assertEqual("", stderr)
             receipt = json.loads(stdout)
-            self.assertEqual(PUBLIC_SETTINGS, receipt["links"])
+            self.assertEqual(self.settings, receipt["links"])
             self.assertEqual(args, receipt["args"])
             self.assertEqual(process.pid, receipt["pid"])
         self.assertEqual("invoked\n", self.marker.read_text(encoding="utf-8"))
@@ -119,7 +124,7 @@ class BrandedEntrypointTests(unittest.TestCase):
         self.assertEqual(["stand-in-failure"], json.loads(result.stdout)["args"])
 
     def test_each_required_setting_rejects_missing_and_empty_values(self):
-        for setting in PUBLIC_SETTINGS:
+        for setting in self.settings:
             for missing in (True, False):
                 with self.subTest(setting=setting, missing=missing):
                     environment = self.environment()
@@ -130,7 +135,7 @@ class BrandedEntrypointTests(unittest.TestCase):
                     self.assert_rejected(environment, setting)
 
     def test_each_setting_rejects_malformed_and_sensitive_values_without_disclosure(self):
-        for setting, approved in PUBLIC_SETTINGS.items():
+        for setting, approved in self.settings.items():
             invalid = (
                 "not-a-url",
                 approved.replace("https://", "http://"),
@@ -151,20 +156,51 @@ class BrandedEntrypointTests(unittest.TestCase):
                     self.assert_rejected(environment, setting)
 
     def test_fixture_manifest_matches_the_wrapper_contract(self):
-        manifest = json.loads((FIXTURE / "fixture.json").read_text(encoding="utf-8"))
+        manifest = json.loads((self.fixture / "fixture.json").read_text(encoding="utf-8"))
         self.assertEqual(1, manifest["schema_version"])
-        self.assertEqual(PUBLIC_SETTINGS, manifest["public_settings"])
-        self.assertEqual(
-            {
-                "source": "entrypoint.sh",
-                "destination": "/opt/keycloak/bin/appsurface-entrypoint.sh",
-                "exec": "/opt/keycloak/bin/kc.sh",
-            },
-            manifest["entrypoint"],
-        )
+        self.assertEqual(self.settings, manifest["public_settings"])
+        expected = {"source": "entrypoint.sh", "destination": self.destination, "exec": "/opt/keycloak/bin/kc.sh"}
+        if self.fixture != FIXTURE:
+            expected["sha256"] = hashlib.sha256((self.fixture / "entrypoint.sh").read_bytes()).hexdigest()
+        self.assertEqual(expected, manifest["entrypoint"])
         for field in ("protects", "fails_when", "no_claim"):
             with self.subTest(field=field):
                 self.assertTrue(manifest[field])
+
+
+class HarborEntrypointTests(BrandedEntrypointTests):
+    fixture = FIXTURE / "harbor"
+    settings = {
+        "HARBOR_PRIVACY_URL": "https://legal.harbor.example/privacy/",
+        "HARBOR_TERMS_URL": "https://legal.harbor.example/terms/",
+        "HARBOR_SUPPORT_URL": "https://desk.harbor.example/support/",
+    }
+    destination = "/opt/keycloak/bin/harbor-entrypoint.sh"
+
+    def test_pins_and_login_override_match_the_reviewed_fixture(self):
+        manifest = json.loads((self.fixture / "fixture.json").read_text(encoding="utf-8"))
+        for member in ("template_baseline", "entrypoint"):
+            pin = manifest[member]
+            self.assertEqual(pin["sha256"], hashlib.sha256((self.fixture / pin["source"]).read_bytes()).hexdigest())
+
+        baseline = manifest["template_baseline"]
+        self.assertEqual("synthetic", baseline["kind"])
+        self.assertEqual("login/login.ftl", baseline["theme_path"])
+        self.assertEqual("/opt/keycloak/themes/harbor/login", manifest["theme"]["destination"])
+        theme = self.fixture / manifest["theme"]["source"]
+        properties = (theme / "theme.properties").read_text(encoding="utf-8")
+        self.assertEqual(list(self.settings), re.findall(r"\$\{env\.(\w+)\}", properties))
+        original = (self.fixture / baseline["source"]).read_text(encoding="utf-8")
+        override = (theme / "login.ftl").read_text(encoding="utf-8")
+        self.assertEqual(original, re.sub(r'    <nav class="harbor-links".*?</nav>\n', "", override, flags=re.S))
+        self.assertIn('<#ftl output_format="HTML" auto_esc=true>', override)
+        self.assertEqual(
+            [("privacyUrl", "Privacy"), ("termsUrl", "Terms"), ("supportUrl", "Support")],
+            re.findall(r'<a href="\$\{properties\.([A-Za-z]+)\?esc\}">([^<]+)</a>', override),
+        )
+        self.assertFalse((theme / "footer.ftl").exists())
+        css = (theme / "resources/css/acceptance.css").read_text(encoding="utf-8")
+        self.assertTrue(css.startswith("/* harbor-first */"))
 
 
 class BrandedThemeFixtureTests(unittest.TestCase):

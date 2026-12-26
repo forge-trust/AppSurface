@@ -1,69 +1,68 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakOwnership;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
-/// <summary>Approval for one test-owned volume prepared for 26.8.2 on a specific daemon.</summary>
-internal sealed record SupervisedKeycloakVolumeReview(string DaemonId, VolumeIdentity Identity);
-
-/// <summary>Independent approval for one captured plan, final image, two public HTTPS origins and optional test data.</summary>
-/// <remarks>The plan digest covers the recipe, policy and bytes. Never derive these pins from candidate evidence.</remarks>
-internal sealed record SupervisedKeycloakImageReview(
-    string PlanDigest, AppSurfaceKeycloakImageReference Image, string LegalOrigin, string SupportOrigin,
-    SupervisedKeycloakVolumeReview? ExistingVolume = null);
-
-/// <summary>Binds one reviewed branded server to in-process security inspection. Internal pending live qualification.</summary>
+/// <summary>Binds an independently reviewed branded server to in-process security inspection.</summary>
 /// <remarks>Only the local platform manifest may run. Repository identity is retained for theme comparison.
 /// No serialized evidence, shell arguments, arbitrary environment keys or credential values are accepted.</remarks>
 internal sealed class SupervisedKeycloakBrandedImage
 {
-    internal const string Entrypoint = "/opt/keycloak/bin/appsurface-entrypoint.sh";
-    private const string WrapperSha256 = "31a2dbb4efe0a79b291c9ec3edb4be889686bfe51361a19aad7ca512673dcd6d";
     private const string SourceIndex = "sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3";
     private const string RuntimeIndex = "sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7";
-    private const string Privacy = "APPSURFACE_PRIVACY_URL";
-    private const string Terms = "APPSURFACE_TERMS_URL";
-    private const string Support = "APPSURFACE_SUPPORT_URL";
-    private readonly string _repositoryDigest;
+    private const string Privacy = "_PRIVACY_URL";
+    private const string Terms = "_TERMS_URL";
+    private const string Support = "_SUPPORT_URL";
+    private const string ThemeChecksums = "/opt/keycloak/theme-manifest.sha256";
+    private readonly AppSurfaceKeycloakBrandedImageReview _review;
     private readonly ImmutableArray<KeycloakThemeInput> _inputs;
-    private readonly string _baselineSha256;
-    private readonly SupervisedKeycloakVolumeReview? _existingVolume;
+
+    /// <summary>The only executable approved for the reviewed image. Docker receives it as one argument.</summary>
+    internal string Entrypoint => _review.Profile.EntrypointPath;
 
     /// <summary>The inspected Linux ARM64 platform manifest, used directly by local Docker.</summary>
-    internal string ManifestDigest { get; }
+    internal string ManifestDigest => "sha256:" + _review.Image.Sha256;
 
     /// <summary>The three public links derived solely from independently reviewed origins.</summary>
     internal ImmutableDictionary<string, string> Environment { get; }
 
     /// <summary>Nonsecret marker projection used again during stopped inventory and guarded recovery.</summary>
-    internal string ExpectedLaunchDigest => LaunchDigest([Entrypoint], Environment.Select(pair => pair.Key + "=" + pair.Value))!;
+    internal string ExpectedLaunchDigest { get; }
 
-    private SupervisedKeycloakBrandedImage(SupervisedKeycloakImageReview review, KeycloakSecurityRecipe recipe)
+    /// <summary>Allows the specific asset catalog only when its destination and bytes were inspected.</summary>
+    internal bool IncludesAssetCatalog { get; }
+
+    private SupervisedKeycloakBrandedImage(AppSurfaceKeycloakBrandedImageReview review, KeycloakSecurityRecipe recipe)
     {
-        _repositoryDigest = review.Image.RepositoryDigest;
-        ManifestDigest = "sha256:" + review.Image.Sha256;
+        _review = review;
         _inputs = recipe.ThemeInputs;
-        _baselineSha256 = recipe.TemplateBaseline!.Sha256;
-        _existingVolume = review.ExistingVolume;
+        var profile = review.Profile;
+        var catalog = AppSurfaceKeycloakThemeRegistrationState.GetContainerDirectory(profile.ThemeName)
+            + "/" + AppSurfaceKeycloakThemeManifest.AssetCatalogPath;
+        IncludesAssetCatalog = _inputs.Any(input => input.DestinationPath == catalog);
         Environment = ImmutableDictionary<string, string>.Empty
-            .Add(Privacy, review.LegalOrigin + "/privacy/")
-            .Add(Terms, review.LegalOrigin + "/terms/")
-            .Add(Support, review.SupportOrigin + "/support/");
+            .Add(profile.SettingPrefix + Privacy, profile.LegalOrigin + "/privacy/")
+            .Add(profile.SettingPrefix + Terms, profile.LegalOrigin + "/terms/")
+            .Add(profile.SettingPrefix + Support, profile.SupportOrigin + "/support/");
+        ExpectedLaunchDigest = LaunchDigest([Entrypoint], Environment.Select(pair => pair.Key + "=" + pair.Value))
+            ?? throw Invalid();
     }
 
     /// <summary>Checks the inspected plan against the review and the in-process result of the bounded API repair.</summary>
-    internal static SupervisedKeycloakBrandedImage Bind(SupervisedKeycloakImageReview review,
+    internal static SupervisedKeycloakBrandedImage Bind(AppSurfaceKeycloakBrandedImageReview review,
         CapturedKeycloakPlan plan, VerifiedKeycloakImageEvidence evidence, OpenTelemetryApiRepair repair)
     {
-        if (plan.Digest != review.PlanDigest || evidence.Image.ManifestDigest != "sha256:" + review.Image.Sha256
-            || review.LegalOrigin != "https://orchard.example" || review.SupportOrigin != "https://help.orchard.example")
+        if (review is not { Image: not null, Profile: { } profile } || !profile.IsValid()
+            || plan is null || evidence is null || repair is null
+            || plan.Digest != review.PlanDigest || evidence.Image.ManifestDigest != "sha256:" + review.Image.Sha256)
             throw Invalid();
 
         VerifyInspection(plan, evidence);
-        VerifyRecipe(plan.Recipe, evidence);
+        VerifyRecipe(plan.Recipe, evidence, profile);
         VerifyJava(plan.Recipe, evidence, repair);
         return new(review, plan.Recipe);
     }
@@ -76,33 +75,47 @@ internal sealed class SupervisedKeycloakBrandedImage
             throw Invalid();
     }
 
-    private static void VerifyRecipe(KeycloakSecurityRecipe recipe, VerifiedKeycloakImageEvidence evidence)
+    private static void VerifyRecipe(KeycloakSecurityRecipe recipe, VerifiedKeycloakImageEvidence evidence,
+        AppSurfaceKeycloakBrandedProfile profile)
     {
         var runtimes = recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().ToArray();
         if (recipe.KeycloakVersion != "26.8.2" || recipe.SourceImage.Index != SourceIndex
-            || runtimes is not [
-                {
-                    Profile:
-                    {
-                        TemplateName: "corretto-alpine", Version: "1",
-                        RuntimeOciIdentities: [{ Platform: "linux/arm64", Digest: RuntimeIndex }]
-                    }
-                }]
-            || recipe.EntrypointPath != Entrypoint
-            || recipe.TemplateBaseline is not { Entry: "theme/base/login/footer.ftl" } baseline
-            || baseline.Sha256 != evidence.TemplateBaselineSha256
-            || !recipe.ThemeInputs.Any(input => input.DestinationPath == Entrypoint && input.Sha256 == WrapperSha256))
+            || runtimes is not [var runtime]
+            || runtime.Profile is not { TemplateName: "corretto-alpine", Version: "1" }
+            || runtime.Profile.RuntimeOciIdentities is not [{ Platform: "linux/arm64", Digest: RuntimeIndex }]
+            || recipe.EntrypointPath != profile.EntrypointPath
+            || recipe.TemplateBaseline is not { } baseline || baseline.Entry != "theme/base/" + profile.TemplatePath
+            || baseline.Sha256 != profile.TemplateSha256 || baseline.Sha256 != evidence.TemplateBaselineSha256)
             throw Invalid();
 
-        // The inspector compares the image configuration to EntrypointPath and verifies file modes and ownership.
+        VerifyCheck(evidence, runtime.Id, "runtime:immutable-handoff", evidence.Image.ManifestDigest);
+        VerifyCheck(evidence, runtime.Id, "runtime:config", evidence.Image.ConfigDigest);
+        VerifyCheck(evidence, runtime.Id, "runtime:platform", evidence.Image.Platform);
+        VerifyCheck(evidence, "template-baseline", "template:reviewed-upstream-baseline", baseline.Sha256);
+
+        // Capture guarantees unique destinations. Exclude additional launchers and unrelated theme trees.
+        var prefix = AppSurfaceKeycloakThemeRegistrationState.GetContainerDirectory(profile.ThemeName) + "/";
+        if (!recipe.ThemeInputs.Any(input => input.DestinationPath == profile.EntrypointPath
+                && input.Sha256 == profile.EntrypointSha256)
+            || !recipe.ThemeInputs.Any(input => input.DestinationPath == prefix + profile.TemplatePath))
+            throw Invalid();
+
         foreach (var input in recipe.ThemeInputs)
-            VerifyFile(evidence, input.Id, input.DestinationPath, input.Sha256);
+        {
+            if (input.DestinationPath is not { } path || (path != profile.EntrypointPath && path != ThemeChecksums
+                && !path.StartsWith(prefix + "login/", StringComparison.Ordinal)))
+                throw Invalid();
+            VerifyFile(evidence, input.Id, path, input.Sha256);
+        }
     }
 
-    private static void VerifyFile(VerifiedKeycloakImageEvidence evidence, string owner, string? path, string sha256)
+    private static void VerifyFile(VerifiedKeycloakImageEvidence evidence, string owner, string path, string sha256) =>
+        VerifyCheck(evidence, owner, "file:" + path.TrimStart('/'), "sha256:" + sha256);
+
+    private static void VerifyCheck(VerifiedKeycloakImageEvidence evidence, string owner, string id, string expected)
     {
-        if (path is null || !evidence.Checks.Any(check => check.Id == "file:" + path.TrimStart('/')
-            && check.OperationId == owner && check.Expected == "sha256:" + sha256 && check.Observed == check.Expected))
+        if (evidence.Checks.Where(check => check.Id == id).ToArray() is not [var check]
+            || check.OperationId != owner || check.Expected != expected || check.Observed != expected)
             throw Invalid();
     }
 
@@ -112,12 +125,15 @@ internal sealed class SupervisedKeycloakBrandedImage
         // Capture validates original files and enforces unique destinations and a closed membership per group.
         var groups = recipe.Operations.OfType<KeycloakOperation.ArtifactReplacementGroupOperation>().ToArray();
         var api = RequireJar("io.opentelemetry", "opentelemetry-api", "1.62.0", "1.67.0");
-        if (api.Group.Replacements.Length != 3
+        if (groups.Sum(group => group.Group.Replacements.Length) != 5 || api.Group.Replacements.Length != 3
             || RequireJar("io.opentelemetry", "opentelemetry-common", "1.62.0", "1.67.0").Group != api.Group
             || RequireJar("io.opentelemetry", "opentelemetry-context", "1.62.0", "1.67.0").Group != api.Group
+            || repair.OriginalSha256 == repair.PristineSha256 || repair.DerivedSha256 == repair.PristineSha256
+            || repair.DerivedSha256 == repair.OriginalSha256
             || api.Jar.Original.Sha256 != repair.OriginalSha256 || api.Jar.Replacement.Sha256 != repair.DerivedSha256
             || !recipe.MaterialReferences.Any(m => m.Sha256 == repair.PristineSha256)
-            || !recipe.MaterialReferences.Any(m => m.Sha256 == repair.DerivedSha256 && m.CapturedHostInput))
+            || !recipe.MaterialReferences.Any(m => m.Sha256 == repair.DerivedSha256 && m.CapturedHostInput
+                && string.IsNullOrEmpty(m.ExactHttpsUri) && recipe.CapturedHostInputs.Contains(m.Id)))
             throw Invalid();
         RequireJar("com.google.guava", "guava", "33.6.0-jre", "33.7.2-jre");
         RequireJar("org.mariadb.jdbc", "mariadb-java-client", "3.5.10", "3.5.11");
@@ -130,7 +146,8 @@ internal sealed class SupervisedKeycloakBrandedImage
             foreach (var operation in groups)
             {
                 var jar = operation.Group.Replacements.FirstOrDefault(item =>
-                    item.Original.Coordinate == coordinate && item.Replacement.Coordinate.Version == replacement
+                    item.Original.Coordinate == coordinate && item.Original.Destination == path
+                    && item.Replacement.Coordinate == coordinate with { Version = replacement }
                     && item.Replacement.Destination == path);
                 if (jar is null) continue;
                 VerifyFile(evidence, operation.Id, path, jar.Replacement.Sha256);
@@ -144,9 +161,10 @@ internal sealed class SupervisedKeycloakBrandedImage
     internal void ValidateTheme(AppSurfaceKeycloakImageReference image, AppSurfaceKeycloakThemeManifest manifest,
         AppSurfaceKeycloakThemeManifest? baseline)
     {
-        if (image.RepositoryDigest != _repositoryDigest
-            || baseline?.Files is not [{ RelativePath: "login/footer.ftl" } member] || member.Sha256 != _baselineSha256
-            || !manifest.Files.Any(file => file.RelativePath == member.RelativePath))
+        var profile = _review.Profile;
+        if (image.RepositoryDigest != _review.Image.RepositoryDigest || manifest.ThemeName != profile.ThemeName
+            || baseline?.Files is not [var member] || member.RelativePath != profile.TemplatePath
+            || member.Sha256 != profile.TemplateSha256)
             throw Invalid();
 
         var prefix = AppSurfaceKeycloakThemeRegistrationState.GetContainerDirectory(manifest.ThemeName) + "/";
@@ -154,6 +172,15 @@ internal sealed class SupervisedKeycloakBrandedImage
             || manifest.Files.Any(file => !_inputs.Any(input =>
                 input.DestinationPath == prefix + file.RelativePath && input.Sha256 == file.Sha256)))
             throw Invalid();
+
+        // Optional image metadata lives outside the mount. Bind its exact bytes to the complete sorted tree.
+        if (_inputs.FirstOrDefault(input => input.DestinationPath == ThemeChecksums) is { } checksums)
+        {
+            var lines = string.Concat(manifest.Files.Select(file =>
+                $"{file.Sha256}  {manifest.ThemeName}/{file.RelativePath}\n"));
+            if (checksums.Sha256 != Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(lines))))
+                throw Invalid();
+        }
     }
 
     /// <summary>Rejects a changed Docker image ID at both preflight and recorded server creation.</summary>
@@ -163,20 +190,33 @@ internal sealed class SupervisedKeycloakBrandedImage
     }
 
     /// <summary>Projects only the expected wrapper and unique public values from Docker inspection into a marker digest.</summary>
-    /// <remarks>Ignore unrelated environment values. Missing, duplicated or malformed keys cannot prove a launch.</remarks>
+    /// <remarks>Docker merges image defaults into the environment. Require exactly one complete, unambiguous
+    /// namespace. The ordered assignments include the prefix and must match the reviewed launch digest.</remarks>
     internal static string? LaunchDigest(string?[] entrypoint, IEnumerable<string?> environment)
     {
-        if (entrypoint is not [Entrypoint]) return null;
-        var links = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (entrypoint is not [string wrapper] || !AppSurfaceKeycloakBrandedProfile.IsWrapper(wrapper)) return null;
+        var groups = new Dictionary<string, Dictionary<string, string?>>(StringComparer.Ordinal);
         foreach (var value in environment)
         {
             if (value is null) return null;
             var separator = value.IndexOf('=');
             var key = separator < 0 ? value : value[..separator];
-            if (key is Privacy or Terms or Support && (separator < 0 || !links.TryAdd(key, value))) return null;
+            var split = key.IndexOf('_');
+            if (split < 0 || key[split..] is not (Privacy or Terms or Support)) continue;
+            var prefix = key[..split];
+            if (!AppSurfaceKeycloakBrandedProfile.IsSettingPrefix(prefix)) continue;
+            if (!groups.TryGetValue(prefix, out var group))
+            {
+                group = new(StringComparer.Ordinal);
+                groups.Add(prefix, group);
+            }
+            var suffix = key[split..];
+            if (separator < 0 || !group.TryAdd(suffix, value)) group[suffix] = null;
         }
-        if (links.Count != 3) return null;
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new[] { Entrypoint, links[Privacy], links[Terms], links[Support] });
+        if (groups.Values.Where(group => group.Count == 3).ToArray() is not [var links]
+            || links.ContainsValue(null)) return null;
+        // Preserve the schema-4 byte order for existing Orchard markers regardless of Docker environment order.
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new[] { wrapper, links[Privacy], links[Terms], links[Support] });
         return Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 
@@ -184,11 +224,13 @@ internal sealed class SupervisedKeycloakBrandedImage
     /// <remarks>Only a fresh or disposable run may omit both the review and the Docker observation.</remarks>
     internal void VerifyVolume(string daemonId, SupervisedVolume? existing)
     {
-        if (_existingVolume is null && existing is null) return;
-        if (existing is null || _existingVolume is not { Identity: { Root: not null } expected } review)
+        if (_review.ExistingVolume is null && existing is null) return;
+        if (existing is null || _review.ExistingVolume is not { } review)
             throw Invalid();
 
-        if (string.IsNullOrWhiteSpace(review.DaemonId) || !SupervisedDocker.IsSupportedVolumeName(expected.Name)
+        var expected = review.Identity;
+        if (review.Inode == 0 || review.BirthSeconds <= 0 || review.BirthNanoseconds >= 1_000_000_000
+            || string.IsNullOrWhiteSpace(review.DaemonId) || !SupervisedDocker.IsSupportedVolumeName(expected.Name)
             || string.IsNullOrWhiteSpace(expected.CreatedAt) || expected.Mountpoint is not ['/', ..])
             throw Invalid();
 
@@ -200,7 +242,7 @@ internal sealed class SupervisedKeycloakBrandedImage
     /// <summary>Checks the read-only worker's physical root observation before exposing any reviewed data to a server.</summary>
     internal void VerifyVolumeRoot(VolumeIdentity? actual)
     {
-        if (_existingVolume is not null && (actual?.Root is null || _existingVolume.Identity != actual)) throw Invalid();
+        if (_review.ExistingVolume is { } review && review.Identity != actual) throw Invalid();
     }
 
     private static AppSurfaceKeycloakException Invalid() => new(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration,

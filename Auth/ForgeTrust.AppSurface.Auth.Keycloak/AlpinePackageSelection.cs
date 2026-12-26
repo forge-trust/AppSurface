@@ -76,11 +76,13 @@ internal static class AlpinePackageSelection
     /// Groups are ordered by origin and share a complete version. The unchanged base remains installed and may
     /// satisfy dependencies. Every changed or newly installed package must have a rule. Base and high-water
     /// versions are floors for automatic and exact selection alike. Exact digests are checked by the caller
-    /// against captured bytes. An exhausted bound, ambiguous identity or unsatisfied set fails closed.
+    /// against captured bytes. When a retained profile is supplied, validate only its exact
+    /// version vector and dependencies without searching for an update. An exhausted bound, ambiguous identity or unsatisfied set fails closed.
     /// </remarks>
     internal static IReadOnlyList<AlpinePackage> Select(IReadOnlyList<RuntimePackageConstraint> rules,
         IReadOnlyList<AlpinePackage> candidates, IReadOnlyList<AlpinePackage> baseline,
-        IReadOnlyDictionary<string, string> highWater, string architecture, CancellationToken token)
+        IReadOnlyDictionary<string, string> highWater, string architecture, CancellationToken token,
+        RuntimeProfile? retained = null)
     {
         var work = new Work(token);
         work.Check();
@@ -152,6 +154,9 @@ internal static class AlpinePackageSelection
         bool Eligible(Fact fact, (RuntimePackageConstraint Rule, Version Floor) managed)
         {
             var version = fact.Version;
+            if (retained is not null && !retained.RequiredPackages.Any(p => p.Name == fact.Package.Name
+                && p.Version == version.Text && p.Architecture == fact.Package.Architecture))
+                return false;
             if (installed.TryGetValue(fact.Package.Name, out var baseFact) && Compare(version, baseFact.Version) < 0
                 || accepted.TryGetValue(fact.Package.Name, out var prior) && Compare(version, prior) < 0)
                 return false;
@@ -203,7 +208,13 @@ internal static class AlpinePackageSelection
         }
 
         var fixedFacts = installed.Values.Where(f => !byName.ContainsKey(f.Package.Name)).ToArray();
-        return HighestCompatible(groups, fixedFacts, target, work);
+        if (retained is null)
+            return HighestCompatible(groups, fixedFacts, target, work);
+
+        var exact = groups.SelectMany(group => group.Options.Single().Members).ToArray();
+        if (!Compatible(fixedFacts.Concat(exact), work))
+            throw Conflict(target, null, null, "Restore the exact compatible package vector and base.");
+        return exact.Select(fact => fact.Package).OrderBy(x => x.Name, StringComparer.Ordinal).ToArray();
     }
 
     // The complete vector, including later origins, breaks ties. Never retry after a byte verification failure.
