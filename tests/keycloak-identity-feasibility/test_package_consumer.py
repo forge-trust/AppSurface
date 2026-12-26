@@ -4,6 +4,7 @@ from copy import deepcopy
 from io import BytesIO
 import json
 from pathlib import Path
+import shlex
 import ssl
 from subprocess import CompletedProcess, TimeoutExpired
 import tempfile
@@ -60,10 +61,24 @@ class ConsumerTests(unittest.TestCase):
             hashes = consumer.stage_project(project, name, self.version)
             files = {file.name: consumer.digest(file.read_bytes()) for file in project.iterdir()}
             self.assertEqual(files, {Path(key).name: value for key, value in hashes.items()})
+            self.assertEqual(name == self.host, 'IntegratedHost.cs' in files)
             xml = ElementTree.parse(project / f'{name}.csproj')
             self.assertEqual([], xml.findall('.//ProjectReference') + xml.findall('.//Reference'))
             self.assertEqual([dict(Include=p, Version=f'[{self.version}]') for p in packages],
                              [item.attrib for item in xml.findall('.//PackageReference')])
+
+    def test_first_use_bundle_contains_only_external_consumer_inputs(self):
+        """protects=standalone tar inputs fails_when=missing source or test driver enters no_claim=SDK run"""
+        guide = (consumer.HERE / 'package-consumer/README.md').read_text()
+        command = guide.split('COPYFILE_DISABLE=1 tar -cf "$OUT/consumer.tar" ', 1)[1].split('\n#', 1)[0]
+        bundle = shlex.split(command.replace('\\\n', ' ').replace('$FIX/', ''))
+        required = {'global.json', 'package_consumer.py', 'package_worker.py', 'worker_payload.py', 'replay_environment.py'}
+        for name in (self.host, self.web):
+            project = self.root / name
+            project.mkdir()
+            required.update(path for path in consumer.stage_project(project, name, self.version) if path.endswith('.cs'))
+        self.assertCountEqual(required, bundle)
+        self.assertNotIn('integrated-host/IntegratedDriver.cs', bundle)
 
     def test_restore_policy(self):
         """protects=provenance fails_when=foreign feeds, caches, projects or wrong versions pass no_claim=publication"""
