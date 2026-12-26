@@ -41,7 +41,7 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
         var parentPath = Path.GetDirectoryName(fullPath);
         var name = Path.GetFileName(fullPath);
         if (parentPath is null || Path.Exists(fullPath))
-            throw ExistingOutput();
+            throw ValidationInputs.ExistingOutput();
 
         var parent = CoverageRunOutputLease.AcquireArtifactDirectory(parentPath, createMissing: true,
             requirePrivate: false, allowWindowsRenameSharing: true)
@@ -52,24 +52,7 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
             // directory at that name must never inherit this caller's right to write.
             var stage = $".evidence-{Guid.NewGuid():N}";
             using var original = parent.CreateArtifactDirectory(stage, allowWindowsRenameSharing: true);
-            var identity = original.ArtifactDirectoryIdentity;
-            try
-            {
-                beforePublish?.Invoke(original.ArtifactDirectoryPath);
-                parent.PublishFreshOutputDirectory(stage, name, identity);
-            }
-            catch (IOException error)
-            {
-                // Authorize only the still-empty, unpublished staging directory.
-                try { parent.DeleteArtifactEntry(stage, maximumEntries: 1, expectedIdentity: identity); }
-                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException or InvalidDataException)
-                {
-                    RepositoryEvidenceOutputMessages.ReportFileFailure($"Inspect the local evidence staging directory {stage} under {parentPath}.");
-                }
-                if (error.InnerException is Win32Exception native)
-                    throw GetDirectoryCreationFailure(OperatingSystem.IsWindows(), native.NativeErrorCode);
-                throw;
-            }
+            var identity = PublishStage(parent, original, name, beforePublish);
             beforeOpen?.Invoke();
             var directory = CoverageRunOutputLease.AcquireArtifactDirectory(fullPath, createMissing: false, requirePrivate: true)
                 ?? throw ChangedOutput();
@@ -91,6 +74,31 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
         catch
         {
             parent.Dispose();
+            throw;
+        }
+    }
+
+    private static string PublishStage(CoverageRunOutputLease parent, CoverageRunOutputLease original, string name,
+        Action<string>? beforePublish)
+    {
+        var stage = Path.GetFileName(original.ArtifactDirectoryPath);
+        var identity = original.ArtifactDirectoryIdentity;
+        try
+        {
+            beforePublish?.Invoke(original.ArtifactDirectoryPath);
+            parent.PublishFreshOutputDirectory(stage, name, identity);
+            return identity;
+        }
+        catch (IOException error)
+        {
+            // Authorize only the still-empty, unpublished staging directory.
+            try { parent.DeleteArtifactEntry(stage, maximumEntries: 1, expectedIdentity: identity); }
+            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                RepositoryEvidenceOutputMessages.ReportFileFailure($"Inspect the local evidence staging directory {stage} under {parent.ArtifactDirectoryPath}.");
+            }
+            if (error.InnerException is Win32Exception native)
+                throw GetDirectoryCreationFailure(OperatingSystem.IsWindows(), native.NativeErrorCode);
             throw;
         }
     }
@@ -187,7 +195,7 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
     /// <remarks>Windows errors 80 and 183 and Unix error 17 identify an existing destination.</remarks>
     internal static Exception GetDirectoryCreationFailure(bool isWindows, int error)
     {
-        if (isWindows ? error is 80 or 183 : error == 17) return ExistingOutput();
+        if (isWindows ? error is 80 or 183 : error == 17) return ValidationInputs.ExistingOutput();
         return new IOException("Could not claim the fresh local evidence directory.", new Win32Exception(error));
     }
 
@@ -262,9 +270,6 @@ internal sealed class LocalEvidenceOutputClaim : IDisposable
             || prior.Identity != entry.Identity))
             throw ChangedOutput();
     }
-
-    private static ValidationUsageException ExistingOutput() =>
-        new("--output must be fresh; the path already exists.");
 
     private static IOException ChangedOutput() =>
         new("The local evidence output changed while it was claimed. Preserve the output and rerun with a fresh path.");

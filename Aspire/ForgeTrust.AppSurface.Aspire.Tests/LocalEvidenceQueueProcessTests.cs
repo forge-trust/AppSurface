@@ -299,6 +299,23 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
         }
     }
 
+    private static ProcessStartInfo ProbeStart(string host, string config, string assembly)
+    {
+        var start = new ProcessStartInfo(host)
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        start.ArgumentList.Add("exec");
+        start.ArgumentList.Add("--runtimeconfig");
+        start.ArgumentList.Add(config);
+        start.ArgumentList.Add(assembly);
+        return start;
+    }
+
     private sealed class QueueFixture(ITestOutputHelper output) : IAsyncDisposable
     {
         private readonly string _root = Directory.CreateTempSubdirectory("local-queue-process-").FullName;
@@ -361,19 +378,8 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
         internal Worker Start(int number, bool child = false, bool checkBase = false)
         {
             var tree = _trees[number];
-            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
-            {
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                WorkingDirectory = tree.Checkout
-            };
-            start.ArgumentList.Add("exec");
-            start.ArgumentList.Add("--runtimeconfig");
-            start.ArgumentList.Add(RuntimeConfig);
-            start.ArgumentList.Add(Probe);
+            var start = ProbeStart(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet", RuntimeConfig, Probe);
+            start.WorkingDirectory = tree.Checkout;
             start.Environment["QUEUE_PROBE_ROOT"] = _root;
             start.Environment["QUEUE_PROBE_QUEUE"] = Queue;
             start.Environment["QUEUE_PROBE_CHECKOUT"] = tree.Checkout;
@@ -551,20 +557,8 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
         public static async Task<int> RunAsync()
         {
             var number = int.Parse(Setting("NUMBER"));
-            if (Setting("MODE") == "child")
-            {
-                var slot = int.Parse(Setting("SLOT"));
-                var owner = Guid.Parse(Setting("OWNER"));
-                var ticket = long.Parse(Setting("TICKET"));
-                File.WriteAllText(Setting("READY"), Environment.ProcessId.ToString());
-                while (!File.Exists(Setting("RELEASE")))
-                {
-                    File.AppendAllText(Setting("HEARTBEAT"), ".");
-                    await Task.Delay(100);
-                }
-                await TraceAsync("left", number, slot, owner, ticket);
-                return 0;
-            }
+            var mode = Setting("MODE");
+            if (mode == "child") return await RunChildAsync(number);
 
             ValidationConsole.Use(TextWriter.Null, TextWriter.Null);
             var signals = new ValidationProcessCancellation();
@@ -585,86 +579,98 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
             using var waiting = new WaitReporter(number);
             try
             {
-                if (Setting("MODE") == "check-base")
-                {
-                    ValidationConsole.Use(waiting, System.Console.Error);
-                    var workflow = new LocalEvidenceWorkflow(workflow: (_, _, _) =>
-                        throw new InvalidOperationException("Stale validation reached a producer."));
-                    try
-                    {
-                        await workflow.RunAsync(new LocalEvidenceRequest(false)
-                        {
-                            Base = "refs/heads/queue-base",
-                            Repository = Setting("CHECKOUT"),
-                            Policy = Setting("POLICY"),
-                            ProducerGateName = Setting("QUEUE"),
-                            ReadAvailableBytes = _ => long.MaxValue,
-                            Scope = "coverage",
-                        }, cancel.Token);
-                    }
-                    catch (InvalidOperationException error) when (error.Message.Contains("requested comparison moved", StringComparison.Ordinal))
-                    {
-                        Emit("stale", number, 0, Guid.Empty, 0, error.Message, waiting.Ticket);
-                        return 0;
-                    }
-                    throw new InvalidOperationException("A changed comparison was accepted.");
-                }
-                return await LocalEvidenceOutput.RunAsync(Setting("CHECKOUT"), "local", Setting("GIT"),
-                    async (_, state) =>
-                    {
-                        state.BeginPreparation();
-                        var grant = await state.AdmitProducersAsync(Setting("QUEUE"),
-                            [Setting("ROOT")], cancel.Token, waiting.WriteLine);
-                        state.RecheckRetained();
-                        state.BeginProduction(cancel.Token);
-                        state.BeginHostExecution();
-                        await TraceAsync("entered", number, grant.Slot, grant.Owner, grant.Ticket);
-                        Emit("entered", number, grant.Slot, grant.Owner, 0, null, grant.Ticket);
-                        if (Setting("MODE") == "with-child")
-                        {
-                            var start = new ProcessStartInfo(Environment.ProcessPath!)
-                            {
-                                UseShellExecute = false,
-                                RedirectStandardInput = true,
-                                RedirectStandardOutput = true,
-                                RedirectStandardError = true,
-                                CreateNoWindow = true
-                            };
-                            start.ArgumentList.Add("exec");
-                            start.ArgumentList.Add("--runtimeconfig");
-                            start.ArgumentList.Add(Setting("CONFIG"));
-                            start.ArgumentList.Add(System.Reflection.Assembly.GetEntryAssembly()!.Location);
-                            start.Environment["QUEUE_PROBE_MODE"] = "child";
-                            start.Environment["QUEUE_PROBE_SLOT"] = grant.Slot.ToString();
-                            start.Environment["QUEUE_PROBE_OWNER"] = grant.Owner.ToString();
-                            start.Environment["QUEUE_PROBE_TICKET"] = grant.Ticket.ToString();
-                            using var child = Process.Start(start) ?? throw new IOException("Could not start child.");
-                            child.StandardInput.Close();
-                            while (!File.Exists(Setting("READY")))
-                            {
-                                if (child.HasExited) throw new IOException("Child exited before readiness.");
-                                await Task.Delay(30);
-                            }
-                            Emit("child", number, grant.Slot, grant.Owner, child.Id, null, grant.Ticket);
-                            await release.Task;
-                            File.WriteAllText(Setting("RELEASE"), "stop");
-                            await child.WaitForExitAsync();
-                        }
-                        else
-                        {
-                            await release.Task;
-                            await TraceAsync("left", number, grant.Slot, grant.Owner, grant.Ticket);
-                        }
-                        state.RecordHostCleanup(true);
-                        Emit("left", number, grant.Slot, grant.Owner, 0, null, grant.Ticket);
-                        return LocalEvidenceOutput.RunOutcome.NoChanges;
-                    }, cancellationToken: cancel.Token, readAvailableBytes: _ => long.MaxValue);
+                if (mode == "check-base") return await CheckMovedBaseAsync(number, waiting, cancel.Token);
+                return await RunProducerAsync(number, waiting, mode == "with-child", release.Task, cancel.Token);
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested)
             {
                 Emit("cancelled", number, 0, Guid.Empty, 0, null, waiting.Ticket);
                 return 0;
             }
+        }
+
+        private static async Task<int> CheckMovedBaseAsync(int number, WaitReporter waiting, CancellationToken token)
+        {
+            ValidationConsole.Use(waiting, System.Console.Error);
+            var workflow = new LocalEvidenceWorkflow(workflow: (_, _, _) =>
+                throw new InvalidOperationException("Stale validation reached a producer."));
+            try
+            {
+                await workflow.RunAsync(new LocalEvidenceRequest(false)
+                {
+                    Base = "refs/heads/queue-base",
+                    Repository = Setting("CHECKOUT"),
+                    Policy = Setting("POLICY"),
+                    ProducerGateName = Setting("QUEUE"),
+                    ReadAvailableBytes = _ => long.MaxValue,
+                    Scope = "coverage",
+                }, token);
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains("requested comparison moved", StringComparison.Ordinal))
+            {
+                Emit("stale", number, 0, Guid.Empty, 0, error.Message, waiting.Ticket);
+                return 0;
+            }
+            throw new InvalidOperationException("A changed comparison was accepted.");
+        }
+
+        private static Task<int> RunProducerAsync(int number, WaitReporter waiting, bool withChild, Task release, CancellationToken token) =>
+            LocalEvidenceOutput.RunAsync(Setting("CHECKOUT"), "local", Setting("GIT"),
+                async (_, state) =>
+                {
+                    state.BeginPreparation();
+                    var grant = await state.AdmitProducersAsync(Setting("QUEUE"),
+                        [Setting("ROOT")], token, waiting.WriteLine);
+                    state.RecheckRetained();
+                    state.BeginProduction(token);
+                    state.BeginHostExecution();
+                    await TraceAsync("entered", number, grant.Slot, grant.Owner, grant.Ticket);
+                    Emit("entered", number, grant.Slot, grant.Owner, 0, null, grant.Ticket);
+                    if (withChild)
+                        await RunWithChildAsync(number, grant, release);
+                    else
+                    {
+                        await release;
+                        await TraceAsync("left", number, grant.Slot, grant.Owner, grant.Ticket);
+                    }
+                    state.RecordHostCleanup(true);
+                    Emit("left", number, grant.Slot, grant.Owner, 0, null, grant.Ticket);
+                    return LocalEvidenceOutput.RunOutcome.NoChanges;
+                }, cancellationToken: token, readAvailableBytes: _ => long.MaxValue);
+
+        private static async Task RunWithChildAsync(int number, LocalEvidenceProducerGate.Reservation grant, Task release)
+        {
+            var start = ProbeStart(Environment.ProcessPath!, Setting("CONFIG"), System.Reflection.Assembly.GetEntryAssembly()!.Location);
+            start.Environment["QUEUE_PROBE_MODE"] = "child";
+            start.Environment["QUEUE_PROBE_SLOT"] = grant.Slot.ToString();
+            start.Environment["QUEUE_PROBE_OWNER"] = grant.Owner.ToString();
+            start.Environment["QUEUE_PROBE_TICKET"] = grant.Ticket.ToString();
+            using var child = Process.Start(start) ?? throw new IOException("Could not start child.");
+            child.StandardInput.Close();
+            while (!File.Exists(Setting("READY")))
+            {
+                if (child.HasExited) throw new IOException("Child exited before readiness.");
+                await Task.Delay(30);
+            }
+            Emit("child", number, grant.Slot, grant.Owner, child.Id, null, grant.Ticket);
+            await release;
+            File.WriteAllText(Setting("RELEASE"), "stop");
+            await child.WaitForExitAsync();
+        }
+
+        private static async Task<int> RunChildAsync(int number)
+        {
+            var slot = int.Parse(Setting("SLOT"));
+            var owner = Guid.Parse(Setting("OWNER"));
+            var ticket = long.Parse(Setting("TICKET"));
+            File.WriteAllText(Setting("READY"), Environment.ProcessId.ToString());
+            while (!File.Exists(Setting("RELEASE")))
+            {
+                File.AppendAllText(Setting("HEARTBEAT"), ".");
+                await Task.Delay(100);
+            }
+            await TraceAsync("left", number, slot, owner, ticket);
+            return 0;
         }
 
         private sealed class WaitReporter(int number) : StringWriter

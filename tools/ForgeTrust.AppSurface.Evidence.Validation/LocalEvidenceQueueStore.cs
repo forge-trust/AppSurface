@@ -148,26 +148,39 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
                 || state.NextTicket <= 0 || state.Entries is null)
                 throw InvalidState();
 
-            long previous = 0;
-            var slots = new HashSet<int>();
-            var owners = new HashSet<Guid>();
-            var waiting = false;
-            foreach (var entry in state.Entries)
-            {
-                if (entry is null || entry.Owner == Guid.Empty || !owners.Add(entry.Owner)
-                    || entry.Ticket <= previous || entry.Ticket >= state.NextTicket
-                    || string.IsNullOrEmpty(entry.LeaseIdentity)
-                    || entry.Slot is < 0 or > LocalEvidenceProducerGate.Capacity
-                    || (entry.Slot == 0 ? entry.ReservedBytes != 0 : !LocalEvidenceDiskBudget.IsValidReservation(entry.ReservedBytes))
-                    || (entry.Slot == 0 ? entry.Uncertain : waiting || !slots.Add(entry.Slot)))
-                    throw InvalidState();
-                previous = entry.Ticket;
-                waiting |= entry.Slot == 0;
-            }
+            ValidateEntries(state);
             VerifyBinding();
             return new Transaction(this, lease, state.NextTicket, state.Entries);
         }
         catch { lease.Dispose(); throw; }
+    }
+
+    private static void ValidateEntries(Snapshot state)
+    {
+        long previous = 0;
+        var slots = new HashSet<int>();
+        var owners = new HashSet<Guid>();
+        var sawWaiter = false;
+        foreach (var entry in state.Entries)
+        {
+            if (entry is null || entry.Owner == Guid.Empty || !owners.Add(entry.Owner)
+                || entry.Ticket <= previous || entry.Ticket >= state.NextTicket
+                || string.IsNullOrEmpty(entry.LeaseIdentity))
+                throw InvalidState();
+            previous = entry.Ticket;
+
+            if (entry.Slot == 0)
+            {
+                if (entry.ReservedBytes != 0 || entry.Uncertain) throw InvalidState();
+                sawWaiter = true;
+                continue;
+            }
+
+            // A grant after a waiting ticket would mean that a caller jumped the queue.
+            if (sawWaiter || entry.Slot is < 1 or > LocalEvidenceProducerGate.Capacity
+                || !LocalEvidenceDiskBudget.IsValidReservation(entry.ReservedBytes) || !slots.Add(entry.Slot))
+                throw InvalidState();
+        }
     }
 
     private static IOException InvalidState() =>

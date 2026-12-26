@@ -197,7 +197,7 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         Directory.CreateDirectory(Control);
         var pending = PathUnder(Control, "run.pending-cleanup");
         var moved = PathUnder(Control, "original");
-        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        using var marker = CreateMarker(pending);
         File.Move(pending, moved);
         File.WriteAllText(pending, "replacement");
 
@@ -213,9 +213,7 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         var pending = PathUnder(Control, "run.pending-cleanup");
         for (var i = 0; i < 2; i++)
         {
-            using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-            marker.Write("output"u8);
-            marker.Flush();
+            using var marker = CreateMarker(pending, "output"u8);
             LocalEvidenceLifecycle.RetireControlFile(pending, marker);
         }
 
@@ -240,9 +238,7 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         Directory.CreateDirectory(Control);
         var pending = PathUnder(Control, "run.pending-cleanup");
         var displaced = PathUnder(Control, "displaced");
-        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-        marker.Write("original"u8);
-        marker.Flush();
+        using var marker = CreateMarker(pending, "original"u8);
 
         var error = Assert.Throws<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker,
             afterUnixMove: inactive =>
@@ -263,9 +259,7 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
     {
         var pending = PathUnder(Control, "run.pending-cleanup");
         var original = PathUnder(Git, "original");
-        using var marker = new FileStream(original, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-        marker.Write("keep"u8);
-        marker.Flush();
+        using var marker = CreateMarker(original, "keep"u8);
 
         Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
         Assert.False(Directory.Exists(Control));
@@ -280,11 +274,9 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         Directory.CreateDirectory(Control);
         var pending = PathUnder(Control, "run.pending-cleanup");
         var displaced = PathUnder(Control, "displaced");
-        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-        marker.Write("output"u8);
-        marker.Flush();
+        using var marker = CreateMarker(pending, "output"u8);
 
-        LocalEvidenceLifecycle.RetireControlFile(pending, marker, inactive =>
+        LocalEvidenceLifecycle.RetireControlFile(pending, marker, afterUnixVerification: inactive =>
         {
             Assert.Equal("output", File.ReadAllText(inactive));
             File.Move(inactive, displaced);
@@ -306,13 +298,27 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         var outside = Directory.CreateDirectory(PathUnder(_repository, "outside")).FullName;
         Directory.CreateSymbolicLink(PathUnder(Control, "retired"), outside);
         var pending = PathUnder(Control, "run.pending-cleanup");
-        using var marker = new FileStream(pending, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-        marker.Write("output"u8);
-        marker.Flush();
+        using var marker = CreateMarker(pending, "output"u8);
 
         Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
         Assert.Equal("output", File.ReadAllText(pending));
         Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+    }
+
+    private static FileStream CreateMarker(string path, ReadOnlySpan<byte> contents = default)
+    {
+        var marker = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        try
+        {
+            marker.Write(contents);
+            marker.Flush();
+            return marker;
+        }
+        catch
+        {
+            marker.Dispose();
+            throw;
+        }
     }
 
     [Fact]
