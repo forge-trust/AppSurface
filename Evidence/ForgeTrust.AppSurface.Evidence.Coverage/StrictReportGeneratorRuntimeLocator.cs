@@ -14,9 +14,9 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// </remarks>
 internal sealed class StrictReportGeneratorRuntimeLocator : IReportGeneratorPackageLocator
 {
-    internal const string Version = "5.5.10";
+    internal const string Version = "5.6.4";
     internal const string TargetFramework = "net10.0";
-    internal const string RelativeRuntimeDirectory = "appsurface-coverage-runtime/reportgenerator/5.5.10/net10.0";
+    internal const string RelativeRuntimeDirectory = $"appsurface-coverage-runtime/reportgenerator/{Version}/{TargetFramework}";
     private const string ManifestResourceName = "ForgeTrust.AppSurface.Evidence.Coverage.reportgenerator-runtime-manifest.json";
     private const string RuntimeManifestFileName = "runtime-manifest.json";
     private const string DiagnosticCode = "ASCOV140";

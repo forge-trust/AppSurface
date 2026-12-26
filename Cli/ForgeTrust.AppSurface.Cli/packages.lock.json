@@ -25,9 +25,9 @@
       },
       "ReportGenerator": {
         "type": "Direct",
-        "requested": "[5.5.10, )",
-        "resolved": "5.5.10",
-        "contentHash": "jtYGRv212OcCa6NUmHGEGcB3I8OBSpBjeywrivOWUG/VC1/Wb/v1GNP2Larx6yOUIulQveQ27U1R6nSuUSLXrw=="
+        "requested": "[5.6.4, )",
+        "resolved": "5.6.4",
+        "contentHash": "l7ws50ruKc0+Y8DTEA24aenfhP0rNgF9NWfg1fWo/dtiIddZY0i9c99FNf40rKXBIuI4+SboMgS81l9p3Db9Vw=="
       },
       "Google.Api.CommonProtos": {
         "type": "Transitive",

@@ -5202,7 +5202,7 @@ internal interface IReportGeneratorPackageLocator
 
 internal sealed class ReportGeneratorPackageLocator : IReportGeneratorPackageLocator
 {
-    internal const string Version = "5.5.10";
+    internal const string Version = StrictReportGeneratorRuntimeLocator.Version;
     private static readonly string[] TargetFrameworks = ["net10.0", "net9.0", "net8.0"];
     private readonly string _packageBaseDirectory;
     private readonly IReadOnlyList<string?> _packageRoots;
