@@ -10,15 +10,15 @@
       },
       "AngleSharp": {
         "type": "Direct",
-        "requested": "[1.11.3, 1.11.3]",
-        "resolved": "1.11.3",
-        "contentHash": "VTXXf7DLTrve51pM1oXc6FyzDc+vR5mQdbQnbDV5KWiO/QzwbdwSrCSdm6TajLH4eSvIb9ss86i/tbBEH9aZcw=="
+        "requested": "[1.11.4, 1.11.4]",
+        "resolved": "1.11.4",
+        "contentHash": "LYU+UxlKjeKNflWAum3Of3gyhvv5hZW8oXftKZhMlriHQ++7iqBS9vJx3rCVfayJWSyXPc3TqJYT0x79zPdT1w=="
       },
       "AngleSharp.Css": {
         "type": "Direct",
-        "requested": "[1.6.1, 1.6.1]",
-        "resolved": "1.6.1",
-        "contentHash": "Msu5W/zry7dwI/otmGvyCm+h+Ol/K9Etyjkf9XFxqyFs8wgvaJ9spF0SvlvPsLC3fLWDVpte3+LLhZUmD6XaCA==",
+        "requested": "[1.6.2, 1.6.2]",
+        "resolved": "1.6.2",
+        "contentHash": "d1Yd7/G+S5wEI0PkvqXR3r8eX15HWsjpTauB9aKRA/OmkqxMd236Lc0W+pAMOhRZOtfvtggk9rjw3E0NAbElAQ==",
         "dependencies": {
           "AngleSharp": "[1.11.0, 2.0.0)"
         }
