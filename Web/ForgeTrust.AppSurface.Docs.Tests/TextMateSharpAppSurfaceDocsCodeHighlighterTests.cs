@@ -53,6 +53,22 @@ public class TextMateSharpAppSurfaceDocsCodeHighlighterTests
         Assert.DoesNotContain(expectedLabel, pre.TextContent, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("xml", "<!-- 🪐 & <tag> -->\n<name>東京</name>")]
+    [InlineData("css", "/* 🪐 & <tag> */\n.title { color: red; }")]
+    [InlineData("js", "// 🪐 & <tag>\nconst café = 42;")]
+    public void Highlight_ShouldPreserveUnicodeAndMarkupAcrossTokenBoundaries(string language, string code)
+    {
+        var result = _highlighter.Highlight(new AppSurfaceDocsCodeBlock(code, language));
+
+        Assert.True(result.IsHighlighted);
+        var document = new HtmlParser().ParseDocument(result.Html);
+        var block = Assert.Single(document.QuerySelectorAll("pre code"));
+        Assert.Equal(code, block.TextContent);
+        Assert.NotNull(block.QuerySelector(".doc-token--comment"));
+        Assert.Null(block.QuerySelector("tag"));
+    }
+
     [Fact]
     public void Highlight_ShouldRenderUnknownLanguageAsEscapedPlainText()
     {
