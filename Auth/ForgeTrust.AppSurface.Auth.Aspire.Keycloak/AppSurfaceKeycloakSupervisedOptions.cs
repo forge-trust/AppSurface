@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Aspire.Hosting.ApplicationModel;
+using ForgeTrust.AppSurface.Auth.Keycloak;
 using ForgeTrust.AppSurface.Core;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
@@ -30,8 +31,25 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
     public string RuntimeImage { get; set; } = "mcr.microsoft.com/dotnet/sdk@sha256:de4fe90a98845d75910b9769662465c84de1a934665c431279d1382b2bddc02b";
     /// <summary>Gets or sets the pinned Keycloak image qualified by this profile.</summary>
     public string KeycloakImage { get; set; } = QualifiedKeycloakImage;
-    /// <summary>Internal inspection binding for the branded qualification fixture. Absent for ordinary runs.</summary>
-    internal SupervisedKeycloakBrandedImage? BrandedImage { get; set; }
+    /// <summary>Immutable launch binding captured by registration. Absent for ordinary runs.</summary>
+    internal SupervisedKeycloakBrandedImage? BrandedImage { get; private set; }
+
+    /// <summary>Checks an independent review and selects the inspected Linux ARM64 manifest for supervised launch.</summary>
+    /// <param name="review">Explicit approval of the captured plan, final image, public profile and optional test data.</param>
+    /// <param name="plan">The captured 26.8.2 Corretto Alpine security plan.</param>
+    /// <param name="evidence">Passing in-process inspection of that exact plan and final platform image.</param>
+    /// <param name="repair">Result of preparing the captured two-class OpenTelemetry API replacement.</param>
+    /// <returns>This options instance with <see cref="KeycloakImage"/> set to the reviewed reference.</returns>
+    /// <remarks>Call before registration and configure the matching Linux ARM64 login theme and baseline.
+    /// Use typed private bindings for credentials. Omit this call to keep the stock server.</remarks>
+    /// <exception cref="AppSurfaceKeycloakException">The candidate differs from the supported review.</exception>
+    public AppSurfaceKeycloakSupervisedOptions UseBrandedImage(AppSurfaceKeycloakBrandedImageReview review,
+        CapturedKeycloakPlan plan, VerifiedKeycloakImageEvidence evidence, OpenTelemetryApiRepair repair)
+    {
+        BrandedImage = SupervisedKeycloakBrandedImage.Bind(review, plan, evidence, repair);
+        KeycloakImage = review.Image.Value;
+        return this;
+    }
 
     /// <summary>Gets or sets the maximum transport startup wait; defaults to 120 seconds.</summary>
     public TimeSpan TransportReadyTimeout { get; set; } = TimeSpan.FromSeconds(120);

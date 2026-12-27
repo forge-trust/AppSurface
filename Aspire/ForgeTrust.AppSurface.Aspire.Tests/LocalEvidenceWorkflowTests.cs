@@ -1509,8 +1509,11 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        await GitAsync(fixture.Root, "branch", "comparison");
-        options = options with { Base = "comparison" };
+        if (reason == "comparison")
+        {
+            await GitAsync(fixture.Root, "branch", "comparison");
+            options = options with { Base = "comparison" };
+        }
         var runs = 0;
         var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
         {

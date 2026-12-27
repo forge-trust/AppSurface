@@ -423,7 +423,9 @@ internal static partial class PathPolicyCompilation
     }
 
     /// <summary>Reads each build's compiler query from a fresh file so restore warnings remain in the SDK log.</summary>
-    /// <remarks>MSBuild resolves the result name in <paramref name="resultDirectory"/> inside the isolated snapshot.
+    /// <remarks>Only the immediate compiler retry reuses this build's successful restore. Initial builds
+    /// still resolve the owner's lock, feed and references, even if another owner built it as a dependency.
+    /// MSBuild resolves the result name in <paramref name="resultDirectory"/> inside the isolated snapshot.
     /// Pass only a filename because dotnet build can strip quotes around paths containing commas or semicolons.</remarks>
     private static async Task<CompilerCapture> CaptureCompilerArgumentsAsync(CompilerWorkspace workspace,
         SdkStage stage, List<string> arguments, string resultDirectory, CancellationToken cancellationToken)
@@ -437,6 +439,7 @@ internal static partial class PathPolicyCompilation
         // Force it to execute while retaining normal SDK targets and project-reference resolution.
         workspace.ReportProgress?.Invoke("retrying compiler capture with incremental outputs disabled");
         var forceOutput = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".missing");
+        arguments.Add("--no-restore");
         arguments.Add("-p:NonExistentFile=" + PathPolicyMsBuild.EscapePath(forceOutput));
         return await BuildAsync(stage with
         {

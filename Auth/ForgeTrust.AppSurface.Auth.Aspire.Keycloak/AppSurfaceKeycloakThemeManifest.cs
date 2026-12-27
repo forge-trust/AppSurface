@@ -28,14 +28,18 @@ public sealed record AppSurfaceKeycloakThemeManifest(
 
     private static readonly HashSet<string> TemplateExtensions = new(StringComparer.OrdinalIgnoreCase) { ".ftl" };
 
+    /// <summary>The only JSON resource eligible for a captured, inspected branded login theme.</summary>
+    internal const string AssetCatalogPath = "login/resources/img/assets.json";
+
     /// <summary>
     /// Creates a deterministic manifest for a resolved Keycloak theme source directory.
     /// </summary>
     /// <param name="themeName">Validated Keycloak theme name.</param>
     /// <param name="sourceDirectory">Absolute source directory containing the theme's <c>login</c> directory.</param>
+    /// <param name="includeAssetCatalog">Allow the exact image catalog path pinned by a branded plan.</param>
     /// <returns>A deterministic manifest with ordinally sorted entries.</returns>
-    internal static AppSurfaceKeycloakThemeManifest Create(string themeName, string sourceDirectory)
-        => CreateSafely(themeName, sourceDirectory, AllowedExtensions, requireThemeProperties: true);
+    internal static AppSurfaceKeycloakThemeManifest Create(string themeName, string sourceDirectory, bool includeAssetCatalog = false)
+        => CreateSafely(themeName, sourceDirectory, AllowedExtensions, requireThemeProperties: true, includeAssetCatalog);
 
     internal static AppSurfaceKeycloakThemeManifest CreateTemplateBaseline(string themeName, string sourceDirectory)
         => CreateSafely(themeName, sourceDirectory, TemplateExtensions, requireThemeProperties: false);
@@ -100,11 +104,12 @@ public sealed record AppSurfaceKeycloakThemeManifest(
         string themeName,
         string sourceDirectory,
         IReadOnlySet<string> allowedExtensions,
-        bool requireThemeProperties)
+        bool requireThemeProperties,
+        bool includeAssetCatalog = false)
     {
         try
         {
-            return CreateCore(themeName, sourceDirectory, allowedExtensions, requireThemeProperties);
+            return CreateCore(themeName, sourceDirectory, allowedExtensions, requireThemeProperties, includeAssetCatalog);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -116,7 +121,8 @@ public sealed record AppSurfaceKeycloakThemeManifest(
         string themeName,
         string sourceDirectory,
         IReadOnlySet<string> allowedExtensions,
-        bool requireThemeProperties)
+        bool requireThemeProperties,
+        bool includeAssetCatalog)
     {
         if (!Path.IsPathFullyQualified(sourceDirectory) || !Directory.Exists(sourceDirectory))
         {
@@ -157,7 +163,7 @@ public sealed record AppSurfaceKeycloakThemeManifest(
             }
 
             var extension = Path.GetExtension(relativePath);
-            if (!allowedExtensions.Contains(extension))
+            if (!allowedExtensions.Contains(extension) && !(includeAssetCatalog && relativePath == AssetCatalogPath))
             {
                 throw SourceInvalid($"the source contains unsupported file '{relativePath}'.");
             }

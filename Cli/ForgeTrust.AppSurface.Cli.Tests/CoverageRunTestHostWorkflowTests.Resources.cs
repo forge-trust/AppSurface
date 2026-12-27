@@ -48,6 +48,9 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         };
 
         var result = await fixture.Workflow(runner).RunAsync(request, console, CancellationToken.None);
+        var probes = runner.Commands.Where(command => command[0] == "msbuild").ToArray();
+        Assert.Equal(2, probes.Length);
+        Assert.All(probes, probe => Assert.Contains("-getItem:TestHostResource", probe));
 
         Assert.True(result.Success);
         var build = Assert.Single(runner.Commands, command => command[0] == "build");
@@ -577,7 +580,7 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         using var fixture = Fixture.Create("");
         using var console = new FakeInMemoryConsole();
         var runner = fixture.ResourceRunner();
-        runner.PostBuildItems = items;
+        runner.AfterBuild = () => runner.PostBuildItems = items;
         await Assert.ThrowsAsync<CoverageExecutionException>(() => fixture.Workflow(runner).RunAsync(fixture.Request() with
         {
             Build = true,

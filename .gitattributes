@@ -7,6 +7,7 @@ Deployment/ForgeTrust.AppSurface.Deployment.GcpCloudRun.Tests/Fixtures/Execution
 # Schema generation verifies standalone documents byte for byte.
 Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.2.schema.json text eol=lf
 Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.3.schema.json text eol=lf
+Evidence/ForgeTrust.AppSurface.Evidence.Contracts/schemas/evidence-contracts-1.4.schema.json text eol=lf
 
 # Study reference fixtures are verified by their byte digests.
 .github/studies/issue-780/ordinary-reference.json text eol=lf

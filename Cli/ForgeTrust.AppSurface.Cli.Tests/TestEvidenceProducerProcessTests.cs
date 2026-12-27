@@ -198,18 +198,20 @@ public sealed class TestEvidenceProducerProcessTests
     }
 
     /// <summary>
-    /// One generated xunit project, four producer runs: a filter that selects only passing tests, the whole project
-    /// (a failing and a skipped test), a filter that selects only the skipped test, and a filter that matches nothing.
+    /// One generated xUnit build supplies four independent discovery runs. The filters select
+    /// passing tests, the whole project, the skipped test alone and no tests, respectively.
     /// </summary>
     [Fact]
     public async Task Producer_ShouldReconcileARealFixtureProjectEndToEnd()
     {
         using var directory = TestDirectory.Create();
-        var repository = Path.GetFullPath(Path.Join(directory.Path, "repo"));
-        var output = Path.GetFullPath(Path.Join(directory.Path, "output"));
+        var repository = TestPathUtils.PathUnder(directory.Path, "repo");
+        var output = TestPathUtils.PathUnder(directory.Path, "output");
         WriteFixtureProject(repository);
+        var runner = new FixtureToolchainRunner();
 
-        var passing = await RunAsync(repository, output, "FullyQualifiedName~Fixture.Tests.Sample.Pass|FullyQualifiedName~Hidden_marker_case", minimumTests: 3);
+        var passing = await RunAsync(runner, repository, output, "FullyQualifiedName~Fixture.Tests.Sample.Pass|FullyQualifiedName~Hidden_marker_case", minimumTests: 3);
+        runner.AssertLaunches("msbuild", "restore", "build", "discover", "run");
         AssertReason(TestRunReason.Complete, passing);
         Assert.Equal(EvidenceProducerOutcome.Passed, passing.Result.Outcome);
         Assert.Equal([EvidenceTestProducerContract.AssertionId], passing.Result.SatisfiedAssertionIds);
@@ -230,16 +232,19 @@ public sealed class TestEvidenceProducerProcessTests
         Assert.Contains("[1/1] running 4 tests", passing.Progress, StringComparison.Ordinal);
         Assert.False(Directory.Exists(passing.Scratch));
 
-        var whole = await RunAsync(repository, output, filter: null, minimumTests: null);
+        var whole = await RunAsync(runner, repository, output, filter: null, minimumTests: null);
+        runner.AssertLaunches("discover", "run");
         AssertReason(TestRunReason.TestsFailed, whole);
         Assert.Equal(EvidenceProducerOutcome.Failed, whole.Result.Outcome);
         Assert.Equal(new TestRunCounts(6, 5, 4, 1, 1), whole.Projects[0].Counts);
         Assert.Empty(whole.Result.SatisfiedAssertionIds);
 
-        var skipped = await RunAsync(repository, output, "FullyQualifiedName~Skipped_case", minimumTests: null);
+        var skipped = await RunAsync(runner, repository, output, "FullyQualifiedName~Skipped_case", minimumTests: null);
+        runner.AssertLaunches("discover", "run");
         AssertReason(TestRunReason.TestsSkipped, skipped);
 
-        var none = await RunAsync(repository, output, "FullyQualifiedName~No.Such.Test", minimumTests: null);
+        var none = await RunAsync(runner, repository, output, "FullyQualifiedName~No.Such.Test", minimumTests: null);
+        runner.AssertLaunches("discover");
         AssertReason(TestRunReason.EmptyDiscovery, none);
         Assert.Equal(EvidenceProducerOutcome.Failed, none.Result.Outcome);
         Assert.Equal("discover", none.Projects[0].Phase);
@@ -366,7 +371,7 @@ public sealed class TestEvidenceProducerProcessTests
         WriteFixtureProject(repository);
         directory.WriteFile("repo/tests/Fixture.Tests/CompileFailure.cs", "#error private fixture message");
 
-        var failed = await RunAsync(repository, output, filter: null, minimumTests: null);
+        var failed = await RunAsync(new FixtureToolchainRunner(), repository, output, filter: null, minimumTests: null);
 
         AssertReason(TestRunReason.BuildFailed, failed);
         Assert.Equal("build", Assert.Single(failed.Projects).Phase);
@@ -383,26 +388,27 @@ public sealed class TestEvidenceProducerProcessTests
     }
 
     private static async Task<FixtureRun> RunAsync(
+        FixtureToolchainRunner runner,
         string repository,
         string output,
         string? filter,
         int? minimumTests)
     {
-        var scratch = Path.Join(Path.GetDirectoryName(repository)!, "scratch-" + Guid.NewGuid().ToString("N"));
+        var scratch = TestPathUtils.PathUnder(Path.GetDirectoryName(repository)!, "scratch-" + Guid.NewGuid().ToString("N"));
         var progress = new StringWriter();
         var options = new TestEvidenceProducerOptions(repository)
         {
             ScratchRoot = scratch,
             DotnetPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : "dotnet",
-            DiagnosticsDirectory = Path.Join(output, "diagnostics"),
+            DiagnosticsDirectory = TestPathUtils.PathUnder(output, "diagnostics"),
             Progress = progress,
         };
-        var runner = new FixtureToolchainRunner();
         var source = new DotnetCliTestRunSource(runner, options.DotnetPath, options.Configuration, options.LockedMode);
         var producer = new TestEvidenceProducer("fixture-tests", options, source);
-        if (Directory.Exists(Path.Join(output, "artifacts")))
+        var artifacts = TestPathUtils.PathUnder(output, "artifacts");
+        if (Directory.Exists(artifacts))
         {
-            Directory.Delete(Path.Join(output, "artifacts"), recursive: true);
+            Directory.Delete(artifacts, recursive: true);
         }
 
         var result = await producer.ProduceAsync(
@@ -414,20 +420,50 @@ public sealed class TestEvidenceProducerProcessTests
     private sealed record FixtureRun(
         EvidenceProducerResult Result, IReadOnlyList<TestProjectOutcome> Projects, string Progress, string Scratch, string ToolchainDiagnostics);
 
+    /// <summary>Shares successful SDK setup only across sequential filters on one immutable fixture.</summary>
+    /// <remarks>Use a new runner after any edit. All discovery and execution calls still start real children.
+    /// The locked restore and lock drift journey uses the production runner throughout.</remarks>
     private sealed class FixtureToolchainRunner : IChildProcessRunner
     {
         private static readonly Regex ErrorCode = new(@"\berror\s+((?:CS|MSB|NETSDK|NU)[0-9]{4})\b", RegexOptions.CultureInvariant);
         private readonly BoundedChildProcessRunner _runner = new();
         private readonly List<string> _steps = [];
+        private readonly List<string> _launches = [];
+        private readonly Dictionary<string, (ChildProcessRequest Request, ChildProcessResult Result)> _setup = new(StringComparer.Ordinal);
+
+        /// <summary>Checks and clears the launches for the most recent sequential producer run.</summary>
+        /// <param name="expected">Expected setup, discovery and execution launches in order.</param>
+        internal void AssertLaunches(params string[] expected)
+        {
+            Assert.Equal(expected, _launches);
+            _launches.Clear();
+        }
 
         public string Diagnostics => string.Join(", ", _steps);
 
         public async Task<ChildProcessResult> RunAsync(ChildProcessRequest request, CancellationToken cancellationToken)
         {
-            var result = await _runner.RunAsync(request, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             var command = request.Arguments[0];
+            if (_setup.TryGetValue(command, out var prior))
+            {
+                Assert.Equal(prior.Request.FileName, request.FileName);
+                Assert.Equal(prior.Request.WorkingDirectory, request.WorkingDirectory);
+                Assert.Equal(prior.Request.Arguments, request.Arguments);
+                return prior.Result;
+            }
+
+            if (command == "test")
+            {
+                Assert.Contains("--no-build", request.Arguments);
+                _launches.Add(request.Arguments.Contains("--list-tests") ? "discover" : "run");
+            }
+            else _launches.Add(command);
+
+            var result = await _runner.RunAsync(request, cancellationToken);
             if (command is "msbuild" or "restore" or "build")
             {
+                if (result.SucceededWithCompleteOutput) _setup.Add(command, (request, result));
                 // Keep only toolchain metadata in assertion failures. Child logs can contain private fixture names.
                 var error = ErrorCode.Match(result.StandardError);
                 if (!error.Success)

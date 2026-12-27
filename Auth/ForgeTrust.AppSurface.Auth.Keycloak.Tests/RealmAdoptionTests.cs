@@ -8,7 +8,7 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 // protects: deliberate transfers for exact, reviewed identities with complete readback before any mutation.
 // fails_when: names alone confer authority, drift permits partial takeover or uncertain writes are repeated.
 // no_claim: scripted Admin API responses cannot prove server persistence or Google credential validity.
-public sealed class RealmAdoptionTests
+public sealed partial class RealmAdoptionTests
 {
     private static readonly Uri OriginUri = new("https://localhost:8443/");
     private static readonly RealmReconcileDesired Declaration = Desired(OriginUri);

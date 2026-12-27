@@ -7,17 +7,21 @@ web build retains its existing behavior.
 
 After `/proof` verifies the seed identity, the mixed build reads the issuer and subject from the authenticated
 ticket's `supervised.validated-issuer` and `supervised.validated-subject` properties. It accepts exactly one row in
-`public.app_subjects(issuer text, subject text, app_id text)` with the same issuer and subject and the exact app ID
-`mixed-resource-app-user`. The query uses parameters and `C` collation for exact text comparison. The database owner
-creates the table with a unique `(issuer, subject)` key and grants `fixture_reader` SELECT on the table.
+`public.app_subjects(issuer text, subject text, app_id text)` with the same issuer and subject and the exact
+application subject selected by the public fixture profile. The sample profile uses `mixed-resource-app-user` and
+the Skoolit profile uses its declared application subject. The query uses parameters and `C` collation for exact text
+comparison. The database owner creates the table with a unique `(issuer, subject)` key and grants `portal_reader`
+SELECT on the table.
 
-The web connects through `/var/run/postgresql` on port 5432 to database `postgres` as `fixture_reader`. Only the
-reader password is mounted at `/proof/database/password`. The file is UTF-8, at most 4,096 bytes, with an optional
-terminal newline. Other whitespace is preserved. Connections are unpooled, connection and command timeouts are
-three seconds, and the whole lookup has a five-second cancellation deadline. Missing or invalid credentials,
-database errors, absent or duplicate rows, mismatched IDs, and cancellation all deny the proof. No exception
-messages, connection strings, passwords, or query values are logged. The socket is private to the fixture and
-PostgreSQL must require password authentication on it.
+The web requires `PGDATABASE`, supplied by the [mixed AppHost](../host/Program.cs) as `school_portal`. An absent value or the `postgres` fallback
+fails closed. It connects through `/var/run/postgresql` on port 5432 to that explicitly selected database as
+`portal_reader`. Only the reader password is mounted at `/proof/database/password`. The file is UTF-8, at most 4,096
+bytes, with an optional terminal newline. Other whitespace is preserved. Connections are unpooled, connection and
+command timeouts are three seconds, and the whole lookup has a five-second cancellation deadline. Missing or invalid
+credentials, database errors, absent or duplicate rows, mismatched IDs, and cancellation all deny the proof. No
+exception messages, connection strings, passwords, or query values are logged. The socket is private to the fixture
+and PostgreSQL must require password authentication on it. The expected application subject is read from the mounted
+`/proof/public/config.json` profile, allowing the existing Skoolit fixture profile as well as the sample profile.
 
 ## Focused checks
 

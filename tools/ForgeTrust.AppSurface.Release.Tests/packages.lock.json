@@ -332,7 +332,7 @@
       "forgetrust.appsurface.release": {
         "type": "Project",
         "dependencies": {
-          "AngleSharp": "[1.11.3, 1.11.3]",
+          "AngleSharp": "[1.11.4, 1.11.4]",
           "CliFx": "[3.0.1, )",
           "ForgeTrust.AppSurface.Console": "[0.1.0, )",
           "ForgeTrust.AppSurface.ReleaseContracts": "[0.1.0, )",
@@ -351,9 +351,9 @@
       },
       "AngleSharp": {
         "type": "CentralTransitive",
-        "requested": "[1.11.3, 1.11.3]",
-        "resolved": "1.11.3",
-        "contentHash": "VTXXf7DLTrve51pM1oXc6FyzDc+vR5mQdbQnbDV5KWiO/QzwbdwSrCSdm6TajLH4eSvIb9ss86i/tbBEH9aZcw=="
+        "requested": "[1.11.4, 1.11.4]",
+        "resolved": "1.11.4",
+        "contentHash": "LYU+UxlKjeKNflWAum3Of3gyhvv5hZW8oXftKZhMlriHQ++7iqBS9vJx3rCVfayJWSyXPc3TqJYT0x79zPdT1w=="
       },
       "CliFx": {
         "type": "CentralTransitive",

@@ -65,12 +65,12 @@ public sealed class OpenTelemetryCompatibilityTests : IDisposable
         }
 
         var second = TestPathUtils.PathUnder(_root, "repeat.jar");
-        Assert.Equal(result, await ArchiveTransformer.RepairOpenTelemetryApiAsync(
+        Assert.Equal(result, await OpenTelemetryApiRepair.CreateAsync(
             (Source, original), (Replacement, pristine), second, default));
         await Assert.ThrowsAsync<InvalidDataException>(() => RepairAsync());
         Assert.Equal(result.DerivedSha256, Hash(Output));
         var unchanged = TestPathUtils.PathUnder(_root, "unchanged.jar");
-        await Assert.ThrowsAsync<InvalidDataException>(() => ArchiveTransformer.RepairOpenTelemetryApiAsync(
+        await Assert.ThrowsAsync<InvalidDataException>(() => OpenTelemetryApiRepair.CreateAsync(
             (Source, original), (Output, result.DerivedSha256), unchanged, default));
         Assert.False(File.Exists(unchanged));
     }
@@ -110,7 +110,7 @@ public sealed class OpenTelemetryCompatibilityTests : IDisposable
 
         Write(Source, source);
         Write(Replacement, updated);
-        await Assert.ThrowsAsync<InvalidDataException>(() => ArchiveTransformer.RepairOpenTelemetryApiAsync(
+        await Assert.ThrowsAsync<InvalidDataException>(() => OpenTelemetryApiRepair.CreateAsync(
             (Source, fault == "source-digest" ? Hash(Replacement) : Hash(Source)),
             (Replacement, fault == "replacement-digest" ? Hash(Source) : Hash(Replacement)), Output, default));
         Assert.Equal(2, Directory.GetFiles(_root).Length);
@@ -163,7 +163,7 @@ public sealed class OpenTelemetryCompatibilityTests : IDisposable
     }
 
     private Task<OpenTelemetryApiRepair> RepairAsync(CancellationToken token = default) =>
-        ArchiveTransformer.RepairOpenTelemetryApiAsync((Source, Hash(Source)), (Replacement, Hash(Replacement)), Output, token);
+        OpenTelemetryApiRepair.CreateAsync((Source, Hash(Source)), (Replacement, Hash(Replacement)), Output, token);
 
     private static void Write(string path, Dictionary<string, string> entries)
     {

@@ -208,6 +208,24 @@ public sealed class AppSurfaceKeycloakSupervisedDockerTests
     }
 
     [Fact]
+    public async Task FreshVolumeRequiresExactlyOneMatchingCreatorButReuseDoesNot()
+    {
+        if (OperatingSystem.IsWindows()) return; // The qualified daemon reports absolute POSIX mountpoints.
+        const string receipt = "\"appsurface.volume-creator\":\"owner\"";
+        var json = SyntheticDockerVolumeInspection.Serialize("wanted", "/volume")
+            .Replace("\"Labels\":null", "\"Labels\":{" + receipt + "}", StringComparison.Ordinal);
+        var docker = Docker((_, args) => Task.FromResult(args[1] == "ls" ? "wanted" : json));
+        Assert.NotNull(await docker.VolumeAsync("wanted", "owner", default));
+        Assert.NotNull(await docker.VolumeAsync("wanted", default));
+        await Assert.ThrowsAsync<IOException>(() => docker.VolumeAsync("wanted", "different", default));
+        json = json.Replace(receipt, receipt + "," + receipt, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<IOException>(() => docker.VolumeAsync("wanted", "owner", default));
+        json = SyntheticDockerVolumeInspection.Serialize("wanted", "/volume");
+        await Assert.ThrowsAsync<IOException>(() => docker.VolumeAsync("wanted", "owner", default));
+        Assert.NotNull(await docker.VolumeAsync("wanted", default));
+    }
+
+    [Fact]
     public async Task VolumeReturnsNullOnlyForSuccessfulAbsentSnapshotAndVerifiesInspect()
     {
         if (OperatingSystem.IsWindows()) return; // The qualified daemon reports absolute POSIX mountpoints.

@@ -325,30 +325,30 @@ public sealed partial class CoverageEvidenceProducerTests
     }
 
     [Fact]
-    public async Task RunAsync_ShouldPreserveLegacyExecutionDefaults()
+    public async Task RunAsync_DefaultsToReleaseWithoutManagedTestResults()
     {
         using var directory = TestDirectory.Create();
-        var solutionPath = Path.Join(directory.Path, "sample.slnx");
+        var solutionPath = TestPathUtils.PathUnder(directory.Path, "sample.slnx");
         await File.WriteAllTextAsync(solutionPath, "{}");
-        var projectPath = Path.Join(directory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
+        var projectPath = TestPathUtils.PathUnder(directory.Path, "tests", "Sample.Tests", "Sample.Tests.csproj");
         Directory.CreateDirectory(Path.GetDirectoryName(projectPath)!);
         await File.WriteAllTextAsync(projectPath, "<Project />");
         var processRunner = new PassingCoverageRunProcessRunner();
         var producer = CreateProducer(processRunner);
-        using var legacyStandardOutput = new StringWriter();
-        using var legacyStandardError = new StringWriter();
+        using var standardOutput = new StringWriter();
+        using var standardError = new StringWriter();
 
         var result = await producer.RunAsync(
             CreateDeclaration(),
             solutionPath,
-            Path.Join(directory.Path, "output"),
+            TestPathUtils.PathUnder(directory.Path, "output"),
             null,
-            CoverageTextWriters.Create(legacyStandardOutput, legacyStandardError),
+            CoverageTextWriters.Create(standardOutput, standardError),
             CancellationToken.None);
 
         Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
         Assert.Single(processRunner.TestArguments);
-        Assert.Contains("Debug", processRunner.TestArguments[0]);
+        Assert.Contains("Release", processRunner.TestArguments[0]);
         Assert.DoesNotContain(processRunner.TestArguments[0], argument => argument.StartsWith("--logger:junit;", StringComparison.Ordinal));
     }
 

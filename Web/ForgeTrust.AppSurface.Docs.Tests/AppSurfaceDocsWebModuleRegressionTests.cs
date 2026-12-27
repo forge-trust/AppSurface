@@ -743,7 +743,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         try
         {
-            var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+            var previewSourceRoot = CreatePreviewSourceTree(tempDirectory);
             var historicalTree = CreatePublishedReleaseNavigationTree(tempDirectory, "1.2.3");
             var currentTree = CreatePublishedReleaseNavigationTree(tempDirectory, "1.2.4");
             var historicalManifestSha256 = WriteReleaseManifest(historicalTree);
@@ -787,7 +787,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                     configuration.AddInMemoryCollection(
                         new Dictionary<string, string?>
                         {
-                            ["AppSurfaceDocs:Source:RepositoryRoot"] = repoRoot,
+                            ["AppSurfaceDocs:Source:RepositoryRoot"] = previewSourceRoot,
                             ["AppSurfaceDocs:Routing:DocsRootPath"] = "/docs/next",
                             ["AppSurfaceDocs:Versioning:Enabled"] = "true",
                             ["AppSurfaceDocs:Versioning:CatalogPath"] = catalogPath
@@ -838,7 +838,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         try
         {
-            var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+            var previewSourceRoot = CreatePreviewSourceTree(tempDirectory);
             var historicalTree = CreatePublishedReleaseNavigationTree(tempDirectory, "1.2.3");
             var currentTree = CreatePublishedReleaseNavigationTree(tempDirectory, "1.2.4");
             WritePublishedReleaseSearchIndex(historicalTree, "1.2.3");
@@ -884,7 +884,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                     configuration.AddInMemoryCollection(
                         new Dictionary<string, string?>
                         {
-                            ["AppSurfaceDocs:Source:RepositoryRoot"] = repoRoot,
+                            ["AppSurfaceDocs:Source:RepositoryRoot"] = previewSourceRoot,
                             ["AppSurfaceDocs:Routing:DocsRootPath"] = "/docs/next",
                             ["AppSurfaceDocs:Versioning:Enabled"] = "true",
                             ["AppSurfaceDocs:Versioning:CatalogPath"] = catalogPath
@@ -1409,7 +1409,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
 
         try
         {
-            var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
+            var previewSourceRoot = CreatePreviewSourceTree(tempDirectory);
             var brokenTree = TestPathUtils.PathUnder(tempDirectory, "broken");
             Directory.CreateDirectory(brokenTree);
             File.WriteAllText(TestPathUtils.PathUnder(brokenTree, "index.html"), "<html>broken</html>");
@@ -1444,7 +1444,7 @@ public class AppSurfaceDocsWebModuleRegressionTests
                     configuration.AddInMemoryCollection(
                         new Dictionary<string, string?>
                         {
-                            ["AppSurfaceDocs:Source:RepositoryRoot"] = repoRoot,
+                            ["AppSurfaceDocs:Source:RepositoryRoot"] = previewSourceRoot,
                             ["AppSurfaceDocs:Routing:DocsRootPath"] = "/docs/preview",
                             ["AppSurfaceDocs:Versioning:Enabled"] = "true",
                             ["AppSurfaceDocs:Versioning:CatalogPath"] = catalogPath

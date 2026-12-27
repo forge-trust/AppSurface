@@ -1,7 +1,7 @@
 # Protected slot and peer fixtures
 
 The dispatcher runs the ordinary N01–N03 procedure with `None`. Each private build
-runs one collision or allocation lifecycle case with the same entry and peer prerequisites. The bridge returns
+runs one broker replacement, collision, or allocation lifecycle case with the same entry and peer prerequisites. The bridge returns
 only the selected rows after execution and retained-byte verification. It keeps the
 original Linux root and platform checks, source and build receipts, owned process joins, worker/peer protocol, original deadline,
 and post-run physical rechecks intact.
@@ -47,6 +47,28 @@ If that fixture fails and the fixed retainer returns its archive, `execute_case`
 saves those unchanged bytes to the exclusive `native-private.tar` output before
 rethrowing the original failure. Save expiry, an occupied destination, or an I/O
 error cannot replace the original failure or produce a passing result.
+
+## Protected broker replacement
+
+The private N04 build uses the original supervisor, worker handshake, root identity checks, process joins, and
+protected deadline. The worker completes the real READY exchange with the original broker and keeps that broker PID
+pinned. To make its next STOP request, it connects to the passive local test peer at `n04.sock`, created beside the
+unchanged `control.sock` in the isolated broker directory. The test peer is selected only by the compile-fixed N04
+case. No runtime endpoint option is added, and the original socket is not swapped or replaced.
+
+An independent observer creates `n04.sock` exclusively, records both socket inode identities, and accepts the
+worker's connection. It compares the connection credentials with the worker's independently captured PID, UID, and
+GID. The worker's actual same-socket peer check detects the changed PID and returns `ASEVD402` before writing any
+request bytes. No STOP command goes through. The observer reads immediate EOF without sending a response. The retained
+receipt binds the worker's `ASEVD402` stderr, worker and peer PIDs, both socket identities, zero request bytes, zero
+response bytes, and EOF.
+
+The root procedure joins the original worker, observer, control server, and output streams, then rechecks the original
+`control.sock` and the added `n04.sock` against their recorded identities. The output and raw-results directories
+must remain empty, and no evidence files or claim may be published. The failed run leaves its accounts quarantined.
+The added socket remains in the disposable workspace so ordinary successful-run custody cannot admit the modified
+inventory. The [supervision acceptance matrix](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#protected-broker-replacement)
+records the observable requirements.
 
 ## Protected collisions
 

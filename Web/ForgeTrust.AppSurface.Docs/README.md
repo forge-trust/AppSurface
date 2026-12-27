@@ -3911,9 +3911,9 @@ The [Docs allowlist](https://github.com/forge-trust/AppSurface/blob/main/Web/For
 The [central package catalog](../../Directory.Packages.props) pins all three dependencies together.
 Existing applications can keep their registration and configuration unchanged.
 
-- `AngleSharp` `[1.11.3]`
+- `AngleSharp` `[1.11.4]`
 - `HtmlSanitizer` `[11.0.103]`
-- `AngleSharp.Css` `[1.6.1]`
+- `AngleSharp.Css` `[1.6.2]`
 
 Upgrade `HtmlSanitizer`, `AngleSharp`, and `AngleSharp.Css` together. The brackets prevent NuGet from silently selecting a different dependency graph. The [package artifact verification workflow](../../packages/README.md#maintainer-notes) requires every Docs dependency container in a stable package to contain all three exact identities once, rejecting missing, duplicate, versionless, prerelease, or ranged entries. It also restores the freshly packed Docs artifact in an independent locked consumer and records its mapped source configuration, lock file, assets graph, and SHA-512 evidence. [Issue #682](https://github.com/forge-trust/AppSurface/issues/682) established the stable graph verification policy.
 

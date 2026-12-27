@@ -46,12 +46,17 @@ public abstract class CoverageFanInTestRepository : IDisposable
     /// <summary>Describes the files in the initial commit and an optional second commit for patch tests.</summary>
     /// <param name="files">Repository-relative paths and contents, written only on first use.</param>
     /// <param name="edit">Optional tracked file replacement. Its parent is the expected diff base.</param>
-    protected CoverageFanInTestRepository((string Path, string Content)[] files, (string Path, string Content)? edit = null)
+    /// <param name="objectFormat">Explicit Git object format for format-sensitive cases. Omit to use Git's default.</param>
+    protected CoverageFanInTestRepository(
+        (string Path, string Content)[] files,
+        (string Path, string Content)? edit = null,
+        string? objectFormat = null)
     {
         _identity = new(async () =>
         {
             foreach (var (path, content) in files) _root.WriteFile(path, content);
-            await EvidenceGitTestRunner.RunAsync(Repository, "init");
+            await EvidenceGitTestRunner.RunAsync(Repository,
+                objectFormat is null ? ["init"] : ["init", $"--object-format={objectFormat}"]);
             await EvidenceGitTestRunner.RunAsync(Repository, "add", ".");
             await EvidenceGitTestRunner.RunIdentityFixtureAsync(Repository, "commit", "-m", "coverage baseline");
             if (edit is { } change)

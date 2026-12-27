@@ -26,7 +26,7 @@ notices:
   - id: cli-reportgenerator-tool-payload
     package_id: ForgeTrust.AppSurface.Cli
     component: ReportGenerator
-    version: 5.5.10
+    version: 5.6.4
     license: Apache-2.0
     source_url: https://github.com/danielpalme/ReportGenerator
     payload_patterns:
@@ -35,17 +35,17 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - ReportGenerator
-      - 5.5.10
+      - 5.6.4
       - Apache-2.0
     source_paths:
       - Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj
       - Directory.Packages.props
     version_source_path: Directory.Packages.props
-    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.5.10" />
+    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.6.4" />
   - id: evidence-coverage-reportgenerator-runtime
     package_id: ForgeTrust.AppSurface.Evidence.Coverage
     component: ReportGenerator
-    version: 5.5.10
+    version: 5.6.4
     license: Apache-2.0
     source_url: https://github.com/danielpalme/ReportGenerator
     payload_patterns:
@@ -54,14 +54,14 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - ReportGenerator
-      - 5.5.10
+      - 5.6.4
       - Apache-2.0
     source_paths:
       - Evidence/ForgeTrust.AppSurface.Evidence.Coverage/ForgeTrust.AppSurface.Evidence.Coverage.csproj
       - Evidence/ForgeTrust.AppSurface.Evidence.Coverage/reportgenerator-runtime-manifest.json
       - Directory.Packages.props
     version_source_path: Directory.Packages.props
-    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.5.10" />
+    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.6.4" />
   - id: docs-minisearch-embedded-runtime
     package_id: ForgeTrust.AppSurface.Docs
     component: MiniSearch

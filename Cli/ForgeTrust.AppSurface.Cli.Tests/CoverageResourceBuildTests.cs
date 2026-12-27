@@ -179,9 +179,15 @@ public sealed class CoverageResourceBuildTests
         Assert.Equal(["first"], state.ResourceEvaluations);
         state.RecordTargetEvaluation("net10.0", "second");
         Assert.Equal(["first", "second"], state.ResourceEvaluations);
+        Assert.Equal("project", state.FindTargetEvaluation(null));
+        Assert.Equal("first", state.FindTargetEvaluation("net8.0"));
+        Assert.Equal("second", state.FindTargetEvaluation("net10.0"));
+        Assert.Null(state.FindTargetEvaluation("net9.0"));
 
         state.ClearTargetEvaluations();
         Assert.Empty(state.ResourceEvaluations);
+        Assert.Null(state.FindTargetEvaluation(null));
+        Assert.Null(state.FindTargetEvaluation("net8.0"));
     }
 
     [Fact]

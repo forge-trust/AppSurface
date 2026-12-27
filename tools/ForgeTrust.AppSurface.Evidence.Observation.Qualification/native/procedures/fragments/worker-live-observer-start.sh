@@ -80,6 +80,7 @@
    observer_stage=worker-identity-closed
    run jq -jcS -n --argjson pid "$pid" --arg uid "$uid1" --arg gid "$gid1" --arg cg "$cg1" --arg ticks "$s1" '\''{pid:$pid,uid4:$uid,gid4:$gid,cgroup:$cg,start_time_ticks:$ticks,post_exec_image_pinned:true,exact_worker_arguments:true,ready_protocol_observed:false}'\'' >"$sample"
    sample_written=true; observer_stage=sample-written
+@N04_OBSERVER@
    left >/dev/null; exit 0
   fi
   run sleep .02

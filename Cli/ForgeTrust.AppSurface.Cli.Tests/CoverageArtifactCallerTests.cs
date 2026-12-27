@@ -47,6 +47,7 @@ public sealed class CoverageArtifactCallerTests
         Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
         Assert.Contains("coverage/assertion@1", result.SatisfiedAssertionIds, StringComparer.Ordinal);
         var testCommand = Assert.Single(runner.Commands, command => command[0] == "test");
+        Assert.Equal("Release", testCommand[Array.IndexOf(testCommand, "--configuration") + 1]);
         Assert.Contains("--collect:XPlat Code Coverage", testCommand);
         var resultsDirectoryIndex = Array.IndexOf(testCommand, "--results-directory");
         Assert.True(resultsDirectoryIndex >= 0);
@@ -179,11 +180,11 @@ public sealed class CoverageArtifactCallerTests
         CoverageDriver: CoverageRunDriver.Collector,
         RequireNonSandbox: false);
 
-    private static string Capability(string framework, string targetFrameworks, string? runSettingsFilePath = null, string configuration = "Release")
+    private static string Capability(string framework, string targetFrameworks, string? runSettingsFilePath = null)
     {
         var properties = new Dictionary<string, string?>
         {
-            ["Configuration"] = configuration,
+            ["Configuration"] = "Release",
             ["TargetFrameworks"] = targetFrameworks,
         };
         if (!string.IsNullOrEmpty(framework)) properties["TargetFramework"] = framework;
@@ -216,7 +217,7 @@ public sealed class CoverageArtifactCallerTests
 
     private sealed class RecordingCoverageRunProcessRunner : ICoverageRunProcessRunner
     {
-        public string OuterCapabilityOutput { get; init; } = Capability("net10.0", "net10.0", configuration: "Debug");
+        public string OuterCapabilityOutput { get; init; } = Capability("net10.0", "net10.0");
         public Dictionary<string, string> CapabilityOutputsByFramework { get; } = [];
         public List<string[]> Commands { get; } = [];
 

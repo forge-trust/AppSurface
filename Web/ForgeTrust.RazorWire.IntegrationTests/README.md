@@ -94,6 +94,13 @@ Each host keeps its own choice. Explicit providers and manual reload remain avai
 
 When adding AppSurface Docs browser coverage, use the shared fixture or `AppSurfaceDocsInProcessHost`. Avoid starting the standalone app as a child process from tests; that can rebuild unrelated projects during fixture startup and can hide stale output bugs during focused local test runs.
 
+The [redirect fixture](AppSurfaceDocsSourceRouteRedirectTests.cs) harvests the three real pages
+whose canonical paths it checks. The [consumer layout fixture](AppSurfaceDocsConsumerLayoutPlaywrightTests.cs)
+passes the evaluator page to `StartConsumerAsync` for search and navigation. Add any new destination
+to that fixture's include list. The [theme host](AppSurfaceDocsInProcessHost.cs) uses the MVC example
+on Linux and Windows. macOS visual comparisons need the full sidebar and index. The default
+standalone host keeps the full source selection on every platform.
+
 ### Contributor timestamp rendering
 
 The contributor-strip rendering regression uses [`AppSurfaceDocsContributorTimestampFixture`](AppSurfaceDocsContributorTimestampFixture.cs), a private source corpus served by the real Docs host. It supplies the documented [`contributor.last_updated_override`](../ForgeTrust.AppSurface.Docs/README.md#page-level-overrides) so the test always exercises a real server-rendered timestamp and the packaged browser formatter. The shared source-backed fixture continues to use Git freshness for its other tests. [Git freshness is optional and bounded](../ForgeTrust.AppSurface.Docs/README.md#contributor-provenance); do not require any particular page's timestamp from a large repository harvest or increase its production budget to satisfy a rendering test.

@@ -8,8 +8,78 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 
 [Trait("TestHost", "candidate-packaging")]
 [Collection(CandidatePackagingCollection.Name)]
-public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates)
+public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates, NativeConsumerTamperTests.ReportInputs reports)
+    : IClassFixture<NativeConsumerTamperTests.ReportInputs>
 {
+    /// <summary>Retains one successful collection for faults injected after the installed gate runs.</summary>
+    /// <remarks>The class runs serially. Only report faults on the same consumer commit and tool
+    /// bytes use this input. Every case still installs the tool, runs its gate, mutates private
+    /// files at EOF and verifies the producer's own failure receipt and cleanup.</remarks>
+    public sealed class ReportInputs
+    {
+        private sealed record Collection(string PackageHash, string Commit, EvidenceCommandResult Result,
+            IReadOnlyDictionary<string, byte[]> Files);
+
+        private Collection? _collection;
+
+        /// <summary>Executes the first collection, then materializes its unmodified reports in fresh workspaces.</summary>
+        /// <param name="request">The fixed two-project tamper consumer's coverage run command.</param>
+        /// <param name="runner">The current case's real command runner.</param>
+        /// <param name="packageHash">Digest of the package installed for this case.</param>
+        /// <param name="commit">Pinned revision of the private consumer clone.</param>
+        /// <param name="token">Cancellation for command execution and report copying.</param>
+        internal async Task<EvidenceCommandResult> CollectAsync(EvidenceCommandRequest request, EvidenceCommandRunner runner,
+            string packageHash, string commit, CancellationToken token)
+        {
+            var output = TestPathUtils.PathUnder(Directory.GetParent(request.WorkingDirectory)!.FullName, "coverage");
+            Assert.Equal(["coverage", "run", "--solution", "Consumer.slnx", "--configuration", "Release",
+                "--output", output, "--test-results", "junit", "--artifact-retention", "managed",
+                "--no-progress-timeout", "10m"], request.Arguments);
+            Assert.False(Directory.Exists(output));
+            if (_collection is { } saved)
+            {
+                Assert.Equal(saved.PackageHash, packageHash);
+                Assert.Equal(saved.Commit, commit);
+                foreach (var (relative, bytes) in saved.Files)
+                {
+                    var path = TestPathUtils.PathUnder(output, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    await File.WriteAllBytesAsync(path, bytes, token);
+                }
+                return saved.Result;
+            }
+
+            var result = await runner.RunAsync(request, token);
+            if (result.ExitCode != 0 || result.OutputTruncated) return result;
+
+            var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = 0 };
+            foreach (var entry in new DirectoryInfo(output).EnumerateFileSystemInfos("*", options))
+            {
+                Assert.False(entry.Attributes.HasFlag(FileAttributes.ReparsePoint));
+                // Leases, registrations and ownership markers belong to the original workspace.
+                if (entry is FileInfo file && !file.Name.StartsWith(".appsurface-", StringComparison.Ordinal))
+                    files.Add(Path.GetRelativePath(output, file.FullName), await File.ReadAllBytesAsync(file.FullName, token));
+            }
+            // The saved input must be healthy before any case can claim a manifest or retention fault.
+            Assert.Contains("coverage.cobertura.xml", files.Keys);
+            Assert.Contains("timings.json", files.Keys);
+            Assert.DoesNotContain("coverage-gate.json", files.Keys);
+            Assert.DoesNotContain("coverage-gate.md", files.Keys);
+            Assert.Empty(Directory.EnumerateFiles(output, "coverage-*.xml", SearchOption.AllDirectories));
+            Assert.Equal(3, files.Keys.Count(path => Path.GetFileName(path) == "coverage.cobertura.xml"));
+            var projects = Directory.GetDirectories(TestPathUtils.PathUnder(output, "projects"));
+            Assert.Equal(2, projects.Length);
+            foreach (var project in projects)
+            {
+                foreach (var name in new[] { "coverage-project.json", "dotnet-test.log", "coverage.cobertura.xml" })
+                    Assert.Contains(Path.GetRelativePath(output, TestPathUtils.PathUnder(project, name)), files.Keys);
+            }
+            _collection = new(packageHash, commit, result, files);
+            return result;
+        }
+    }
+
     // Value: protects=Consumer identity, artifact inventory and final source checks reject real journey tampering;
     // fails_when=The corresponding installed-byte, required-artifact or final-integrity guard is removed;
     // why_new=Positive installed journeys and pure input contracts do not force these post-command failures;
@@ -203,8 +273,14 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates)
                 Consumer: new ConsumerValidationOptions(source, sourceCommit, "Consumer.slnx",
                     ExpectedRequiredTestFragments: ["AlphaDecisionTests", "BetaDecisionTests"],
                     Environment: new Dictionary<string, string> { ["NATIVE_CONSUMER_TEST"] = "tamper" }));
+            // Never replay a positive journey, source-integrity check or package mutation.
+            Task<EvidenceCommandResult> RunAsync(EvidenceCommandRequest request, CancellationToken token) =>
+                expectedStage == "coverage" && request.Arguments is ["coverage", "run", ..]
+                    ? reports.CollectAsync(request, runner, candidateHash, sourceCommit, token)
+                    : runner.RunAsync(request, token);
+
             EvidenceProducerResult result;
-            await using (var producer = new InstalledConsumerProducer(settings, runner))
+            await using (var producer = new InstalledConsumerProducer(settings, RunAsync))
             {
                 result = await producer.ProduceAsync(context, CancellationToken.None);
                 Assert.True(mutationApplied, "The requested real journey mutation must occur before rejection. Last command output (bounded test diagnostic): " + diagnostics.Describe());

@@ -63,7 +63,11 @@ When [resource capacities](#run-scoped-resource-dispatch) apply, preflight uses 
 inputs for restore and evaluation. Output and runtime switches carry their SDK markers so a conditional
 settings file resolves the same way during discovery and execution. The post-build check refreshes
 reload choices while retaining the original host plan for [output verification](CoverageRunResources.cs).
-Each listing and execution still requires its own grant.
+The resource resolver reads the same fresh MSBuild response for the project and each selected inner
+framework. It checks resource items, target paths, framework selection and host drift before scheduling.
+A missing response gets its own query. Responses belong to a single execution state and are discarded
+after discovery. Passive projections and late inline builds can select different outputs and keep
+their separate queries. Each listing and execution still requires its own grant.
 
 When an implicit build runs separately, it replaces any previous project log. The test child sets
 `CoverageRunProcessRequest.AppendOutput` only after that build succeeds. This keeps both streams in
@@ -162,9 +166,9 @@ During [coverage fan-in](../../guides/coverage-fan-in.md#current-ci-path), fresh
 
 ### ReportGenerator runtime payload
 
-The private package carries the pinned ReportGenerator 5.5.10 `net10.0` runtime under `tools/net10.0/any/reportgenerator/5.5.10/net10.0/`. The package path is fixed even when a compatible consumer targets a platform such as `net10.0-windows`. Its build-transitive target copies the complete asset set, including `ReportGenerator.deps.json`, `ReportGenerator.runtimeconfig.json`, dependency assemblies, Windows sidecars, and the runtime manifest, beside the consuming assembly at `appsurface-coverage-runtime/reportgenerator/5.5.10/net10.0/`. Source project builds use the same restored package assets. The CLI tool package explicitly carries that same versioned payload at its own assembly-relative path.
+The private package carries the pinned [ReportGenerator 5.6.4](https://github.com/danielpalme/ReportGenerator/releases/tag/v5.6.4) `net10.0` runtime under `tools/net10.0/any/reportgenerator/5.6.4/net10.0/`. The package path is fixed even when a compatible consumer targets a platform such as `net10.0-windows`. Its build-transitive target copies the complete asset set, including `ReportGenerator.deps.json`, `ReportGenerator.runtimeconfig.json`, dependency assemblies, the browser-specific copy of `System.Text.Encodings.Web.dll`, and the [runtime manifest](https://github.com/forge-trust/AppSurface/blob/main/Evidence/ForgeTrust.AppSurface.Evidence.Coverage/reportgenerator-runtime-manifest.json), beside the consuming assembly at `appsurface-coverage-runtime/reportgenerator/5.6.4/net10.0/`. Source project builds use the same restored package assets. The CLI tool package explicitly carries that same versioned payload at its own assembly-relative path.
 
-New fan-in code should pass `new StrictReportGeneratorRuntimeLocator()` where `IReportGeneratorPackageLocator` is accepted. Its `ResolveReportGeneratorDll()` call anchors the manifest to the private assembly, requires the exact 5.5.10 / `net10.0` inventory, rejects missing, changed, extra, or version-skewed files, and returns the entry point only after complete preflight. It does not search PATH, a global tool, the NuGet cache, or a source checkout. Existing `CoverageRun` commands continue to use `ReportGeneratorPackageLocator` and keep their prior package-cache compatibility behavior.
+New fan-in code should pass `new StrictReportGeneratorRuntimeLocator()` where `IReportGeneratorPackageLocator` is accepted. Its `ResolveReportGeneratorDll()` call anchors the manifest to the private assembly, requires the exact 5.6.4 / `net10.0` inventory, rejects missing, changed, extra, or version-skewed files, and returns the entry point only after complete preflight. It does not search PATH, a global tool, the NuGet cache, or a source checkout. Existing `CoverageRun` commands continue to use `ReportGeneratorPackageLocator` and keep their prior package-cache compatibility behavior.
 
 The independent fan-in verifier validates native projection, composition, and gate arithmetic separately. For native single or indexed captures, original serialized collector class and method facts own the canonical projection. Every load/import independently derives that projection from the retained raw collector reports and checks class, method, line, occurrence, and fact identities plus root totals derived from retained class-line points. Collector root summaries can include compiler points absent from serialized classes; those summary-only points stay byte-exact in the raw originals but do not enter native measurements. The single-project form retains `collector.cobertura.xml`, `coverage.cobertura.xml`, and `manifest.json`; indexed native capture retains byte-exact originals with exact project mappings and timings. The optional `CoveragePath` on the single-project compatibility input is bounded and validated but never acts as a measurement oracle. Historical v2 single-report captures remain readable only when their existing facts and root totals already match the canonical raw-derived projection; folded, reconstructed, inflated, or otherwise mismatched projections must be recaptured from originals into fresh output. The primary aggregate gate remains a separate measurement: it uses the exact original normalized primary root counters, including summary-only compiler points. Composition keeps all primary records and denominators and adds supplementary raw facts conservatively; composed root totals derive from the full retained class-line points; patch metrics also inspect method points. See the [fan-in measurement contract](../../guides/coverage-fan-in.md#historical-v1-evidence) for the complete acceptance sequence.
 
@@ -262,6 +266,10 @@ For issue #899, six native lifecycle tests passed on macOS ARM64 for current-mou
 together at every metadata check. The directory is last so embedded newlines stay in the path.
 `VerifyMetadataAsync` returns the current format for the immediate diff read. Never reuse a prior
 observation across a proof boundary. Missing fields and shallow history prevent acceptance.
+The [engine](./CoverageFanInEngine.cs) uses the initialization check for the first checkout
+observation. Later source checks reread metadata, including the check immediately before publication.
+For each submodule, one Git invocation reads the commit and checkout root together. The engine
+checks both against the pinned values and requires a clean status before inspecting the child index.
 
 The supported [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md) maps frozen typed requests into internal `CoverageFanInEngineRequest`/`CoverageFanInExpected` snapshots. The engine returns an internal bounded result, not a CLI or Aspire object. The new facade has intentional friend access; consumers still cannot import orchestration, native filesystem, collector, gate or storage implementation types from this support package.
 

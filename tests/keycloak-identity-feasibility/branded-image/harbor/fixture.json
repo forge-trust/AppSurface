@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "theme": {
+    "name": "harbor",
+    "source": "theme/login",
+    "destination": "/opt/keycloak/themes/harbor/login"
+  },
+  "template_baseline": {
+    "source": "baseline/login/login.ftl",
+    "theme_path": "login/login.ftl",
+    "kind": "synthetic",
+    "sha256": "ac0bdaa0d337ac803434ec5c44e7f3769a4d2ed267ae347a2486d168dd5b9b2e"
+  },
+  "entrypoint": {
+    "source": "entrypoint.sh",
+    "destination": "/opt/keycloak/bin/harbor-entrypoint.sh",
+    "exec": "/opt/keycloak/bin/kc.sh",
+    "sha256": "c8090049cddb1233438e81051131f7c59897a04a2c1c183d3bc93e980055022b"
+  },
+  "public_settings": {
+    "HARBOR_PRIVACY_URL": "https://legal.harbor.example/privacy/",
+    "HARBOR_TERMS_URL": "https://legal.harbor.example/terms/",
+    "HARBOR_SUPPORT_URL": "https://desk.harbor.example/support/"
+  },
+  "protects": [
+    "The wrapper requires the three reviewed public URLs and forwards arguments unchanged.",
+    "The synthetic login template preserves the fixture form and binds only the three reviewed links."
+  ],
+  "fails_when": [
+    "A required URL is missing or differs from its exact approved value.",
+    "A consumer's baseline check finds different bytes in the captured source archive."
+  ],
+  "no_claim": [
+    "The captured source-image identity or baseline verification against its archive.",
+    "These assets alone qualify an image, browser login, or persistent volume."
+  ]
+}

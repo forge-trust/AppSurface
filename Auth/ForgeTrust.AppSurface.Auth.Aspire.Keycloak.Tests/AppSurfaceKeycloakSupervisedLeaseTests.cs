@@ -163,7 +163,7 @@ public sealed class AppSurfaceKeycloakSupervisedLeaseTests
             (_, _) => throw new InvalidOperationException("Marker writes must not call Docker."));
         var ownership = new SupervisedKeycloakOwnership(docker, "fixture-runtime", lease, reservation);
 
-        var update = Assert.Throws<QualifiedOwnershipFailure>(ownership.MarkStagingComplete);
+        var update = Assert.Throws<QualifiedOwnershipFailure>(() => ownership.MarkStagingComplete(null));
         Assert.Equal("MarkerChanged", update.Kind);
         Assert.False(lease.HasActive);
         Assert.False(ownership.Active.StagingComplete);

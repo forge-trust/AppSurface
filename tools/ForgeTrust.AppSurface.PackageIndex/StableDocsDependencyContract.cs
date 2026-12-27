@@ -20,9 +20,9 @@ internal static class StableDocsDependencyContract
     /// </summary>
     internal static IReadOnlyList<StableDocsPackageDependency> Dependencies { get; } =
     [
-        new("AngleSharp", "1.11.3"),
+        new("AngleSharp", "1.11.4"),
         new("HtmlSanitizer", "11.0.103"),
-        new("AngleSharp.Css", "1.6.1")
+        new("AngleSharp.Css", "1.6.2")
     ];
 
     /// <summary>

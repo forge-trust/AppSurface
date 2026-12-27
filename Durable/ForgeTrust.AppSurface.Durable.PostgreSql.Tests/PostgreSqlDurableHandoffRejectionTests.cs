@@ -498,7 +498,7 @@ public sealed class PostgreSqlDurableHandoffRejectionTests
                     lease.Parameters.AddWithValue("work_id", permit.Claim.WorkId.Value);
                     await lease.ExecuteNonQueryAsync();
                 }
-                var storeId = await lab.ScalarAsync<Guid>("SELECT store_id FROM appsurface_durable.store_metadata WHERE singleton;");
+                var storeId = lab.StoreId;
                 var fence = new PostgreSqlDurableWorkHandoffFence(lab.Database.DataSource,
                     new PostgreSqlDurableWorkOptions(lab.Epoch, storeId));
                 await CreateLedgerAsync(lab.Database.DataSource);
