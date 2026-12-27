@@ -1,6 +1,6 @@
 # Branch identity fixtures
 
-These reports are real Coverlet collector 10.0.1 output for [`Arms.cs.txt`](Arms.cs.txt). [`CoverageFanInBranchIdentityTests`](../../CoverageFanInBranchIdentityTests.cs) uses them to pin how the package-owned ReportGenerator 5.5.10 merge combines branch coverage from separate runs. The [single coverage profile design](../../../../docs/designs/coverage-single-profile.md) explains why that decides the fan-in merge input format.
+These reports are real Coverlet collector 10.0.1 output for [`Arms.cs.txt`](Arms.cs.txt). [`CoverageFanInBranchIdentityTests`](../../CoverageFanInBranchIdentityTests.cs) uses them to pin how the package-owned ReportGenerator 5.6.4 merge combines branch coverage from separate runs. The [single coverage profile design](../../../../docs/designs/coverage-single-profile.md) explains why that decides the fan-in merge input format.
 
 | Run | Test body | Branch arms taken |
 | --- | --- | --- |

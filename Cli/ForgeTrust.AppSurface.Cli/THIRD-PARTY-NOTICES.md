@@ -5,7 +5,7 @@ ForgeTrust.AppSurface.Cli includes the following third-party payloads in additio
 ## ReportGenerator
 
 - Package: `ReportGenerator`
-- Version: `5.5.10`
+- Version: `5.6.4`
 - License: Apache-2.0
 - Project: https://github.com/danielpalme/ReportGenerator
 - Packaged payload path: `tools/net10.0/any/reportgenerator/`

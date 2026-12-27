@@ -7,6 +7,7 @@ using System.Xml.Linq;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 using Npgsql;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
@@ -20,7 +21,7 @@ public sealed class InstalledCliToolCollection
 /// <summary>Proves the exact candidate CLI tool package against the real PostgreSQL doctor fixture.</summary>
 [Collection(InstalledCliToolCollection.Name)]
 [Trait("TestHost", "evidence-reuse")]
-public sealed class DurableDoctorInstalledToolTests
+public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
 {
     private const string CliPackageId = "ForgeTrust.AppSurface.Cli";
     private const string PostgreSqlPackageId = "ForgeTrust.AppSurface.Durable.PostgreSql";
@@ -62,300 +63,370 @@ public sealed class DurableDoctorInstalledToolTests
         var repositoryRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         var cliProject = TestPathUtils.PathUnder(
             repositoryRoot, "Cli", "ForgeTrust.AppSurface.Cli", "ForgeTrust.AppSurface.Cli.csproj");
-        var sourceProjects = FindProjectReferenceClosure(repositoryRoot, cliProject);
-        var protectedInputs = CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects);
-        var temporaryRoot = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-issue801-tool-{Guid.NewGuid():N}");
-        var artifactsPath = TestPathUtils.PathUnder(temporaryRoot, "artifacts");
-        var feedPath = TestPathUtils.PathUnder(temporaryRoot, "feed");
-        var toolPath = TestPathUtils.PathUnder(temporaryRoot, "tool");
-        var packagesPath = TestPathUtils.PathUnder(temporaryRoot, "packages");
-        var cliHomePath = TestPathUtils.PathUnder(temporaryRoot, "cli-home");
-        var nuGetConfigPath = TestPathUtils.PathUnder(temporaryRoot, "NuGet.Config");
-        var candidateVersion = $"0.1.0-issue801.g{Guid.NewGuid():N}";
-        Directory.CreateDirectory(temporaryRoot);
-        Directory.CreateDirectory(feedPath);
-        Directory.CreateDirectory(toolPath);
-        Directory.CreateDirectory(packagesPath);
-        Directory.CreateDirectory(cliHomePath);
+        var sourceProjects = FindProjectReferenceClosure(repositoryRoot, cliProject, out var packageProjects);
+        var protectedInputs = CaptureProtectedInputs(repositoryRoot, sourceProjects);
+        using var workspace = new CandidateWorkspace(repositoryRoot);
+        var (version, providerHash) = await PrepareCandidateAsync(workspace, cliProject, packageProjects, testDeadline.Token);
+        await InstallCandidateAsync(workspace, version, testDeadline.Token);
 
-        try
+        var stage = Stopwatch.StartNew();
+        AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, sourceProjects));
+        VerifyInstalledPackageIdentityAndDependencyBytes(workspace, providerHash, version);
+        ReportStage(stage, "input and package verification");
+
+        var tool = new InstalledTool(workspace);
+        await AssertInstalledCoverageStorageLifecycleAsync(workspace.TemporaryRoot, tool, testDeadline.Token);
+        ReportStage(stage, "coverage storage commands");
+
+        await using var fixture = await DurableDoctorFixture.CreateAsync();
+        await fixture.TrapPruneFunctionBodyAsync(testDeadline.Token);
+        var matrixRows = DurableDoctorV1Matrix.Load();
+        await AssertExecutableScenariosAsync(fixture, tool, matrixRows, testDeadline.Token);
+        await AssertInvalidArgumentsAsync(fixture, tool, Assert.Single(matrixRows, row => row.Id == "D28"), testDeadline.Token);
+        await AssertBrokenContractAsync(fixture, tool, Assert.Single(matrixRows, row => row.Id == "D27"), testDeadline.Token);
+        ReportStage(stage, "doctor scenarios");
+
+        await AssertInstalledFindingsAsync(matrixRows, tool, testDeadline.Token);
+        ReportStage(stage, "doctor findings");
+        await AssertCallerCancellationAsync(fixture, tool, Assert.Single(matrixRows, row => row.Id == "D26"), testDeadline.Token);
+
+        AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, sourceProjects));
+        ReportStage(stage, "cancellation and final input verification");
+    }
+
+    private async Task<(string Version, string ProviderHash)> PrepareCandidateAsync(
+        CandidateWorkspace workspace,
+        string cliProject,
+        IReadOnlyDictionary<string, string> packageProjects,
+        CancellationToken cancellationToken)
+    {
+        workspace.CreateDirectories();
+        if (Environment.GetEnvironmentVariable("APPSURFACE_DOCTOR_CANDIDATE_FEED") is { } source)
         {
-            await PackAndInstallCandidateAsync(
-                repositoryRoot,
-                cliProject,
-                artifactsPath,
-                feedPath,
-                toolPath,
-                packagesPath,
-                cliHomePath,
-                nuGetConfigPath,
-                candidateVersion,
-                sourceProjects,
-                testDeadline.Token);
+            var importTimer = Stopwatch.StartNew();
+            var revision = (await EvidenceGitTestRunner.RunAsync(workspace.RepositoryRoot, "rev-parse", "HEAD", "HEAD^{tree}"))
+                .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(2, revision.Length);
+            Assert.Equal(Environment.GetEnvironmentVariable("COVERAGE_SOURCE_COMMIT"), revision[0]);
+            var expected = new CandidateIdentity(
+                Version: Environment.GetEnvironmentVariable("COVERAGE_CLI_CANDIDATE_VERSION") ?? "",
+                Commit: revision[0],
+                Tree: revision[1],
+                Sdk: Environment.GetEnvironmentVariable("COVERAGE_SDK_VERSION") ?? "");
+            var providerHash = CopyDoctorCandidate(source, workspace.FeedPath, expected);
+            ReportStage(importTimer, "candidate verification and copy");
+            return (expected.Version, providerHash);
+        }
 
-            AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects));
+        var version = $"0.1.0-issue801.g{Guid.NewGuid():N}";
+        await PackCandidateAsync(workspace, cliProject, version, packageProjects, cancellationToken);
+        return (version, ReadBuiltProviderHash(workspace.ArtifactsPath));
+    }
 
-            VerifyInstalledPackageIdentityAndDependencyBytes(
-                feedPath,
-                toolPath,
-                packagesPath,
-                artifactsPath,
-                candidateVersion);
+    private static async Task AssertExecutableScenariosAsync(
+        DurableDoctorFixture fixture,
+        InstalledTool tool,
+        IReadOnlyList<DurableDoctorMatrixRow> matrixRows,
+        CancellationToken cancellationToken)
+    {
+        var executableCases = new[]
+        {
+            new InstalledScenario("D01", null, null, null, false),
+            new InstalledScenario("D02", DurableDoctorFixture.RuntimeWorkerId, null, null, false),
+            new InstalledScenario("D03", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(5), null, false),
+            // Value: D04 proves both a 14-second seeded heartbeat bracketed by PostgreSQL's clock and a synchronized
+            // fresh-heartbeat observation after the child starts; exact equality remains the pure-matrix boundary.
+            new InstalledScenario("D04", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(14), null, false),
+            new InstalledScenario("D05", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(17), null, false),
+            new InstalledScenario("D06", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, null, true),
+            new InstalledScenario("D07", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, OtherEpoch, false, OtherEpoch),
+            new InstalledScenario("D08", null, null, null, false, OtherEpoch),
+            new InstalledScenario("D09", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, OtherEpoch, false),
+            new InstalledScenario("D10", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(-2), null, false),
+            new InstalledScenario("D24", null, null, null, false, null, true),
+            new InstalledScenario("D25", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, null, false, null, true),
+        };
+        Assert.Equal(Enumerable.Range(1, 10).Select(static number => $"D{number:00}"),
+            executableCases.Take(10).Select(static scenario => scenario.MatrixId));
 
-            await AssertInstalledCoverageStorageLifecycleAsync(
-                temporaryRoot,
-                toolPath,
-                packagesPath,
-                cliHomePath,
-                testDeadline.Token);
+        foreach (var scenario in executableCases)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var row = Assert.Single(matrixRows, candidate => candidate.Id == scenario.MatrixId);
+            await ConfigureScenarioAsync(fixture, scenario, cancellationToken);
+            var before = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
+            var connectionString = scenario.Unavailable
+                ? CreateUnavailableConnectionString(fixture.RuntimeConnectionString)
+                : fixture.RuntimeConnectionString;
+            // Exact 15s equality belongs to the pure matrix. A real child can cross the
+            // boundary after seeding; bracket its observation with the same database clock.
+            var boundaryHeartbeat = scenario.MatrixId == "D04"
+                ? await fixture.ReadHeartbeatAsync(cancellationToken: cancellationToken)
+                : null;
+            DateTimeOffset? earliestObservation = scenario.MatrixId == "D04"
+                ? await fixture.ReadDatabaseTimeAsync(cancellationToken)
+                : null;
+            var run = await RunDoctorAsync(
+                tool,
+                connectionString,
+                fixture.RuntimeEpoch,
+                scenario.WorkerId,
+                json: true,
+                extraArguments: [],
+                cancellationToken);
 
-            await using var fixture = await DurableDoctorFixture.CreateAsync();
-            await fixture.TrapPruneFunctionBodyAsync(testDeadline.Token);
-
-            var matrixRows = DurableDoctorV1Matrix.Load();
-            var installedExecutable = GetInstalledExecutable(toolPath);
-            var customConnectionName = $"ISSUE801_{Guid.NewGuid():N}_CONNECTION";
-            var customEpochName = $"ISSUE801_{Guid.NewGuid():N}_EPOCH";
-            var processEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
-
-            var executableCases = new[]
+            if (scenario.MatrixId == "D04")
             {
-                new InstalledScenario("D01", null, null, null, false),
-                new InstalledScenario("D02", DurableDoctorFixture.RuntimeWorkerId, null, null, false),
-                new InstalledScenario("D03", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(5), null, false),
-                // Value: D04 proves both a 14-second seeded heartbeat bracketed by PostgreSQL's clock and a synchronized
-                // fresh-heartbeat observation after the child starts; exact equality remains the pure-matrix boundary.
-                new InstalledScenario("D04", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(14), null, false),
-                new InstalledScenario("D05", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(17), null, false),
-                new InstalledScenario("D06", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, null, true),
-                new InstalledScenario("D07", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, OtherEpoch, false, OtherEpoch),
-                new InstalledScenario("D08", null, null, null, false, OtherEpoch),
-                new InstalledScenario("D09", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, OtherEpoch, false),
-                new InstalledScenario("D10", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.FromSeconds(-2), null, false),
-                new InstalledScenario("D24", null, null, null, false, null, true),
-                new InstalledScenario("D25", DurableDoctorFixture.RuntimeWorkerId, TimeSpan.Zero, null, false, null, true),
-            };
-            Assert.Equal(Enumerable.Range(1, 10).Select(static number => $"D{number:00}"),
-                executableCases.Take(10).Select(static scenario => scenario.MatrixId));
+                var latestObservation = await fixture.ReadDatabaseTimeAsync(cancellationToken);
+                row = AssertBoundaryHeartbeatOutput(
+                    run, matrixRows, Assert.IsType<DurableDoctorHeartbeat>(boundaryHeartbeat),
+                    earliestObservation!.Value, latestObservation);
+            }
+            AssertJsonProcessOutput(run, row, connectionString, tool,
+                scenario.WorkerId is null ? null : TimeSpan.FromSeconds(15));
+            var after = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
+            Assert.Equal(before, after);
 
-            foreach (var scenario in executableCases)
+            if (scenario.MatrixId == "D04")
             {
-                testDeadline.Token.ThrowIfCancellationRequested();
-                var row = Assert.Single(matrixRows, candidate => candidate.Id == scenario.MatrixId);
-                await ConfigureScenarioAsync(fixture, scenario, testDeadline.Token);
-                var before = await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token);
-                var connectionString = scenario.Unavailable
-                    ? CreateUnavailableConnectionString(fixture.RuntimeConnectionString)
-                    : fixture.RuntimeConnectionString;
-                // Exact 15s equality belongs to the pure matrix. A real child can cross the
-                // boundary after seeding; bracket its observation with the same database clock.
-                var boundaryHeartbeat = scenario.MatrixId == "D04"
-                    ? await fixture.ReadHeartbeatAsync(cancellationToken: testDeadline.Token)
-                    : null;
-                DateTimeOffset? earliestObservation = scenario.MatrixId == "D04"
-                    ? await fixture.ReadDatabaseTimeAsync(testDeadline.Token)
-                    : null;
-                var run = await RunDoctorAsync(
-                    installedExecutable,
-                    toolPath,
-                    processEnvironment,
-                    customConnectionName,
-                    customEpochName,
-                    connectionString,
+                var synchronized = await RunFreshBoundaryDoctorAsync(
+                    fixture,
+                    tool,
+                    fixture.RuntimeConnectionString,
                     fixture.RuntimeEpoch,
-                    scenario.WorkerId,
-                    json: true,
-                    extraArguments: [],
-                    testDeadline.Token);
-
-                if (scenario.MatrixId == "D04")
-                {
-                    var latestObservation = await fixture.ReadDatabaseTimeAsync(testDeadline.Token);
-                    row = AssertBoundaryHeartbeatOutput(
-                        run, matrixRows, Assert.IsType<DurableDoctorHeartbeat>(boundaryHeartbeat),
-                        earliestObservation!.Value, latestObservation);
-                }
-                AssertDoctorProcessOutput(run, row, connectionString, "json", customConnectionName, customEpochName,
-                    scenario.WorkerId is null ? null : TimeSpan.FromSeconds(15));
-                var after = await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token);
-                Assert.Equal(before, after);
-
-                if (scenario.MatrixId == "D04")
-                {
-                    var synchronized = await RunFreshBoundaryDoctorAsync(
-                        fixture,
-                        installedExecutable,
-                        toolPath,
-                        processEnvironment,
-                        customConnectionName,
-                        customEpochName,
-                        fixture.RuntimeConnectionString,
-                        fixture.RuntimeEpoch,
-                        scenario.WorkerId!,
-                        testDeadline.Token);
-                    var exactBoundaryRow = Assert.Single(matrixRows, static candidate => candidate.Id == "D04");
-                    AssertDoctorProcessOutput(
-                        synchronized.Run,
-                        exactBoundaryRow,
-                        synchronized.ConnectionString,
-                        "json",
-                        customConnectionName,
-                        customEpochName,
-                        TimeSpan.FromSeconds(15));
-                    Assert.Equal(
-                        synchronized.Before,
-                        await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token));
-                }
-
-                if (scenario.MatrixId is "D01" or "D06")
-                {
-                    var textRun = await RunDoctorAsync(
-                        installedExecutable,
-                        toolPath,
-                        processEnvironment,
-                        customConnectionName,
-                        customEpochName,
-                        fixture.RuntimeConnectionString,
-                        fixture.RuntimeEpoch,
-                        scenario.WorkerId,
-                        json: false,
-                        extraArguments: [],
-                        testDeadline.Token);
-                    AssertTextProcessOutput(textRun, row, fixture.RuntimeConnectionString, customConnectionName, customEpochName);
-                    Assert.Equal(before, await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token));
-                }
+                    scenario.WorkerId!,
+                    cancellationToken);
+                var exactBoundaryRow = Assert.Single(matrixRows, static candidate => candidate.Id == "D04");
+                AssertJsonProcessOutput(
+                    synchronized.Run,
+                    exactBoundaryRow,
+                    synchronized.ConnectionString,
+                    tool,
+                    TimeSpan.FromSeconds(15));
+                Assert.Equal(
+                    synchronized.Before,
+                    await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
             }
 
-            var invalidRow = Assert.Single(matrixRows, static row => row.Id == "D28");
-            var invalidBefore = await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token);
-            var invalidRun = await RunDoctorAsync(
-                installedExecutable,
-                toolPath,
-                processEnvironment,
-                customConnectionName,
-                customEpochName,
+            if (scenario.MatrixId is "D01" or "D06")
+            {
+                var textRun = await RunDoctorAsync(
+                    tool,
+                    fixture.RuntimeConnectionString,
+                    fixture.RuntimeEpoch,
+                    scenario.WorkerId,
+                    json: false,
+                    extraArguments: [],
+                    cancellationToken);
+                AssertTextProcessOutput(textRun, row, fixture.RuntimeConnectionString, tool);
+                Assert.Equal(before, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
+            }
+        }
+    }
+
+    private static async Task AssertInvalidArgumentsAsync(
+        DurableDoctorFixture fixture,
+        InstalledTool tool,
+        DurableDoctorMatrixRow invalidRow,
+        CancellationToken cancellationToken)
+    {
+        var invalidBefore = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
+        var invalidRun = await RunDoctorAsync(
+            tool,
+            fixture.RuntimeConnectionString,
+            fixture.RuntimeEpoch,
+            workerId: null,
+            json: true,
+            extraArguments: ["--unknown-option"],
+            cancellationToken);
+        AssertJsonProcessOutput(invalidRun, invalidRow, fixture.RuntimeConnectionString, tool, null);
+        Assert.Equal(invalidBefore, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
+
+        var invalidTextRun = await RunDoctorAsync(
+            tool, fixture.RuntimeConnectionString, fixture.RuntimeEpoch,
+            workerId: null, json: false, extraArguments: ["--unknown-issue801-sentinel"], cancellationToken);
+        Assert.False(invalidTextRun.TimedOut);
+        Assert.Equal(invalidRow.ExitCode, invalidTextRun.ExitCode);
+        AssertOutputDoesNotExposeSecrets(invalidTextRun, fixture.RuntimeConnectionString);
+        Assert.Empty(invalidTextRun.StandardError);
+        Assert.StartsWith("Diagnosis: invalid-input (exit 3)\n", invalidTextRun.StandardOutput, StringComparison.Ordinal);
+        Assert.EndsWith("\n", invalidTextRun.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("ASDUR413", invalidTextRun.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("'appsurface' 'durable' 'doctor' '--help'", invalidTextRun.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("--unknown-issue801-sentinel", invalidTextRun.StandardOutput, StringComparison.Ordinal);
+        Assert.Equal(invalidBefore, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
+    }
+
+    private static async Task AssertBrokenContractAsync(
+        DurableDoctorFixture fixture,
+        InstalledTool tool,
+        DurableDoctorMatrixRow contractRow,
+        CancellationToken cancellationToken)
+    {
+        await fixture.MutateAsync(
+            "ALTER TABLE appsurface_durable.store_metadata RENAME COLUMN minimum_reader_version TO issue801_reader_contract_break",
+            cancellationToken);
+        try
+        {
+            var contractBefore = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
+            var contractRun = await RunDoctorAsync(
+                tool,
                 fixture.RuntimeConnectionString,
                 fixture.RuntimeEpoch,
                 workerId: null,
                 json: true,
-                extraArguments: ["--unknown-option"],
-                testDeadline.Token);
-            AssertDoctorProcessOutput(invalidRun, invalidRow, fixture.RuntimeConnectionString, "json", customConnectionName, customEpochName, null);
-            Assert.Equal(invalidBefore, await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token));
-
-            var invalidTextRun = await RunDoctorAsync(
-                installedExecutable, toolPath, processEnvironment,
-                customConnectionName, customEpochName, fixture.RuntimeConnectionString, fixture.RuntimeEpoch,
-                workerId: null, json: false, extraArguments: ["--unknown-issue801-sentinel"], testDeadline.Token);
-            Assert.False(invalidTextRun.TimedOut);
-            Assert.Equal(invalidRow.ExitCode, invalidTextRun.ExitCode);
-            AssertOutputDoesNotExposeSecrets(invalidTextRun, fixture.RuntimeConnectionString);
-            Assert.Empty(invalidTextRun.StandardError);
-            Assert.StartsWith("Diagnosis: invalid-input (exit 3)\n", invalidTextRun.StandardOutput, StringComparison.Ordinal);
-            Assert.EndsWith("\n", invalidTextRun.StandardOutput, StringComparison.Ordinal);
-            Assert.Contains("ASDUR413", invalidTextRun.StandardOutput, StringComparison.Ordinal);
-            Assert.Contains("'appsurface' 'durable' 'doctor' '--help'", invalidTextRun.StandardOutput, StringComparison.Ordinal);
-            Assert.DoesNotContain("--unknown-issue801-sentinel", invalidTextRun.StandardOutput, StringComparison.Ordinal);
-            Assert.Equal(invalidBefore, await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token));
-
-            var contractRow = Assert.Single(matrixRows, static row => row.Id == "D27");
-            await fixture.MutateAsync(
-                "ALTER TABLE appsurface_durable.store_metadata RENAME COLUMN minimum_reader_version TO issue801_reader_contract_break",
-                testDeadline.Token);
-            try
-            {
-                var contractBefore = await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token);
-                var contractRun = await RunDoctorAsync(
-                    installedExecutable,
-                    toolPath,
-                    processEnvironment,
-                    customConnectionName,
-                    customEpochName,
-                    fixture.RuntimeConnectionString,
-                    fixture.RuntimeEpoch,
-                    workerId: null,
-                    json: true,
-                    extraArguments: [],
-                    testDeadline.Token);
-                AssertDoctorProcessOutput(contractRun, contractRow, fixture.RuntimeConnectionString, "json", customConnectionName, customEpochName, null);
-                AssertTerminalCategories(contractRun.StandardOutput, contractRow);
-                Assert.Equal(contractBefore, await fixture.ReadDurableStateFingerprintAsync(testDeadline.Token));
-            }
-            finally
-            {
-                await fixture.MutateAsync(
-                    "ALTER TABLE appsurface_durable.store_metadata RENAME COLUMN issue801_reader_contract_break TO minimum_reader_version",
-                    testDeadline.Token);
-            }
-
-            await AssertSchemaFindingFamiliesAsync(
-                installedExecutable,
-                toolPath,
-                processEnvironment,
-                customConnectionName,
-                customEpochName,
-                testDeadline.Token);
-
-            await AssertRetentionAndCredentialFindingFamiliesAsync(
-                installedExecutable,
-                toolPath,
-                processEnvironment,
-                customConnectionName,
-                customEpochName,
-                testDeadline.Token);
-
-            await AssertCallerCancellationAsync(
-                fixture,
-                installedExecutable,
-                toolPath,
-                processEnvironment,
-                customConnectionName,
-                customEpochName,
-                testDeadline.Token);
-
-            AssertProtectedInputsUnchanged(protectedInputs, CaptureProtectedInputs(repositoryRoot, cliProject, sourceProjects));
+                extraArguments: [],
+                cancellationToken);
+            AssertJsonProcessOutput(contractRun, contractRow, fixture.RuntimeConnectionString, tool, null);
+            Assert.NotEmpty(contractRow.TerminalCategories);
+            Assert.Equal(contractBefore, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
         }
         finally
         {
-            TryDeleteTemporaryDirectory(temporaryRoot);
+            await fixture.MutateAsync(
+                "ALTER TABLE appsurface_durable.store_metadata RENAME COLUMN issue801_reader_contract_break TO minimum_reader_version",
+                cancellationToken);
         }
     }
 
-    private static async Task PackAndInstallCandidateAsync(
-        string repositoryRoot,
+    private void ReportStage(Stopwatch timer, string stage)
+    {
+        output.WriteLine($"Installed candidate {stage} took {timer.ElapsedMilliseconds} ms.");
+        timer.Restart();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("commit")]
+    [InlineData("tree")]
+    [InlineData("sdk")]
+    [InlineData("version")]
+    [InlineData("packageSha256")]
+    [InlineData("providerSha256")]
+    [InlineData("providerAssemblySha512")]
+    public void DoctorCandidateRequiresMatchingSourceAndBothPrivateArchives(string? changed)
+    {
+        using var directory = TestDirectory.Create();
+        var source = Directory.CreateDirectory(TestPathUtils.PathUnder(directory.Path, "source")).FullName;
+        var doctor = Directory.CreateDirectory(TestPathUtils.PathUnder(source, "doctor")).FullName;
+        var feed = Directory.CreateDirectory(TestPathUtils.PathUnder(directory.Path, "private")).FullName;
+        const string version = "0.1.0-ci.1";
+        const string sdk = "10.0.405";
+        var commit = new string('a', 40);
+        var tree = new string('b', 40);
+        var expected = new CandidateIdentity(version, commit, tree, sdk);
+        byte[] assembly = [1, 2, 3];
+        var manifest = new JsonObject
+        {
+            ["schemaVersion"] = 1,
+            ["commit"] = commit,
+            ["tree"] = tree,
+            ["sdk"] = sdk,
+            ["version"] = version,
+            ["packageSha256"] = WritePackage(source, CliPackageId, "tools"),
+            ["providerSha256"] = WritePackage(doctor, PostgreSqlPackageId, "lib"),
+            ["providerAssemblySha512"] = Convert.ToHexStringLower(SHA512.HashData(assembly)),
+        };
+        if (changed is not null) manifest[changed] = new string('0', manifest[changed]!.GetValue<string>().Length);
+        File.WriteAllText(TestPathUtils.PathUnder(source, "candidate.json"), manifest.ToJsonString());
+        if (changed is not null)
+        {
+            Assert.Throws<Xunit.Sdk.EqualException>(() => CopyDoctorCandidate(source, feed, expected));
+            return;
+        }
+
+        Assert.Equal(Convert.ToHexString(SHA512.HashData(assembly)), CopyDoctorCandidate(source, feed, expected));
+        Assert.Equal(HashFile(FindPackage(source, CliPackageId, version)), HashFile(FindPackage(feed, CliPackageId, version)));
+        Assert.Equal(HashFile(FindPackage(doctor, PostgreSqlPackageId, version)), HashFile(FindPackage(feed, PostgreSqlPackageId, version)));
+
+        string WritePackage(string root, string id, string prefix)
+        {
+            var path = TestPathUtils.PathUnder(root, $"{id}.{version}.nupkg");
+            using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+            {
+                using (var spec = zip.CreateEntry(id + ".nuspec").Open())
+                    new XDocument(new XElement("package", new XElement("metadata", new XElement("id", id),
+                        new XElement("version", version), new XElement("repository", new XAttribute("commit", commit))))).Save(spec);
+                using var library = zip.CreateEntry($"{prefix}/net10.0/{ProviderAssemblyName}").Open();
+                library.Write(assembly);
+            }
+            return Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+        }
+    }
+
+    private sealed record CandidateIdentity(string Version, string Commit, string Tree, string Sdk);
+
+    // A supplied feed is mandatory once selected. Never hide a stale or incomplete producer by rebuilding.
+    private static string CopyDoctorCandidate(string source, string feedPath, CandidateIdentity expected)
+    {
+        Assert.True(Path.IsPathFullyQualified(source));
+        Assert.True(expected.Version.Length is > 0 and <= 128 &&
+            expected.Version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+'));
+        Assert.NotEmpty(expected.Sdk);
+        using var document = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(source, "candidate.json")));
+        var manifest = document.RootElement;
+        Assert.Equal(1, manifest.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(expected.Commit, manifest.GetProperty("commit").GetString());
+        Assert.Equal(expected.Tree, manifest.GetProperty("tree").GetString());
+        Assert.Equal(expected.Sdk, manifest.GetProperty("sdk").GetString());
+        Assert.Equal(expected.Version, manifest.GetProperty("version").GetString());
+        var providerHash = manifest.GetProperty("providerAssemblySha512").GetString();
+        Assert.NotNull(providerHash);
+        Assert.Equal(128, providerHash.Length);
+        Assert.True(providerHash.All(char.IsAsciiHexDigit));
+
+        var cli = CopyPackage(source, CliPackageId, "packageSha256", "tools/");
+        Assert.DoesNotContain(ReadPackageDependencyIds(cli), id => id.StartsWith("ForgeTrust.", StringComparison.OrdinalIgnoreCase));
+        CopyPackage(TestPathUtils.PathUnder(source, "doctor"), PostgreSqlPackageId, "providerSha256", "lib/");
+        return providerHash.ToUpperInvariant();
+
+        XDocument CopyPackage(string directory, string id, string hashField, string prefix)
+        {
+            var archive = FindPackage(directory, id, expected.Version);
+            var copy = TestPathUtils.PathUnder(feedPath, Path.GetFileName(archive));
+            File.Copy(archive, copy);
+            using var stream = File.OpenRead(copy);
+            Assert.Equal(manifest.GetProperty(hashField).GetString(), Convert.ToHexStringLower(SHA256.HashData(stream)));
+            var nuspec = VerifyNupkgIdentity(copy, id, expected.Version);
+            var repository = Assert.Single(nuspec.Descendants(), element => element.Name.LocalName == "repository");
+            Assert.Equal(expected.Commit, (string?)repository.Attribute("commit"));
+            Assert.Equal(providerHash, HashProviderAssembly(copy, prefix), ignoreCase: true);
+            return nuspec;
+        }
+    }
+
+    private async Task PackCandidateAsync(
+        CandidateWorkspace workspace,
         string cliProject,
-        string artifactsPath,
-        string feedPath,
-        string toolPath,
-        string packagesPath,
-        string cliHomePath,
-        string nuGetConfigPath,
         string candidateVersion,
-        IReadOnlyList<string> sourceProjects,
+        IReadOnlyDictionary<string, string> packageProjects,
         CancellationToken cancellationToken)
     {
-        var baseEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
-        var restore = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
+        var stage = Stopwatch.StartNew();
+        var restore = workspace.CreateDotnetStartInfo();
+        // Evaluate shared references once in the isolated restore graph.
         AddArguments(restore,
             "restore", cliProject,
-            "--artifacts-path", artifactsPath,
+            "--artifacts-path", workspace.ArtifactsPath,
             "--verbosity", "quiet",
             "--locked-mode",
+            "-p:RestoreUseStaticGraphEvaluation=true",
             "--disable-parallel",
             "-m:1", "-nr:false",
             "-p:UseSharedCompilation=false");
         AssertProcessSucceeded(
             "isolated CLI candidate restore",
             await RunProcessAsync(restore, RestoreTimeout, cancellationToken));
+        ReportStage(stage, "locked restore");
 
-        var pack = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
+        var pack = workspace.CreateDotnetStartInfo();
         // Build independent project references concurrently within the isolated artifacts directory.
         AddArguments(pack,
             "pack", cliProject,
             "--configuration", "Release",
             "--no-restore",
-            "--artifacts-path", artifactsPath,
-            "--output", feedPath,
+            "--artifacts-path", workspace.ArtifactsPath,
+            "--output", workspace.FeedPath,
             "--verbosity", "minimal",
             "-m:2", "-nr:false",
             "-p:PackageVersion=" + candidateVersion,
@@ -364,49 +435,53 @@ public sealed class DurableDoctorInstalledToolTests
         AssertProcessSucceeded(
             "isolated CLI candidate pack",
             await RunProcessAsync(pack, PackTimeout, cancellationToken));
+        ReportStage(stage, "build and pack");
 
-        var packagePath = FindPackage(feedPath, CliPackageId, candidateVersion);
+        var packagePath = FindPackage(workspace.FeedPath, CliPackageId, candidateVersion);
         var manifest = VerifyNupkgIdentity(packagePath, CliPackageId, candidateVersion);
-        await PackRequiredSourcePackagesAsync(
-            repositoryRoot,
-            sourceProjects,
-            manifest,
-            artifactsPath,
-            feedPath,
-            baseEnvironment,
-            candidateVersion,
-            cancellationToken);
+        await PackRequiredSourcePackagesAsync(workspace, packageProjects, manifest, candidateVersion, cancellationToken);
 
+        ReportStage(stage, "dependency packs");
+    }
+
+    private async Task InstallCandidateAsync(
+        CandidateWorkspace workspace,
+        string candidateVersion,
+        CancellationToken cancellationToken)
+    {
+        var stage = Stopwatch.StartNew();
         var nugetConfig = new XDocument(
             new XElement("configuration",
                 new XElement("packageSources",
                     new XElement("clear"),
-                    new XElement("add", new XAttribute("key", "issue801-candidate-feed"), new XAttribute("value", feedPath)),
+                    new XElement("add", new XAttribute("key", "issue801-candidate-feed"), new XAttribute("value", workspace.FeedPath)),
                     new XElement("add", new XAttribute("key", "nuget.org"), new XAttribute("value", "https://api.nuget.org/v3/index.json"))),
                 new XElement("packageSourceMapping",
                     new XElement("packageSource", new XAttribute("key", "issue801-candidate-feed"),
                         new XElement("package", new XAttribute("pattern", "ForgeTrust.*"))),
                     new XElement("packageSource", new XAttribute("key", "nuget.org"),
                         new XElement("package", new XAttribute("pattern", "*"))))));
-        nugetConfig.Save(nuGetConfigPath);
+        nugetConfig.Save(workspace.NuGetConfigPath);
 
-        var install = CreateDotnetStartInfo(repositoryRoot, baseEnvironment);
+        var install = workspace.CreateDotnetStartInfo();
         AddArguments(install,
             "tool", "install", CliPackageId,
-            "--tool-path", toolPath,
+            "--tool-path", workspace.ToolPath,
             "--version", candidateVersion,
-            "--configfile", nuGetConfigPath);
+            "--configfile", workspace.NuGetConfigPath);
         AssertProcessSucceeded(
             "isolated candidate tool install",
             await RunProcessAsync(install, InstallTimeout, cancellationToken));
+        ReportStage(stage, "tool install");
     }
 
-    private static IReadOnlyList<string> FindProjectReferenceClosure(string repositoryRoot, string rootProject)
+    private static IReadOnlyList<string> FindProjectReferenceClosure(
+        string repositoryRoot, string rootProject, out Dictionary<string, string> packageProjects)
     {
         var visited = new HashSet<string>(PathComparer);
         var pending = new Stack<string>();
         pending.Push(Path.GetFullPath(rootProject));
-        var projects = new List<string>();
+        packageProjects = new Dictionary<string, string>(PathComparer);
 
         while (pending.TryPop(out var project))
         {
@@ -435,13 +510,13 @@ public sealed class DurableDoctorInstalledToolTests
                 pending.Push(reference);
             }
 
-            if (!PathComparer.Equals(project, rootProject))
+            if (!PathComparer.Equals(project, rootProject) && IsPackableSourceProject(project, repositoryRoot, document))
             {
-                projects.Add(project);
+                packageProjects.Add(GetProjectPackageId(project, document), project);
             }
         }
 
-        return projects
+        return visited
             .OrderBy(static project => project, StringComparer.Ordinal)
             .ToArray();
     }
@@ -479,7 +554,7 @@ public sealed class DurableDoctorInstalledToolTests
         return TestPathUtils.PathUnder(repositoryRoot, segments.ToArray());
     }
 
-    private static bool IsPackableSourceProject(string project, string repositoryRoot)
+    private static bool IsPackableSourceProject(string project, string repositoryRoot, XDocument document)
     {
         var relative = Path.GetRelativePath(repositoryRoot, project).Replace('\\', '/');
         if (relative.StartsWith("tests/", StringComparison.OrdinalIgnoreCase)
@@ -490,7 +565,6 @@ public sealed class DurableDoctorInstalledToolTests
             return false;
         }
 
-        var document = XDocument.Load(project);
         var falsePackability = document.Descendants()
             .Where(static element => element.Name.LocalName == "IsPackable")
             .Any(static element => bool.TryParse(element.Value.Trim(), out var isPackable) && !isPackable);
@@ -504,24 +578,18 @@ public sealed class DurableDoctorInstalledToolTests
     }
 
     private static async Task PackRequiredSourcePackagesAsync(
-        string repositoryRoot,
-        IReadOnlyList<string> sourceProjects,
+        CandidateWorkspace workspace,
+        IReadOnlyDictionary<string, string> packageProjects,
         XDocument cliManifest,
-        string artifactsPath,
-        string feedPath,
-        IReadOnlyDictionary<string, string> environment,
         string candidateVersion,
         CancellationToken cancellationToken)
     {
-        var packageProjects = sourceProjects
-            .Where(project => IsPackableSourceProject(project, repositoryRoot))
-            .ToDictionary(GetProjectPackageId, PathComparer);
         await PackInstallGraphAsync(cliManifest, PackAsync, cancellationToken);
 
         async Task<XDocument> PackAsync(string packageId)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var existing = TestPathUtils.PathUnder(feedPath, $"{packageId}.{candidateVersion}.nupkg");
+            var existing = TestPathUtils.PathUnder(workspace.FeedPath, $"{packageId}.{candidateVersion}.nupkg");
             if (File.Exists(existing))
                 return VerifyNupkgIdentity(existing, packageId, candidateVersion);
 
@@ -532,13 +600,13 @@ public sealed class DurableDoctorInstalledToolTests
 
             // The candidate pack already built the Release reference closure with this version
             // in the private artifacts tree. Package those exact outputs without rebuilding them.
-            var pack = CreateDotnetStartInfo(repositoryRoot, environment);
+            var pack = workspace.CreateDotnetStartInfo();
             AddArguments(pack,
                 "pack", project,
                 "--configuration", "Release",
                 "--no-build",
-                "--artifacts-path", artifactsPath,
-                "--output", feedPath,
+                "--artifacts-path", workspace.ArtifactsPath,
+                "--output", workspace.FeedPath,
                 "--verbosity", "quiet",
                 "-m:1", "-nr:false",
                 "-p:PackageVersion=" + candidateVersion,
@@ -548,7 +616,7 @@ public sealed class DurableDoctorInstalledToolTests
                 $"isolated dependency pack for {packageId}",
                 await RunProcessAsync(pack, PackTimeout, cancellationToken));
 
-            var dependencyPackage = FindPackage(feedPath, packageId, candidateVersion);
+            var dependencyPackage = FindPackage(workspace.FeedPath, packageId, candidateVersion);
             return VerifyNupkgIdentity(dependencyPackage, packageId, candidateVersion);
         }
     }
@@ -608,9 +676,8 @@ public sealed class DurableDoctorInstalledToolTests
             ids.Select(id => new XElement("dependency", new XAttribute("id", id)))));
     }
 
-    private static string GetProjectPackageId(string project)
+    private static string GetProjectPackageId(string project, XDocument document)
     {
-        var document = XDocument.Load(project);
         var packageId = document.Descendants()
             .FirstOrDefault(static element => element.Name.LocalName == "PackageId")
             ?.Value.Trim();
@@ -628,45 +695,43 @@ public sealed class DurableDoctorInstalledToolTests
             .ToArray();
     }
 
-    private static void VerifyInstalledPackageIdentityAndDependencyBytes(
-        string feedPath,
-        string toolPath,
-        string packagesPath,
-        string artifactsPath,
-        string candidateVersion)
+    private static string ReadBuiltProviderHash(string artifactsPath)
     {
-        var cliPackage = FindPackage(feedPath, CliPackageId, candidateVersion);
-        VerifyPackageHashRoundTrip(cliPackage, packagesPath, CliPackageId, candidateVersion);
-
-        var providerPackage = FindPackage(feedPath, PostgreSqlPackageId, candidateVersion);
-        VerifyNupkgIdentity(providerPackage, PostgreSqlPackageId, candidateVersion);
-
         // Match the SDK's lowercase artifact pivot exactly, even on a case-insensitive host filesystem.
         var providerBuildRoot = TestPathUtils.PathUnder(artifactsPath, "bin", "ForgeTrust.AppSurface.Durable.PostgreSql");
         var providerReleaseDirectory = Assert.Single(Directory.EnumerateDirectories(providerBuildRoot),
             static directory => string.Equals(Path.GetFileName(directory), "release", StringComparison.Ordinal));
         var builtProviderAssembly = Directory.GetFiles(providerReleaseDirectory, ProviderAssemblyName, SearchOption.AllDirectories)
             .Single();
-        var builtProviderHash = HashFile(builtProviderAssembly);
+        return HashFile(builtProviderAssembly);
+    }
+
+    private static void VerifyInstalledPackageIdentityAndDependencyBytes(
+        CandidateWorkspace workspace,
+        string builtProviderHash,
+        string candidateVersion)
+    {
+        var cliPackage = FindPackage(workspace.FeedPath, CliPackageId, candidateVersion);
+        VerifyPackageHashRoundTrip(cliPackage, workspace.PackagesPath, CliPackageId, candidateVersion);
+
+        var providerPackage = FindPackage(workspace.FeedPath, PostgreSqlPackageId, candidateVersion);
+        VerifyNupkgIdentity(providerPackage, PostgreSqlPackageId, candidateVersion);
+
         Assert.Equal(builtProviderHash, HashProviderAssembly(cliPackage, "tools/"));
         Assert.Equal(builtProviderHash, HashProviderAssembly(providerPackage, "lib/"));
 
-        var installedProviderAssembly = Directory.GetFiles(toolPath, ProviderAssemblyName, SearchOption.AllDirectories).Single();
+        var installedProviderAssembly = Directory.GetFiles(workspace.ToolPath, ProviderAssemblyName, SearchOption.AllDirectories).Single();
         Assert.Equal(builtProviderHash, HashFile(installedProviderAssembly));
     }
 
     private static async Task AssertInstalledCoverageStorageLifecycleAsync(
         string temporaryRoot,
-        string toolPath,
-        string packagesPath,
-        string cliHomePath,
+        InstalledTool tool,
         CancellationToken cancellationToken)
     {
-        var executable = GetInstalledExecutable(toolPath);
         var freshParent = TestPathUtils.PathUnder(temporaryRoot, "coverage-storage-proof");
         var freshRoot = TestPathUtils.PathUnder(freshParent, "fresh-domain");
         Directory.CreateDirectory(freshParent);
-        var baseEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
         var oldDomain = TestPathUtils.PathUnder(temporaryRoot, "unproven-old-domain");
         var repository = TestPathUtils.PathUnder(temporaryRoot, "coverage-storage-repository");
         var output = TestPathUtils.PathUnder(repository, "coverage-output");
@@ -698,14 +763,14 @@ public sealed class DurableDoctorInstalledToolTests
         AssertPrivateStoreMetadata(oldDomain);
 
         var preview = await RunInstalledStorageCommandAsync(
-            executable, toolPath, baseEnvironment, oldDomain,
+            tool, oldDomain,
             ["coverage", "storage", "new-domain", "--output", freshRoot, "--json"], cancellationToken);
         AssertStoragePreview(preview, freshRoot);
         Assert.False(Directory.Exists(freshRoot));
         AssertDirectoryBytesEqual(oldBytes, CaptureDirectoryBytes(oldDomain));
 
         var apply = await RunInstalledStorageCommandAsync(
-            executable, toolPath, baseEnvironment, oldDomain,
+            tool, oldDomain,
             ["coverage", "storage", "new-domain", "--output", freshRoot, "--apply", "--json"], cancellationToken);
         AssertStorageCreated(apply, freshRoot);
         Assert.True(Directory.Exists(freshRoot));
@@ -717,10 +782,8 @@ public sealed class DurableDoctorInstalledToolTests
         }
         AssertPrivateStoreMetadata(freshRoot);
 
-        var selectedEnvironment = CreateBaseProcessEnvironment(cliHomePath, packagesPath);
-        selectedEnvironment["APPSURFACE_ARTIFACT_HOME"] = freshRoot;
         var status = await RunInstalledStorageCommandAsync(
-            executable, toolPath, selectedEnvironment, freshRoot,
+            tool, freshRoot,
             ["coverage", "storage", "status", "--json"], cancellationToken);
         AssertStorageStatus(status);
         var emptyMarker = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(freshRoot, "store.json")));
@@ -735,7 +798,7 @@ public sealed class DurableDoctorInstalledToolTests
         }
 
         var unavailable = await RunInstalledStorageCommandAsync(
-            executable, toolPath, baseEnvironment, oldDomain,
+            tool, oldDomain,
             ["coverage", "storage", "status", "--json"], cancellationToken);
         AssertStorageIdentityRefusal(unavailable);
         AssertDirectoryBytesEqual(oldBytes, CaptureDirectoryBytes(oldDomain));
@@ -745,22 +808,12 @@ public sealed class DurableDoctorInstalledToolTests
     }
 
     private static async Task<ProcessResult> RunInstalledStorageCommandAsync(
-        string executable,
-        string workingDirectory,
-        IReadOnlyDictionary<string, string> baseEnvironment,
+        InstalledTool tool,
         string artifactHome,
         IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)
     {
-        var startInfo = new ProcessStartInfo(executable)
-        {
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var (name, value) in baseEnvironment) startInfo.Environment[name] = value;
+        var startInfo = tool.CreateStartInfo();
         startInfo.Environment["APPSURFACE_ARTIFACT_HOME"] = artifactHome;
         AddArguments(startInfo, arguments.ToArray());
         return await RunProcessAsync(startInfo, DoctorTimeout, cancellationToken);
@@ -932,30 +985,21 @@ public sealed class DurableDoctorInstalledToolTests
 
     private static IReadOnlyDictionary<string, string> CaptureProtectedInputs(
         string repositoryRoot,
-        string cliProject,
         IReadOnlyList<string> sourceProjects)
     {
-        var paths = new HashSet<string>(PathComparer) { cliProject };
-        var cliLockFile = TestPathUtils.PathUnder(Path.GetDirectoryName(cliProject)!, "packages.lock.json");
-        if (File.Exists(cliLockFile))
+        var paths = new HashSet<string>(sourceProjects, PathComparer);
+        var scanned = new HashSet<string>(PathComparer);
+        foreach (var project in sourceProjects)
         {
-            paths.Add(cliLockFile);
-        }
-
-        foreach (var project in sourceProjects.Prepend(cliProject))
-        {
-            paths.Add(project);
-            var lockFile = TestPathUtils.PathUnder(Path.GetDirectoryName(project)!, "packages.lock.json");
-            if (File.Exists(lockFile))
-            {
-                paths.Add(lockFile);
-            }
-
+            // The same directory can own several projects. Its JSON inputs include packages.lock.json.
             var projectDirectory = Path.GetDirectoryName(project)!;
             var pendingDirectories = new Stack<string>();
             pendingDirectories.Push(projectDirectory);
             while (pendingDirectories.TryPop(out var directory))
             {
+                if (!scanned.Add(directory))
+                    continue;
+
                 foreach (var child in Directory.EnumerateDirectories(directory))
                 {
                     var name = Path.GetFileName(child);
@@ -1002,98 +1046,92 @@ public sealed class DurableDoctorInstalledToolTests
         }
     }
 
-    private static async Task AssertSchemaFindingFamiliesAsync(
-        string executable,
-        string toolPath,
-        IReadOnlyDictionary<string, string> environment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+    // Only share a database when the next setup replaces every prior change. Keep independent
+    // databases for the changed checksum, function, index and privileges so findings cannot mask one another.
+    private static async Task AssertInstalledFindingsAsync(
+        IReadOnlyList<DurableDoctorMatrixRow> matrixRows,
+        InstalledTool tool,
         CancellationToken cancellationToken)
     {
-        var families = new (string[] MatrixIds, string Mutation)[]
+        await using (var schema = await CreateStoreAsync())
         {
-            (["D11", "D12"], "DROP SCHEMA appsurface_durable CASCADE"),
-            (["D13", "D14"], "DELETE FROM appsurface_durable.schema_migration WHERE version = 12; UPDATE appsurface_durable.store_metadata SET schema_version = 11, minimum_reader_version = 11, maximum_reader_version = 11, minimum_writer_version = 11, maximum_writer_version = 11 WHERE singleton"),
-            (["D15", "D16"], "UPDATE appsurface_durable.store_metadata SET minimum_reader_version = 1, maximum_reader_version = 10, minimum_writer_version = 1, maximum_writer_version = 10 WHERE singleton"),
-            (["D17", "D18"], "UPDATE appsurface_durable.schema_migration SET sha256 = repeat('f', 64) WHERE version = 11"),
-        };
-        var matrixRows = DurableDoctorV1Matrix.Load();
+            await schema.TrapPruneFunctionBodyAsync(cancellationToken);
+            await schema.MutateAsync("""
+                UPDATE appsurface_durable.store_metadata
+                SET minimum_reader_version = 1, maximum_reader_version = 10,
+                    minimum_writer_version = 1, maximum_writer_version = 10 WHERE singleton
+                """, cancellationToken);
+            await CheckRowsAsync(schema, "D15", "D16");
 
-        foreach (var (matrixIds, mutation) in families)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await using var fixture = await DurableDoctorFixture.CreateAsync();
-            await fixture.TrapPruneFunctionBodyAsync(cancellationToken);
-            await fixture.MutateAsync(mutation, cancellationToken);
-
-            foreach (var matrixId in matrixIds)
-            {
-                var row = Assert.Single(matrixRows, candidate => candidate.Id == matrixId);
-                await AssertInstalledMatrixRowAsync(
-                    fixture,
-                    row,
-                    executable,
-                    toolPath,
-                    environment,
-                    connectionEnvironmentName,
-                    epochEnvironmentName,
-                    cancellationToken);
-            }
+            // The downgrade overwrites all four compatibility bounds from the preceding case.
+            await schema.MutateAsync("""
+                DELETE FROM appsurface_durable.schema_migration WHERE version = 12;
+                UPDATE appsurface_durable.store_metadata
+                SET schema_version = 11, minimum_reader_version = 11, maximum_reader_version = 11,
+                    minimum_writer_version = 11, maximum_writer_version = 11 WHERE singleton
+                """, cancellationToken);
+            await CheckRowsAsync(schema, "D13", "D14");
         }
-    }
 
-    private static async Task AssertRetentionAndCredentialFindingFamiliesAsync(
-        string executable,
-        string toolPath,
-        IReadOnlyDictionary<string, string> environment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
-        CancellationToken cancellationToken)
-    {
-        var families = new (string[] MatrixIds, string Mutation)[]
+        await using (var migration = await CreateStoreAsync())
         {
-            (["D19"], "ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) RENAME TO issue801_missing_prune"),
-            (["D20"], "DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention"),
-            (["D21"], "DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention; CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at DESC, worker_id)"),
-            (["D22", "D23"], ""),
-        };
-        var matrixRows = DurableDoctorV1Matrix.Load();
+            await migration.TrapPruneFunctionBodyAsync(cancellationToken);
+            await migration.MutateAsync(
+                "UPDATE appsurface_durable.schema_migration SET sha256 = repeat('f', 64) WHERE version = 11",
+                cancellationToken);
+            await CheckRowsAsync(migration, "D17", "D18");
 
-        foreach (var (matrixIds, mutation) in families)
+            // Dropping the entire schema also removes the damaged migration.
+            await migration.MutateAsync("DROP SCHEMA appsurface_durable CASCADE", cancellationToken);
+            await CheckRowsAsync(migration, "D11", "D12");
+        }
+
+        await using (var function = await CreateStoreAsync())
+        {
+            await function.TrapPruneFunctionBodyAsync(cancellationToken);
+            await function.MutateAsync(
+                "ALTER FUNCTION appsurface_durable.prune_runtime_heartbeats(interval,integer,text,uuid) RENAME TO issue801_missing_prune",
+                cancellationToken);
+            await CheckRowsAsync(function, "D19");
+        }
+
+        await using (var retention = await CreateStoreAsync())
+        {
+            await retention.TrapPruneFunctionBodyAsync(cancellationToken);
+            await retention.MutateAsync("DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention", cancellationToken);
+            await retention.SeedHeartbeatAsync(age: TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
+            await CheckRowsAsync(retention, "D20");
+
+            await retention.MutateAsync("""
+                DELETE FROM appsurface_durable.runtime_heartbeat;
+                CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at DESC, worker_id)
+                """, cancellationToken);
+            await CheckRowsAsync(retention, "D21");
+        }
+
+        await using (var credential = await CreateStoreAsync())
+        {
+            await credential.TrapPruneFunctionBodyAsync(cancellationToken);
+            await credential.MutateAsync(
+                $"GRANT DELETE ON appsurface_durable.runtime_heartbeat TO \"{credential.RuntimeRole}\"", cancellationToken);
+            await CheckRowsAsync(credential, "D22", "D23");
+        }
+
+        Task<DurableDoctorFixture> CreateStoreAsync()
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await using var fixture = await DurableDoctorFixture.CreateAsync();
-            await fixture.TrapPruneFunctionBodyAsync(cancellationToken);
-            if (matrixIds[0] == "D22")
-            {
-                await fixture.MutateAsync($"GRANT DELETE ON appsurface_durable.runtime_heartbeat TO \"{fixture.RuntimeRole}\"", cancellationToken);
-            }
-            else if (!string.IsNullOrEmpty(mutation))
-            {
-                await fixture.MutateAsync(mutation, cancellationToken);
-            }
+            return DurableDoctorFixture.CreateAsync();
+        }
 
-            if (matrixIds[0] == "D20")
+        async Task CheckRowsAsync(DurableDoctorFixture fixture, params string[] ids)
+        {
+            // A paired row starts with the state just verified after the unpaired invocation.
+            var before = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
+            foreach (var id in ids)
             {
-                await fixture.SeedHeartbeatAsync(age: TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
-            }
-            else if (matrixIds[0] == "D21")
-            {
-                await fixture.MutateAsync("DELETE FROM appsurface_durable.runtime_heartbeat", cancellationToken);
-            }
-
-            foreach (var matrixId in matrixIds)
-            {
-                var row = Assert.Single(matrixRows, candidate => candidate.Id == matrixId);
-                await AssertInstalledMatrixRowAsync(
-                    fixture,
-                    row,
-                    executable,
-                    toolPath,
-                    environment,
-                    connectionEnvironmentName,
-                    epochEnvironmentName,
-                    cancellationToken);
+                var row = Assert.Single(matrixRows, candidate => candidate.Id == id);
+                await AssertInstalledMatrixRowAsync(fixture, row, tool, cancellationToken);
+                Assert.Equal(before, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
             }
         }
     }
@@ -1101,40 +1139,24 @@ public sealed class DurableDoctorInstalledToolTests
     private static async Task AssertInstalledMatrixRowAsync(
         DurableDoctorFixture fixture,
         DurableDoctorMatrixRow row,
-        string executable,
-        string toolPath,
-        IReadOnlyDictionary<string, string> environment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+        InstalledTool tool,
         CancellationToken cancellationToken)
     {
-        var before = await fixture.ReadDurableStateFingerprintAsync(cancellationToken);
         var connectionString = fixture.RuntimeConnectionString;
         var run = await RunDoctorAsync(
-            executable,
-            toolPath,
-            environment,
-            connectionEnvironmentName,
-            epochEnvironmentName,
+            tool,
             connectionString,
             fixture.RuntimeEpoch,
             row.WorkerPair ? DurableDoctorFixture.RuntimeWorkerId : null,
             json: true,
             extraArguments: [],
             cancellationToken);
-        AssertDoctorProcessOutput(
+        AssertJsonProcessOutput(
             run,
             row,
             connectionString,
-            "json",
-            connectionEnvironmentName,
-            epochEnvironmentName,
+            tool,
             row.WorkerPair ? TimeSpan.FromSeconds(15) : null);
-        if (row.TerminalCategories.Count != 0)
-        {
-            AssertTerminalCategories(run.StandardOutput, row);
-        }
-        Assert.Equal(before, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
     }
 
     private static async Task ConfigureScenarioAsync(
@@ -1142,13 +1164,10 @@ public sealed class DurableDoctorInstalledToolTests
         InstalledScenario scenario,
         CancellationToken cancellationToken)
     {
-        await fixture.MutateAsync($"DELETE FROM appsurface_durable.runtime_heartbeat; UPDATE appsurface_durable.store_metadata SET active_runtime_epoch = '{fixture.RuntimeEpoch:D}' WHERE singleton", cancellationToken);
-        if (scenario.StoreEpoch is { } storeEpoch)
-        {
-            await fixture.MutateAsync(
-                $"UPDATE appsurface_durable.store_metadata SET active_runtime_epoch = '{storeEpoch:D}' WHERE singleton",
-                cancellationToken);
-        }
+        var epoch = scenario.StoreEpoch ?? fixture.RuntimeEpoch;
+        await fixture.MutateAsync(
+            $"DELETE FROM appsurface_durable.runtime_heartbeat; UPDATE appsurface_durable.store_metadata SET active_runtime_epoch = '{epoch:D}' WHERE singleton",
+            cancellationToken);
 
         if (scenario.WorkerId is not null && scenario.Age is { } age)
         {
@@ -1166,11 +1185,7 @@ public sealed class DurableDoctorInstalledToolTests
     /// threshold. Exact equality remains covered by the pure D04 matrix, independent of process scheduling.</remarks>
     private static async Task<(ProcessResult Run, string Before, string ConnectionString)> RunFreshBoundaryDoctorAsync(
         DurableDoctorFixture fixture,
-        string executable,
-        string toolPath,
-        IReadOnlyDictionary<string, string> baseEnvironment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+        InstalledTool tool,
         string connectionString,
         Guid runtimeEpoch,
         string workerId,
@@ -1193,17 +1208,13 @@ public sealed class DurableDoctorInstalledToolTests
         }
 
         var doctorTask = RunDoctorAsync(
-                executable,
-                toolPath,
-                baseEnvironment,
-                connectionEnvironmentName,
-                epochEnvironmentName,
-                identifiedConnectionString,
-                runtimeEpoch,
-                workerId,
-                json: true,
-                extraArguments: [],
-                cancellationToken);
+            tool,
+            identifiedConnectionString,
+            runtimeEpoch,
+            workerId,
+            json: true,
+            extraArguments: [],
+            cancellationToken);
         string before;
         ProcessResult result;
         try
@@ -1297,11 +1308,7 @@ public sealed class DurableDoctorInstalledToolTests
         }.ConnectionString;
 
     private static async Task<ProcessResult> RunDoctorAsync(
-        string executable,
-        string workingDirectory,
-        IReadOnlyDictionary<string, string> baseEnvironment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+        InstalledTool tool,
         string connectionString,
         Guid runtimeEpoch,
         string? workerId,
@@ -1309,48 +1316,15 @@ public sealed class DurableDoctorInstalledToolTests
         IReadOnlyList<string> extraArguments,
         CancellationToken cancellationToken)
     {
-        var startInfo = new ProcessStartInfo(executable)
-        {
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var (name, value) in baseEnvironment)
-        {
-            startInfo.Environment[name] = value;
-        }
-
-        startInfo.Environment.Remove("APPSURFACE_DURABLE_CONNECTION");
-        startInfo.Environment.Remove("APPSURFACE_DURABLE_RUNTIME_EPOCH");
-        startInfo.Environment[connectionEnvironmentName] = connectionString;
-        startInfo.Environment[epochEnvironmentName] = runtimeEpoch.ToString("D");
-
-        AddArguments(startInfo,
-            "durable", "doctor",
-            "--connection-env", connectionEnvironmentName,
-            "--runtime-epoch-env", epochEnvironmentName,
-            "--format", json ? "json" : "text",
-            "--timeout", "10s");
-        if (workerId is not null)
-        {
-            AddArguments(startInfo, "--worker-id", workerId, "--stale-after", "15s");
-        }
-        AddArguments(startInfo, extraArguments.ToArray());
-
-        Assert.DoesNotContain(connectionString, startInfo.ArgumentList, StringComparer.Ordinal);
-        Assert.DoesNotContain(ConnectionSecret, startInfo.ArgumentList, StringComparer.Ordinal);
+        var startInfo = CreateDoctorStartInfo(tool, connectionString, runtimeEpoch, workerId, json, extraArguments);
         return await RunProcessAsync(startInfo, DoctorTimeout, cancellationToken);
     }
 
-    private static void AssertDoctorProcessOutput(
+    private static void AssertJsonProcessOutput(
         ProcessResult run,
         DurableDoctorMatrixRow row,
         string connectionString,
-        string format,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+        InstalledTool tool,
         TimeSpan? staleAfter)
     {
         Assert.False(run.TimedOut, "The installed doctor child process exceeded its finite timeout and was terminated.");
@@ -1359,22 +1333,6 @@ public sealed class DurableDoctorInstalledToolTests
         AssertOutputDoesNotExposeSecrets(run, connectionString);
         Assert.True(string.IsNullOrWhiteSpace(run.StandardError), "The installed doctor emitted unexpected stderr output.");
         Assert.True(run.StandardOutput.EndsWith('\n'), "The installed doctor output must end with a newline.");
-
-        if (format == "text")
-        {
-            foreach (var code in row.ExpectedCodes)
-            {
-                Assert.Contains(code, run.StandardOutput, StringComparison.Ordinal);
-            }
-            if (row.NextAction == "verify")
-            {
-                Assert.Contains("Next action: Run the application's composition verifier", run.StandardOutput, StringComparison.Ordinal);
-                Assert.Contains("  Required input: consumer verifier command\n", run.StandardOutput, StringComparison.Ordinal);
-                Assert.Contains("  Documentation: https://github.com/forge-trust/AppSurface/blob/main/start-here/durable-worker.md\n",
-                    run.StandardOutput, StringComparison.Ordinal);
-            }
-            return;
-        }
 
         using var document = JsonDocument.Parse(run.StandardOutput);
         var root = document.RootElement;
@@ -1395,13 +1353,11 @@ public sealed class DurableDoctorInstalledToolTests
         AssertNextAction(
             row,
             root.GetProperty("nextAction"),
-            connectionEnvironmentName,
-            epochEnvironmentName,
-            staleAfter,
-            format);
+            tool,
+            staleAfter);
         if (row.TerminalCategories.Count != 0)
         {
-            AssertTerminalCategories(run.StandardOutput, row);
+            AssertTerminalCategories(root, row);
         }
     }
 
@@ -1409,8 +1365,7 @@ public sealed class DurableDoctorInstalledToolTests
         ProcessResult run,
         DurableDoctorMatrixRow row,
         string connectionString,
-        string connectionEnvironmentName,
-        string epochEnvironmentName)
+        InstalledTool tool)
     {
         Assert.False(run.TimedOut, "The installed text-mode doctor child process exceeded its finite timeout and was terminated.");
         Assert.Equal(row.ExitCode, run.ExitCode);
@@ -1427,18 +1382,16 @@ public sealed class DurableDoctorInstalledToolTests
         }
         else
         {
-            Assert.Contains(connectionEnvironmentName, run.StandardOutput, StringComparison.Ordinal);
-            Assert.Contains(epochEnvironmentName, run.StandardOutput, StringComparison.Ordinal);
+            Assert.Contains(tool.ConnectionEnvironmentName, run.StandardOutput, StringComparison.Ordinal);
+            Assert.Contains(tool.EpochEnvironmentName, run.StandardOutput, StringComparison.Ordinal);
         }
     }
 
     private static void AssertNextAction(
         DurableDoctorMatrixRow row,
         JsonElement action,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
-        TimeSpan? staleAfter,
-        string format)
+        InstalledTool tool,
+        TimeSpan? staleAfter)
     {
         var expectedKind = row.NextAction == "verify" ? "application-verifier" : "command";
         Assert.Equal(expectedKind, action.GetProperty("kind").GetString());
@@ -1458,7 +1411,7 @@ public sealed class DurableDoctorInstalledToolTests
             .Select(static argument => argument.GetString()!).ToArray();
         if (row.NextAction == "status")
         {
-            Assert.Equal(["durable", "schema", "status", "--connection-env", connectionEnvironmentName], arguments);
+            Assert.Equal(["durable", "schema", "status", "--connection-env", tool.ConnectionEnvironmentName], arguments);
             return;
         }
         if (row.NextAction == "help")
@@ -1469,9 +1422,9 @@ public sealed class DurableDoctorInstalledToolTests
 
         Assert.Contains("durable", arguments);
         Assert.Contains("doctor", arguments);
-        AssertArgumentPair(arguments, "--connection-env", connectionEnvironmentName);
-        AssertArgumentPair(arguments, "--runtime-epoch-env", epochEnvironmentName);
-        AssertArgumentPair(arguments, "--format", format);
+        AssertArgumentPair(arguments, "--connection-env", tool.ConnectionEnvironmentName);
+        AssertArgumentPair(arguments, "--runtime-epoch-env", tool.EpochEnvironmentName);
+        AssertArgumentPair(arguments, "--format", "json");
         AssertArgumentPair(arguments, "--timeout", "10s");
         if (row.WorkerPair)
         {
@@ -1496,10 +1449,9 @@ public sealed class DurableDoctorInstalledToolTests
         Assert.Equal(value, arguments[index + 1]);
     }
 
-    private static void AssertTerminalCategories(string json, DurableDoctorMatrixRow row)
+    private static void AssertTerminalCategories(JsonElement root, DurableDoctorMatrixRow row)
     {
-        using var document = JsonDocument.Parse(json);
-        var categories = document.RootElement.GetProperty("findings")[0]
+        var categories = root.GetProperty("findings")[0]
             .GetProperty("failedChecks").EnumerateArray()
             .Select(static category => category.GetString()!).ToArray();
         Assert.NotEmpty(categories);
@@ -1536,17 +1488,13 @@ public sealed class DurableDoctorInstalledToolTests
 
     private static async Task AssertCallerCancellationAsync(
         DurableDoctorFixture fixture,
-        string executable,
-        string toolPath,
-        IReadOnlyDictionary<string, string> baseEnvironment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+        InstalledTool tool,
+        DurableDoctorMatrixRow matrixRow,
         CancellationToken cancellationToken)
     {
         Assert.False(OperatingSystem.IsWindows(),
             "The installed SIGINT proof requires the Unix release-evidence lane; a skipped interrupt cannot prove D26.");
 
-        var matrixRow = Assert.Single(DurableDoctorV1Matrix.Load(), static row => row.Id == "D26");
         var applicationName = $"doctor-installed-cancel-{Guid.NewGuid():N}";
         var connectionString = new NpgsqlConnectionStringBuilder(fixture.RuntimeConnectionString)
         {
@@ -1563,15 +1511,12 @@ public sealed class DurableDoctorInstalledToolTests
         }
 
         var startInfo = CreateDoctorStartInfo(
-            executable,
-            toolPath,
-            baseEnvironment,
-            connectionEnvironmentName,
-            epochEnvironmentName,
+            tool,
             connectionString,
             fixture.RuntimeEpoch,
             workerId: null,
-            json: true);
+            json: true,
+            extraArguments: []);
         using var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         Assert.True(process.Start(), "The installed doctor cancellation child process could not start.");
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
@@ -1609,13 +1554,11 @@ public sealed class DurableDoctorInstalledToolTests
 
             var output = await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(KillWaitTimeout, cancellationToken);
             var canceledRun = new ProcessResult(process.ExitCode, output[0], output[1], TimedOut: false);
-            AssertDoctorProcessOutput(
+            AssertJsonProcessOutput(
                 canceledRun,
                 matrixRow,
                 connectionString,
-                "json",
-                connectionEnvironmentName,
-                epochEnvironmentName,
+                tool,
                 staleAfter: null);
             Assert.Equal(fingerprintBefore, await fixture.ReadDurableStateFingerprintAsync(cancellationToken));
         }
@@ -1672,42 +1615,29 @@ public sealed class DurableDoctorInstalledToolTests
     }
 
     private static ProcessStartInfo CreateDoctorStartInfo(
-        string executable,
-        string workingDirectory,
-        IReadOnlyDictionary<string, string> baseEnvironment,
-        string connectionEnvironmentName,
-        string epochEnvironmentName,
+        InstalledTool tool,
         string connectionString,
         Guid runtimeEpoch,
         string? workerId,
-        bool json)
+        bool json,
+        IReadOnlyList<string> extraArguments)
     {
-        var startInfo = new ProcessStartInfo(executable)
-        {
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var (name, value) in baseEnvironment)
-        {
-            startInfo.Environment[name] = value;
-        }
+        var startInfo = tool.CreateStartInfo();
         startInfo.Environment.Remove("APPSURFACE_DURABLE_CONNECTION");
         startInfo.Environment.Remove("APPSURFACE_DURABLE_RUNTIME_EPOCH");
-        startInfo.Environment[connectionEnvironmentName] = connectionString;
-        startInfo.Environment[epochEnvironmentName] = runtimeEpoch.ToString("D");
+        startInfo.Environment[tool.ConnectionEnvironmentName] = connectionString;
+        startInfo.Environment[tool.EpochEnvironmentName] = runtimeEpoch.ToString("D");
         AddArguments(startInfo,
             "durable", "doctor",
-            "--connection-env", connectionEnvironmentName,
-            "--runtime-epoch-env", epochEnvironmentName,
+            "--connection-env", tool.ConnectionEnvironmentName,
+            "--runtime-epoch-env", tool.EpochEnvironmentName,
             "--format", json ? "json" : "text",
             "--timeout", "10s");
         if (workerId is not null)
         {
             AddArguments(startInfo, "--worker-id", workerId, "--stale-after", "15s");
         }
+        AddArguments(startInfo, extraArguments.ToArray());
         Assert.DoesNotContain(connectionString, startInfo.ArgumentList, StringComparer.Ordinal);
         Assert.DoesNotContain(ConnectionSecret, startInfo.ArgumentList, StringComparer.Ordinal);
         return startInfo;
@@ -1797,38 +1727,78 @@ public sealed class DurableDoctorInstalledToolTests
         Assert.True(result.ExitCode == 0, $"The {description} child process failed with exit code {result.ExitCode}. Output: {FormatFailureOutput(result.StandardOutput)} Error: {FormatFailureOutput(result.StandardError)}");
     }
 
-    private static ProcessStartInfo CreateDotnetStartInfo(string workingDirectory, IReadOnlyDictionary<string, string> environment)
+    private sealed class CandidateWorkspace : IDisposable
     {
-        var startInfo = new ProcessStartInfo("dotnet")
+        public CandidateWorkspace(string repositoryRoot)
         {
-            WorkingDirectory = workingDirectory,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var (name, value) in environment)
-        {
-            startInfo.Environment[name] = value;
+            RepositoryRoot = repositoryRoot;
+            TemporaryRoot = TestPathUtils.PathUnder(Path.GetTempPath(), $"appsurface-issue801-tool-{Guid.NewGuid():N}");
+            ArtifactsPath = TestPathUtils.PathUnder(TemporaryRoot, "artifacts");
+            FeedPath = TestPathUtils.PathUnder(TemporaryRoot, "feed");
+            ToolPath = TestPathUtils.PathUnder(TemporaryRoot, "tool");
+            PackagesPath = TestPathUtils.PathUnder(TemporaryRoot, "packages");
+            NuGetConfigPath = TestPathUtils.PathUnder(TemporaryRoot, "NuGet.Config");
+            CliHomePath = TestPathUtils.PathUnder(TemporaryRoot, "cli-home");
+            HttpCachePath = TestPathUtils.PathUnder(TemporaryRoot, "http-cache");
         }
-        startInfo.Environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
-        startInfo.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-        startInfo.Environment["DOTNET_NOLOGO"] = "1";
-        startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
-        startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
-        startInfo.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
-        return startInfo;
+
+        public string RepositoryRoot { get; }
+        public string TemporaryRoot { get; }
+        public string ArtifactsPath { get; }
+        public string FeedPath { get; }
+        public string ToolPath { get; }
+        public string PackagesPath { get; }
+        public string NuGetConfigPath { get; }
+        private string CliHomePath { get; }
+        private string HttpCachePath { get; }
+
+        public void CreateDirectories()
+        {
+            Directory.CreateDirectory(FeedPath);
+            Directory.CreateDirectory(ToolPath);
+            Directory.CreateDirectory(PackagesPath);
+            Directory.CreateDirectory(CliHomePath);
+        }
+
+        public ProcessStartInfo CreateDotnetStartInfo()
+        {
+            var startInfo = CreateStartInfo("dotnet", RepositoryRoot);
+            startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
+            startInfo.Environment["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0";
+            return startInfo;
+        }
+
+        public ProcessStartInfo CreateStartInfo(string executable, string workingDirectory)
+        {
+            var startInfo = new ProcessStartInfo(executable)
+            {
+                WorkingDirectory = workingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            startInfo.Environment["DOTNET_CLI_HOME"] = CliHomePath;
+            startInfo.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
+            startInfo.Environment["DOTNET_NOLOGO"] = "1";
+            startInfo.Environment["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1";
+            startInfo.Environment["NUGET_PACKAGES"] = PackagesPath;
+            startInfo.Environment["NUGET_HTTP_CACHE_PATH"] = HttpCachePath;
+            return startInfo;
+        }
+
+        public void Dispose() => TryDeleteTemporaryDirectory(TemporaryRoot);
     }
 
-    private static Dictionary<string, string> CreateBaseProcessEnvironment(string cliHomePath, string packagesPath) => new(StringComparer.Ordinal)
+    private sealed class InstalledTool(CandidateWorkspace workspace)
     {
-        ["DOTNET_CLI_HOME"] = cliHomePath,
-        ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
-        ["DOTNET_NOLOGO"] = "1",
-        ["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1",
-        ["NUGET_PACKAGES"] = packagesPath,
-        ["NUGET_HTTP_CACHE_PATH"] = TestPathUtils.PathUnder(Path.GetDirectoryName(packagesPath)!, "http-cache"),
-    };
+        private readonly string _executable = GetInstalledExecutable(workspace.ToolPath);
+        public string ConnectionEnvironmentName { get; } = $"ISSUE801_{Guid.NewGuid():N}_CONNECTION";
+        public string EpochEnvironmentName { get; } = $"ISSUE801_{Guid.NewGuid():N}_EPOCH";
+
+        public ProcessStartInfo CreateStartInfo() => workspace.CreateStartInfo(_executable, workspace.ToolPath);
+    }
 
     private static void AddArguments(ProcessStartInfo startInfo, params string[] arguments)
     {

@@ -80,7 +80,9 @@ volume, IDs, issuer, approved addresses and unrelated state before mutation. Re-
 the owner before ordinary public startup on that same volume. A mismatch or interrupted write requires
 inspection before retry. Never discover approvals from colliding names or recreate the volume.
 
-The [combined observer](../combined_acceptance.py) accepts independent inputs from the operators. Its
+The [combined observer](../combined_acceptance.py) accepts independent inputs from the operators.
+Use the [one-time rehearsal](../integrated-host/README.md#one-time-operator) to test the private handoff.
+The live authorization and exclusive owner are separate prerequisites. Its
 [controlled caller](../test_combined_acceptance.py) shows the provisional Python dictionaries and exact
 field casing. Retain full original receipts privately and hash only nonsecret projections.
 
@@ -93,10 +95,10 @@ field casing. Retain full original receipts privately and hash only nonsecret pr
 
 ## Combined barriers
 
-At integration, use the compiled public host with `DatabaseName = "school_portal"`, explicit persistent volume,
+At integration, use the [compiled public host](../integrated-host/README.md#public-host-and-observer) with `DatabaseName = "school_portal"`, explicit persistent volume,
 required identity seed, no scaffold users and the reviewed Google binding. Use a 60 s local seed timeout for
-the observer run. Keep the existing 25 s checkpoint waits and one shared 30 s shutdown deadline. The component
-host's stock sample declaration needs the adopted profile and inspected launcher for this journey.
+the observer run. Keep the existing 25 s checkpoint waits and one shared 30 s shutdown deadline. The [integrated driver](../integrated-host/IntegratedDriver.cs)
+registers the adopted profile and inspected launcher in the same process as the inspection.
 
 1. Build `CombinedObserver(execution_run_root, owner, review, transfer, inspection, candidate=manifest, observe_launch=inventory)`
    with the new owner and the exact [receipt snapshot](../replay_environment.py). The callback must read the
@@ -121,6 +123,8 @@ host's stock sample declaration needs the adopted profile and inspected launcher
    and managed drift controls. Verify blocked startup and untouched unrelated workloads. Retain a separate
    instrumented stop-before-clean proof. Do not use a friend assembly to qualify the public consumer.
 
-The public integrated host, approved operator run, real image, browser and native results remain pending.
+The [public host and controlled operator](../integrated-host/README.md) now exercise registration and the
+[observer protocol](../test_combined_inventory.py) offline. The live owner and approved operator run, real
+image, browser and native image results remain pending.
 Record their exact revisions and receipt hashes alongside the stock inventory. Repeat with the
 [authorized published pair](README.md#first-use-and-release-gates) before handing off to the consumer.

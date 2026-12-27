@@ -5,6 +5,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using static ForgeTrust.AppSurface.Evidence.Validation.PackedCandidatePackages;
 
@@ -160,10 +162,14 @@ internal static class InstalledPackageProof
             throw new InvalidDataException(CandidateNuspecInvalid, exception);
         }
     }
-    private static void RequireReportGeneratorPayload(string outputRoot)
+
+    /// <summary>Checks that a built or published consumer carries the pinned ReportGenerator startup files.</summary>
+    /// <param name="outputRoot">The consumer's build or publish directory.</param>
+    /// <exception cref="InvalidDataException">A required file is missing from the versioned runtime directory.</exception>
+    internal static void RequireReportGeneratorPayload(string outputRoot)
     {
-        var payloadRoot = Path.Join(outputRoot, "appsurface-coverage-runtime", "reportgenerator", "5.5.10", "net10.0");
+        var payloadRoot = PathUtils.PathUnder(outputRoot, StrictReportGeneratorRuntimeLocator.RelativeRuntimeDirectory);
         foreach (var file in new[] { "runtime-manifest.json", "ReportGenerator.dll", "ReportGenerator.deps.json", "ReportGenerator.runtimeconfig.json" })
-            if (!File.Exists(Path.Join(payloadRoot, file))) throw new InvalidDataException();
+            if (!File.Exists(PathUtils.PathUnder(payloadRoot, file))) throw new InvalidDataException();
     }
 }

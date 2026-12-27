@@ -183,6 +183,22 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
     }
 
     [Fact]
+    public async Task ListIgnoredPathsAsync_SeparatesNestedResultFilesFromOtherIgnoredDirectories()
+    {
+        Initialize();
+        Write(".gitignore", "TestResults/**/*.tmp\nignored/\nother/*.tmp\n");
+        Write("TestResults/custom/ignored.tmp", "ignored\n");
+        Write("TestResults/custom/project.csproj", "<Project />\n");
+        Write("ignored/inside.txt", "ignored\n");
+        Write("other/ignored.tmp", "ignored\n");
+
+        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+
+        Assert.Equal(["TestResults/custom/ignored.tmp", "ignored/", "other/ignored.tmp"],
+            paths.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task ListIgnoredPathsAsync_ExcludesOnlyOwnedLocalEvidenceOutputs()
     {
         Initialize();

@@ -24,6 +24,7 @@ from . import REPOSITORY, ROOT
 HEAD = "1" * 40
 SHA = "2" * 64
 OTHER = "3" * 64
+EXPECTED_PRIVATE_SELECTORS = ("N04", "N05", "N06", "N07", "N08", "N09")
 
 
 def capture_model():
@@ -144,24 +145,20 @@ class BuildTests(unittest.TestCase):
             self.assertIsNotNone(match)
             definitions[match.group(1)] = element.text
         self.assertEqual({
-            "N05": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N05",
-            "N06": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N06",
-            "N07": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N07",
-            "N08": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N08",
-            "N09": "$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_N09",
+            case: f"$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_{case}"
+            for case in EXPECTED_PRIVATE_SELECTORS
         }, definitions)
         error = root.find("./Target[@Name='ValidateEvidencePrivateQualification']/Error")
         self.assertIsNotNone(error)
-        for selector in ("None", "N05", "N06", "N07", "N08", "N09"):
+        for selector in ("None", *EXPECTED_PRIVATE_SELECTORS):
             self.assertIn("'$(EvidencePrivateQualification)' != '" + selector + "'", error.attrib["Condition"])
         package_guard = root.find("./Target[@Name='RejectPrivateEvidenceQualificationPackage']/Error")
         self.assertIsNotNone(package_guard)
         self.assertEqual("'$(EvidencePrivateQualification)' != 'None'", package_guard.attrib["Condition"])
 
     def test_fixed_selector_case_sets_and_helper_binding(self):
-        expected = {"None": ("N01", "N02", "N03"), "N05": ("N05",), "N06": ("N06",),
-                    "N07": ("N07",), "N08": ("N08",), "N09": ("N09",)}
-        self.assertEqual(("None", "N05", "N06", "N07", "N08", "N09"), binding.SELECTORS)
+        expected = {"None": ("N01", "N02", "N03"), **{case: (case,) for case in EXPECTED_PRIVATE_SELECTORS}}
+        self.assertEqual(tuple(expected), binding.SELECTORS)
         self.assertEqual(expected, binding.CASE_SETS)
         for selector in expected:
             with self.subTest(selector=selector):

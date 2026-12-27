@@ -232,10 +232,23 @@
           "Google.Api.Gax.Grpc": "[4.12.1, 5.0.0)"
         }
       },
+      "Google.LongRunning": {
+        "type": "Transitive",
+        "resolved": "3.5.0",
+        "contentHash": "W8xO6FA+rG8WjKOsyIjTKjeKLcyCrjBBYeEdZ4QBkKQcxmRczbrfKhKQmdorb2V35CqXeeTbue5Na6Zkgyv8ow==",
+        "dependencies": {
+          "Google.Api.Gax.Grpc": "[4.12.1, 5.0.0)"
+        }
+      },
       "Google.Protobuf": {
         "type": "Transitive",
         "resolved": "3.36.1",
         "contentHash": "77AqPEoaY1ODE+syYBHti0jXiwQq0J/fUr/fRyYhNlc9oKtH5dZZEr/OLKtdKNVG83PRnCYB2r8B80ZrObzOGQ=="
+      },
+      "GregsEx": {
+        "type": "Transitive",
+        "resolved": "0.7.2",
+        "contentHash": "JjOQMc0m3GgrwTD+EFyTShE+pJnHSle2rAt3wnAo4ULfLbZOriiMFHHbvI9XxtXZaTKGtMqJnynP1sYWkYbFdg=="
       },
       "Grpc.AspNetCore": {
         "type": "Transitive",
@@ -671,11 +684,6 @@
         "resolved": "13.0.4",
         "contentHash": "pdgNNMai3zv51W5aq268sujXUyx7SNdE2bj1wZcWjAQrKMFZV260lbqYop1d2GM67JI1huLRwxo9ZqnfF/lC6A=="
       },
-      "Onigwrap": {
-        "type": "Transitive",
-        "resolved": "1.0.11",
-        "contentHash": "5/WAxSYWfiiPzp1X13qqdqjFmYLKDD/U7Vh3WCkKxWG9BjqdrXnQE5fCKCFJX+xWvuYLTxwZIVWBwBWObViE8g=="
-      },
       "OpenTelemetry.Api": {
         "type": "Transitive",
         "resolved": "1.22.0",
@@ -870,7 +878,7 @@
           "ForgeTrust.AppSurface.Web": "[0.1.0, )",
           "ForgeTrust.RazorWire.Cli": "[0.1.0, )",
           "Npgsql": "[10.0.4, )",
-          "ReportGenerator": "[5.5.10, )"
+          "ReportGenerator": "[5.6.4, )"
         }
       },
       "forgetrust.appsurface.config": {
@@ -885,7 +893,7 @@
         "dependencies": {
           "ForgeTrust.AppSurface.Config": "[0.1.0, )",
           "ForgeTrust.AppSurface.Core": "[0.1.0, )",
-          "Google.Cloud.SecretManager.V1": "[2.8.0, )",
+          "Google.Cloud.SecretManager.V1": "[3.1.0, )",
           "Microsoft.Extensions.Options": "[10.0.16, )"
         }
       },
@@ -937,8 +945,8 @@
         "type": "Project",
         "dependencies": {
           "Acornima": "[1.9.6, )",
-          "AngleSharp": "[1.11.3, 1.11.3]",
-          "AngleSharp.Css": "[1.6.1, 1.6.1]",
+          "AngleSharp": "[1.11.4, 1.11.4]",
+          "AngleSharp.Css": "[1.6.2, 1.6.2]",
           "ForgeTrust.AppSurface.Auth": "[0.1.0, )",
           "ForgeTrust.AppSurface.Caching": "[0.1.0, )",
           "ForgeTrust.AppSurface.Config": "[0.1.0, )",
@@ -951,8 +959,8 @@
           "HtmlSanitizer": "[11.0.103, 11.0.103]",
           "Markdig": "[1.8.0, )",
           "Microsoft.CodeAnalysis.CSharp": "[5.0.0, )",
-          "TextMateSharp": "[2.0.5, )",
-          "TextMateSharp.Grammars": "[2.0.5, )",
+          "TextMateSharp": "[3.0.2, )",
+          "TextMateSharp.Grammars": "[3.0.2, )",
           "TreeSitter.DotNet": "[1.3.0, )",
           "YamlDotNet": "[18.1.2, )"
         }
@@ -1108,7 +1116,7 @@
       "forgetrust.razorwire.cli": {
         "type": "Project",
         "dependencies": {
-          "AngleSharp": "[1.11.3, 1.11.3]",
+          "AngleSharp": "[1.11.4, 1.11.4]",
           "CliFx": "[3.0.1, )",
           "CliWrap": "[3.12.0, )",
           "ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth": "[0.1.0, )",
@@ -1126,15 +1134,15 @@
       },
       "AngleSharp": {
         "type": "CentralTransitive",
-        "requested": "[1.11.3, 1.11.3]",
-        "resolved": "1.11.3",
-        "contentHash": "VTXXf7DLTrve51pM1oXc6FyzDc+vR5mQdbQnbDV5KWiO/QzwbdwSrCSdm6TajLH4eSvIb9ss86i/tbBEH9aZcw=="
+        "requested": "[1.11.4, 1.11.4]",
+        "resolved": "1.11.4",
+        "contentHash": "LYU+UxlKjeKNflWAum3Of3gyhvv5hZW8oXftKZhMlriHQ++7iqBS9vJx3rCVfayJWSyXPc3TqJYT0x79zPdT1w=="
       },
       "AngleSharp.Css": {
         "type": "CentralTransitive",
-        "requested": "[1.6.1, 1.6.1]",
-        "resolved": "1.6.1",
-        "contentHash": "Msu5W/zry7dwI/otmGvyCm+h+Ol/K9Etyjkf9XFxqyFs8wgvaJ9spF0SvlvPsLC3fLWDVpte3+LLhZUmD6XaCA==",
+        "requested": "[1.6.2, 1.6.2]",
+        "resolved": "1.6.2",
+        "contentHash": "d1Yd7/G+S5wEI0PkvqXR3r8eX15HWsjpTauB9aKRA/OmkqxMd236Lc0W+pAMOhRZOtfvtggk9rjw3E0NAbElAQ==",
         "dependencies": {
           "AngleSharp": "[1.11.0, 2.0.0)"
         }
@@ -1191,13 +1199,14 @@
       },
       "Google.Cloud.SecretManager.V1": {
         "type": "CentralTransitive",
-        "requested": "[2.8.0, )",
-        "resolved": "2.8.0",
-        "contentHash": "S5bDJUkR50TzEnZdaTwSY4S8q+VlTu3W00Te10x5fK0PdjY++3sOGj0cNxFSy9QjX34Iz4Fn1OxltvQ+qoHmPw==",
+        "requested": "[3.1.0, )",
+        "resolved": "3.1.0",
+        "contentHash": "XQVQjthU6of4YyIh0aG9RhCgR3AeGC/Hsbva3BRmeHGfTJ47p4MbknparOIs0ErbfG8DzuIOvs6TaFf33PRh+Q==",
         "dependencies": {
           "Google.Api.Gax.Grpc": "[4.13.1, 5.0.0)",
           "Google.Cloud.Iam.V1": "[3.5.0, 4.0.0)",
-          "Google.Cloud.Location": "[2.4.0, 3.0.0)"
+          "Google.Cloud.Location": "[2.4.0, 3.0.0)",
+          "Google.LongRunning": "[3.5.0, 4.0.0)"
         }
       },
       "HtmlSanitizer": {
@@ -1416,9 +1425,9 @@
       },
       "ReportGenerator": {
         "type": "CentralTransitive",
-        "requested": "[5.5.10, )",
-        "resolved": "5.5.10",
-        "contentHash": "jtYGRv212OcCa6NUmHGEGcB3I8OBSpBjeywrivOWUG/VC1/Wb/v1GNP2Larx6yOUIulQveQ27U1R6nSuUSLXrw=="
+        "requested": "[5.6.4, )",
+        "resolved": "5.6.4",
+        "contentHash": "l7ws50ruKc0+Y8DTEA24aenfhP0rNgF9NWfg1fWo/dtiIddZY0i9c99FNf40rKXBIuI4+SboMgS81l9p3Db9Vw=="
       },
       "SSH.NET": {
         "type": "CentralTransitive",
@@ -1432,20 +1441,20 @@
       },
       "TextMateSharp": {
         "type": "CentralTransitive",
-        "requested": "[2.0.5, )",
-        "resolved": "2.0.5",
-        "contentHash": "nzoxbQsoB1jNtZVTF+bwc4/hbC3L8RDvWkjvV00p5o0MzViyHYPFxWo3wUXIrpH00it6cEFw7h6hbT9jJX0aeg==",
+        "requested": "[3.0.2, )",
+        "resolved": "3.0.2",
+        "contentHash": "+6Np1Vv5r1Yj88JBDsAO7kce0E835wF+X1BAvAGWWCfD52obS5pHrfvJC/LFd0GJBr4IQzuBKAWiUAWOoSA8Kg==",
         "dependencies": {
-          "Onigwrap": "1.0.11"
+          "GregsEx": "0.7.2"
         }
       },
       "TextMateSharp.Grammars": {
         "type": "CentralTransitive",
-        "requested": "[2.0.5, )",
-        "resolved": "2.0.5",
-        "contentHash": "s7YZZokJxVtKeWyU3xc11lDJwZpKZfRZt82+5YVALZr+R4bhhxd9o2yDqyywyAMQvYBMIug7IDcmGa/T/MUXbA==",
+        "requested": "[3.0.2, )",
+        "resolved": "3.0.2",
+        "contentHash": "zV58RfFu1TGkToRfOOzt9poR1U0puLRbI/sGSbYTtSDkIuRjDx/FKJwAd9/Xn0zoH7mq7L2hbDlzX4MJF1WpLw==",
         "dependencies": {
-          "TextMateSharp": "2.0.5"
+          "TextMateSharp": "3.0.2"
         }
       },
       "TreeSitter.DotNet": {

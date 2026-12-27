@@ -4,9 +4,10 @@
 EvidenceHost. It owns Linux process supervision, authenticated worker control, and final filesystem custody.
 It is not a separately supported or packable API and it does not load Coverage or Aspire.
 
-The Linux workflow runs the empty Observation worker for N01–N03 and checks occupied and symlinked
-artifact slots in N05 and N06. Separate private jobs exercise parent substitution in N07 and cancellation
-before allocation or activation in N08 and N09. Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
+The Linux workflow runs the empty Observation worker for N01–N03. A separate private job checks the
+post-READY broker replacement in N04. Other private jobs check occupied and symlinked artifact slots
+in N05 and N06, parent substitution in N07, and cancellation before allocation or activation in N08 and N09.
+Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
 maps N01–N16 to the current regressions and outstanding checks. Consult the in-tree
 [native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
@@ -157,7 +158,8 @@ its causal ordering are documented with the [qualification workflow](https://git
 ## Build and portable checks
 
 The library and qualifier import [ObservationQualification.props](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/ObservationQualification.props).
-The default `EvidencePrivateQualification=None` builds the N01–N03 workload. Private builds `N05` and `N06` each compile the
+The default `EvidencePrivateQualification=None` builds the N01–N03 workload. Private build `N04` compiles the
+[broker replacement case](#protected-broker-replacement). Private builds `N05` and `N06` each compile the
 [slot collision fixture](LinuxRunWorkspace.SlotNegative.cs). Private builds `N07` through `N09` compile the
 [allocation checkpoint fixture](LinuxRunWorkspace.AllocationCheckpoint.cs).
 Workers that reach allocation use the usual [allocator](Worker/EvidenceLinuxArtifactRoot.cs). A request cannot select a fixture.
@@ -172,8 +174,11 @@ checkpoint acceptance.
 Use this matrix to identify the regression to run and the protected evidence to
 inspect for the empty Observation worker in [#779](https://github.com/forge-trust/AppSurface/issues/779).
 The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
-runs **N01–N03 and N05–N09** in six independent jobs. For a particular revision, check the [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
-from that run. N07–N09 have compile-fixed private cases and dedicated jobs. Verify source-bound retained records for the exact revision before claiming a protected result. **N04 and N10–N16 remain outstanding.**
+runs **N01–N09** in seven independent jobs. The `None` baseline runs N01–N03 and is the only job that supplies a coverage replay.
+Each private build from N04 through N09 runs its fixed case in one dedicated job. For a particular revision, check the
+[source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
+from that run. Verify source-bound retained records for the exact revision before claiming a protected result.
+**N10–N16 remain outstanding.**
 
 ### What the worker can claim
 
@@ -194,6 +199,17 @@ registered base-owned verifier and its envelope under the [EvidenceHost contract
 | N01 · Empty plan | [Verify the plan, manifest and summary](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceEmptyObservationFilesTests.cs) | The authenticated nonroot worker exits successfully. The supervisor joins output, verifies the files under root custody and reports informational evidence. |
 | N02 · Nonroot supervisor | [Reject an unprivileged entry](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceProcessEntryPointTests.cs) | The supervisor returns exit 1 and `ASEVD402` before protected I/O, with empty stdout and no request path in the diagnostic. |
 | N03 · Wrong initial broker | [Reject an unprivileged socket peer](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerNativeHandshakeTests.cs) | The worker rejects the peer before READY. The independently observed connection carries zero request and response bytes. Both process groups drain. |
+
+### Protected broker replacement
+
+After real READY, the private N04 worker connects for STOP to a passive test peer at `n04.sock` beside the unchanged
+`control.sock`. The worker retains the original broker PID and rejects the changed peer before writing any STOP bytes.
+The [source-bound N04 procedure](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/README.md#protected-broker-replacement)
+checks the independent observer, socket identities, original joins and quarantined accounts.
+
+| Case | Regression to run | What to check in the protected run |
+| --- | --- | --- |
+| N04 · Broker replacement | [Recheck buffered frames and each control write](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerHandshakeFramingTests.cs) | The worker rejects the changed PID with `ASEVD402`. Matching identities, zero bytes and EOF are verified, with empty output and quarantined accounts. |
 
 ### Protected artifact allocation failures
 
@@ -232,7 +248,6 @@ supervisor observed on a particular run.
 
 | Case | Regression to run | What the protected procedure still needs to show |
 | --- | --- | --- |
-| N04 · Broker replacement | [Recheck buffered frames and each control write](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerHandshakeFramingTests.cs) | After READY, a different live broker receives no request bytes. The worker rejects it with `ASEVD402`. |
 | N10 · Pending start | [Join a late reply](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/SupervisionPendingStartTests.cs) and [check recovery](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitRecoveryTests.cs) | A delayed systemd reply cannot publish a running worker after cancellation. Both stop attempts must join on the selected unit. |
 | N11 · Stalled callback | [Block before or after the first await](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerExecutionPortableTests.cs) | The original grace expires, the stalled process terminates and the supervisor accounts for output and cleanup. |
 | N12 · Surviving descendant | [Check the process group](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitTests.cs) and [join output](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | Leader exit alone cannot settle the run. The original pipes close and a fresh sample confirms the stopped unit and empty group. |

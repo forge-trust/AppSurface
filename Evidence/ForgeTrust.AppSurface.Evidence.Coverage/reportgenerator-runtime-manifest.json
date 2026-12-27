@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "component": "ReportGenerator",
-  "version": "5.5.10",
+  "version": "5.6.4",
   "targetFramework": "net10.0",
   "entryPoint": "ReportGenerator.dll",
   "files": [
@@ -14,72 +14,64 @@
       "sha256": "7bd030ee40776dd29156fac41d7b7f41602848c9d5df3641deefb047cacee052"
     },
     {
-      "path": "Microsoft.Build.Framework.dll",
-      "sha256": "f64c3943f9e82ea9af8d8ecfaffdfc53bf9871a60ccc807dc1e3c85778ff7833"
-    },
-    {
-      "path": "Microsoft.Build.Utilities.Core.dll",
-      "sha256": "3e000ad87d6de100e46bcd3db60d7b44b5aa231ede6c061aa0e82383ba23cf61"
-    },
-    {
       "path": "Microsoft.Extensions.Configuration.Abstractions.dll",
-      "sha256": "c47e50f3fc85f18585cc41af8e9900802a68933a34d70b36a08a50dee26ad9f2"
+      "sha256": "a083a94a907e134c6e77694220632c9951d0f39303a8de6720c1157c06006801"
     },
     {
       "path": "Microsoft.Extensions.Configuration.Binder.dll",
-      "sha256": "e02d79ea407e364826744409cb729969ad787ed9b6171cf6ce8881dffa9da7ea"
+      "sha256": "b852a3772482ea56636db5f0710bdfffba78c15aeff9514a8e80766e6a11535e"
     },
     {
       "path": "Microsoft.Extensions.Configuration.CommandLine.dll",
-      "sha256": "640782c7a432550e7e9686a72897faa272fcc35e289f4549c4e35c4808dc4b16"
+      "sha256": "347e334d8310e424153ad978ecb440a0d5b426096760f18311f1df553bc776d5"
     },
     {
       "path": "Microsoft.Extensions.Configuration.FileExtensions.dll",
-      "sha256": "c48ea0bd13c56886bd4895c362ecab10388dfa40b219a94ccffaa76abeb692a7"
+      "sha256": "cf6108ffe10b6a017ed85923da14a826496cd4e27ba9dfddc9511f74065404bd"
     },
     {
       "path": "Microsoft.Extensions.Configuration.Json.dll",
-      "sha256": "063d52874c6f7aa048972d82e62227683ddd101332f46d594f3b500452d64dfe"
+      "sha256": "afb8100b390d70bf54e9fb1277956c0d93f66fdcdf2ec2f835fa731a0d6a6683"
     },
     {
       "path": "Microsoft.Extensions.Configuration.dll",
-      "sha256": "e4721f9230b5bc6f82c7fda4efdf3bd648d936dbd254387a0375d571017725a2"
+      "sha256": "785d64c4ba176dca95d3a2d882866336c1806a24a1dffb49fb62db697f4d9507"
     },
     {
       "path": "Microsoft.Extensions.FileProviders.Abstractions.dll",
-      "sha256": "012e304bb41a63790fae6113b79d8429d12177aca1f29522e8da9bbb63875f18"
+      "sha256": "ad58bd715239aa3ac2c01610f1ea9f0e2d33908ffb95f24f74bd000567dc45f1"
     },
     {
       "path": "Microsoft.Extensions.FileProviders.Physical.dll",
-      "sha256": "ec3beace52339100009bdc970ec4ed82e19040f16caff1c7ce2378c2bd785512"
+      "sha256": "9936f4b27b4321a534e54cda37011f4009697262ac87419797c4edc7f817b63e"
     },
     {
       "path": "Microsoft.Extensions.FileSystemGlobbing.dll",
-      "sha256": "a19d53870bd3c6ceff7fcdec13f57ab6e15e9ed2d87286bcde65677d7e5c16d7"
+      "sha256": "9b0939bdcff158acd547ff068201381f24d63ab46067fc40eeb006879fac76be"
     },
     {
       "path": "Microsoft.Extensions.ObjectPool.dll",
-      "sha256": "f6a97b0445eba6d4d1f05321377eac68fd925b819125c8fe9231fca3a48463ba"
+      "sha256": "00b064324fad65df199c337d4933e01cbdf2b9c6d84bbb1eec1ec643f79a249b"
     },
     {
       "path": "Microsoft.Extensions.Primitives.dll",
-      "sha256": "4fd0607f7b5b147fd46013ee5bf8470472aeb0e0c257fcabc4e51632a59eae1f"
+      "sha256": "1a6f8d91abb8b3afd34d63b246c450fb4a6f289f2ac3993526eb66220cf4db80"
     },
     {
       "path": "Microsoft.NET.StringTools.dll",
-      "sha256": "887dec541cd0a719b7111458eb90a83b4491d6dd24eff2b16cf03d2782fd26a0"
+      "sha256": "b1ca3d6f78727bf01decbc2f727c5d462d5c0623e2fcb8a8e1ed24209647c2c8"
     },
     {
       "path": "ReportGenerator.Core.dll",
-      "sha256": "19d6be7f1af037a5e6abd3a96f0011813ea86dba82ab921719f1cdab1972cd24"
+      "sha256": "c57310e2f429b858090133df877db2871aec36108614fb5a80bbef955bd253d3"
     },
     {
       "path": "ReportGenerator.Core.xml",
-      "sha256": "3d51e36bd07ee4967dd88031173dc37daf87df0ff092754234e34f774e1da567"
+      "sha256": "e5f9224b7781cab2c4f1b9379b51da193de1244940eab163d107378a793962ba"
     },
     {
       "path": "ReportGenerator.DotnetCorePluginLoader.dll",
-      "sha256": "5f05690b78cc2a33cba9f63a72f6f538903abb4d504bfc5ec1f1eff8822c4725"
+      "sha256": "ac9951fb23fc40cd8cea577b3bd9a5e8d50b37af45a7a5926d3bc7ecb1bf9ea4"
     },
     {
       "path": "ReportGenerator.DotnetCorePluginLoader.xml",
@@ -87,47 +79,43 @@
     },
     {
       "path": "ReportGenerator.MSBuild.dll",
-      "sha256": "e1da3e3ea7c4a7164577d196ccaec17d22b7d6302bdeeb3c90779b538f81b6f6"
+      "sha256": "f2d66eb2fadb2e2d4f99b3cdf400662c5574c262bc75fe85357fd776ef0144cb"
     },
     {
       "path": "ReportGenerator.deps.json",
-      "sha256": "194936acd9f5464b1f97e0571ec74c3245ccf075f12d6322fb7c0927ba2f27fa"
+      "sha256": "ca74d2b6425a82fc5b3d305a630aae4bd9aa316a70245d86dbaef938cd2edde3"
     },
     {
       "path": "ReportGenerator.dll",
-      "sha256": "cfe1af466f456e4bfa726c0a5d1a4eed5cd68322d0549bd2ccb62e1d5b21472f"
+      "sha256": "71936dcdee69636275f957106e7292cf34ff80ef3b7b687d24106d7632418ec4"
     },
     {
       "path": "ReportGenerator.exe",
-      "sha256": "b6d731090c364a49bf3f4154197441e1caed7de4d959d5d0928083c9c2b06573"
+      "sha256": "8d1ddc4349073087f575298ef114b187874f4a8dac01e47dce8244ea89214a56"
     },
     {
       "path": "ReportGenerator.runtimeconfig.json",
       "sha256": "58fa068eb95f45fa911aee49ce7a53c30de88feb1dab49f2a7eb370eb25433c8"
     },
     {
-      "path": "System.Configuration.ConfigurationManager.dll",
-      "sha256": "bc13d89af4e766684fa64a5f6bf106b1326a1bd266f9b82cbbf7cdd5bae079b4"
+      "path": "System.IO.Pipelines.dll",
+      "sha256": "fb1ee0806dd697b4a0fb71195ea5fd1558b0cd2ad6a5eb464604dafd1c0fe0dc"
     },
     {
-      "path": "System.Diagnostics.EventLog.dll",
-      "sha256": "1b4056f16c0eb8864ae6b1d9d7390ccd897744e9825d89c570ac1868efbb68ac"
+      "path": "System.Text.Encodings.Web.dll",
+      "sha256": "bb5c9e94de8b6ca620fa0b5a9e098423e8346230fb87bc67a93e0c81607986ea"
     },
     {
-      "path": "System.Security.Cryptography.ProtectedData.dll",
-      "sha256": "881812767fa0e7a31c13991989cac47bfbefca4c6f270ac95f4f798fcaa0fd4e"
+      "path": "System.Text.Json.dll",
+      "sha256": "a22cca742720c9cb0a34a9af7040ebd46f996306b9e5b9a6d8217a8874792786"
     },
     {
       "path": "appsettings.json",
       "sha256": "d7787eee66b0f4e590dbecb57d96ee0100416f48387eadaac09f1d4cb232c6a1"
     },
     {
-      "path": "runtimes/win/lib/net10.0/System.Diagnostics.EventLog.Messages.dll",
-      "sha256": "2c4d0156896e1304982b7cce2697ee3f558bf1916460abd22c6d207c9914e0b7"
-    },
-    {
-      "path": "runtimes/win/lib/net10.0/System.Diagnostics.EventLog.dll",
-      "sha256": "c1937dc82bbecbbb75c497ba4ca96ff4d47f8d288a580243be88e196bc11cade"
+      "path": "runtimes/browser/lib/net10.0/System.Text.Encodings.Web.dll",
+      "sha256": "19e6009258825cdb5ce733cb8a8f67e27a8958f2cc438f184f1d3db96959613c"
     }
   ]
 }

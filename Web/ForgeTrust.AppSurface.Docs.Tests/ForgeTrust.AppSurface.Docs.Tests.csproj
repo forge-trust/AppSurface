@@ -58,7 +58,16 @@
     <Content Include="TestData/AppSurfaceDocs920Closure/closure-proof.md">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- Give each Development host real Razor sources without watching the entire checkout. -->
+    <Content Include="../../appsettings.json" Link="TestData/ClosureHost/appsettings.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="../ForgeTrust.AppSurface.Docs/Views/Docs/Details.cshtml"
+             Link="TestData/ClosureHost/Web/ForgeTrust.AppSurface.Docs/Views/Docs/Details.cshtml">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Content Include="TestData/AppSurfaceDocs920Closure/compiled-razor.cshtml">
+      <TargetPath>TestData/ClosureHost/Web/ForgeTrust.AppSurface.Docs.Tests/TestData/AppSurfaceDocs920Closure/compiled-razor.cshtml</TargetPath>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="TestData/AppSurfaceDocs920Closure/appsettings.Development.json">
