@@ -189,8 +189,8 @@ public sealed class LocalEvidenceDiskBudgetTests : IDisposable
                 LocalEvidenceDiskBudget.RequireAvailableSpace(path, _ => throw readFailure));
 
             Assert.Same(readFailure, failure.InnerException);
-            Assert.True(LocalEvidenceDiskBudget.IsRefusal(failure));
-            Assert.False(LocalEvidenceDiskBudget.IsRefusal(readFailure));
+            Assert.True(RepositoryEvidenceOutputMessages.IsReportedRefusal(failure));
+            Assert.False(RepositoryEvidenceOutputMessages.IsReportedRefusal(readFailure));
         }
     }
 

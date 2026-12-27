@@ -50,9 +50,7 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
         int[] successors = [moveBase ? 6 : 5, 7, 8];
         for (var index = 0; index < 3; index++)
         {
-            await workers[index].SendAsync("release");
-            await workers[index].ExpectAsync("left");
-            await workers[index].FinishAsync();
+            await workers[index].ReleaseAndFinishAsync();
             if (moveBase && index == 0)
             {
                 await workers[4].ExpectAsync("stale");
@@ -63,9 +61,7 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
 
         foreach (var number in successors.Prepend(4))
         {
-            await workers[number - 1].SendAsync("release");
-            await workers[number - 1].ExpectAsync("left");
-            await workers[number - 1].FinishAsync();
+            await workers[number - 1].ReleaseAndFinishAsync();
         }
 
         fixture.AssertTrace([1, 2, 3, 4, .. successors]);
@@ -96,22 +92,14 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
 
         var retry = fixture.Start(5);
         await retry.ExpectAsync("waiting");
-        await active[0].SendAsync("release");
-        await active[0].ExpectAsync("left");
-        await active[0].FinishAsync();
+        await active[0].ReleaseAndFinishAsync();
         await next.ExpectAsync("entered");
-        await next.SendAsync("release");
-        await next.ExpectAsync("left");
-        await next.FinishAsync();
+        await next.ReleaseAndFinishAsync();
         await retry.ExpectAsync("entered");
-        await retry.SendAsync("release");
-        await retry.ExpectAsync("left");
-        await retry.FinishAsync();
+        await retry.ReleaseAndFinishAsync();
         foreach (var worker in active.Skip(1))
         {
-            await worker.SendAsync("release");
-            await worker.ExpectAsync("left");
-            await worker.FinishAsync();
+            await worker.ReleaseAndFinishAsync();
         }
 
         fixture.AssertTrace([1, 2, 3, 4, 6, 5]);
@@ -147,9 +135,7 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
         var next = fixture.Start(5);
         await next.ExpectAsync("waiting");
         // A healthy slot can still be released while the abandoned slot stays reserved.
-        await active[0].SendAsync("release");
-        await active[0].ExpectAsync("left");
-        await active[0].FinishAsync();
+        await active[0].ReleaseAndFinishAsync();
         await next.ExpectAsync("entered");
         Assert.NotEqual(entered.Slot, next.LastEntered!.Slot);
         Assert.ThrowsAny<IOException>(() => LocalEvidenceProducerGate.Recover(fixture.Queue, entered.Slot, Guid.NewGuid()));
@@ -160,19 +146,13 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
         Assert.ThrowsAny<IOException>(() => LocalEvidenceProducerGate.Recover(fixture.Queue, entered.Slot, entered.Owner));
         Assert.Equal(marker, await File.ReadAllBytesAsync(fixture.Marker(1)));
         await fixture.AssertCheckoutBlockedByMarkerAsync(1);
-        await next.SendAsync("release");
-        await next.ExpectAsync("left");
-        await next.FinishAsync();
+        await next.ReleaseAndFinishAsync();
         var recovered = fixture.Start(6);
         Assert.Equal(entered.Slot, (await recovered.ExpectAsync("entered")).Slot);
-        await recovered.SendAsync("release");
-        await recovered.ExpectAsync("left");
-        await recovered.FinishAsync();
+        await recovered.ReleaseAndFinishAsync();
         foreach (var worker in active.Skip(1))
         {
-            await worker.SendAsync("release");
-            await worker.ExpectAsync("left");
-            await worker.FinishAsync();
+            await worker.ReleaseAndFinishAsync();
         }
 
         // The killed producer has no 'left' event because its process was terminated.
@@ -256,10 +236,18 @@ public sealed class LocalEvidenceQueueProcessTests(ITestOutputHelper output)
             }
         }
 
-        internal async Task SendAsync(string command)
+        private async Task SendAsync(string command)
         {
             await process.StandardInput.WriteLineAsync(command);
             await process.StandardInput.FlushAsync();
+        }
+
+        /// <summary>Releases an admitted worker and verifies both its departure event and its successful exit.</summary>
+        internal async Task ReleaseAndFinishAsync()
+        {
+            await SendAsync("release");
+            await ExpectAsync("left");
+            await FinishAsync();
         }
 
         internal async Task CancelAsync()

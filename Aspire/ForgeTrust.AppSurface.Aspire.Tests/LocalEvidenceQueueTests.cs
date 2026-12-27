@@ -15,6 +15,7 @@ public sealed class LocalEvidenceQueueTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("validator-queue-").FullName;
     private string Queue => PathUnder(_root, "queue");
     private string State => PathUnder(Queue, "queue.json");
+    private string Binding => PathUnder(_root, "queue.identity");
 
     private Task<Gate.Reservation> Request(CancellationToken token = default, Func<string, long>? read = null,
         Action<string>? report = null, TimeProvider? clock = null, long bytes = LocalEvidenceDiskBudget.WarmBytes) =>
@@ -489,19 +490,39 @@ public sealed class LocalEvidenceQueueTests : IDisposable
     public async Task ChangedCoordinatorBinding_RefusesAnotherGrantAndPreservesState(string value)
     {
         using var active = await Request();
-        var binding = PathUnder(_root, "queue.identity");
-        var original = await File.ReadAllBytesAsync(binding);
+        var original = await File.ReadAllBytesAsync(Binding);
         var state = await File.ReadAllBytesAsync(State);
         try
         {
-            await File.WriteAllTextAsync(binding, value == "oversized" ? new string(' ', 1025) : value);
+            await File.WriteAllTextAsync(Binding, value == "oversized" ? new string(' ', 1025) : value);
             await Assert.ThrowsAsync<IOException>(() => Request());
             Assert.Equal(state, await File.ReadAllBytesAsync(State));
         }
         finally
         {
-            await File.WriteAllBytesAsync(binding, original);
+            await File.WriteAllBytesAsync(Binding, original);
         }
+    }
+
+    [Fact]
+    public async Task ChangedRootIdentity_RefusesEvenAnEmptyQueueWithoutRebindingIt()
+    {
+        using (var first = await Request()) Assert.Equal(1, first.Slot);
+        var state = JsonNode.Parse(await File.ReadAllTextAsync(State))!;
+        const string previous = "previous volume";
+        state["Root"] = previous;
+        await File.WriteAllTextAsync(State, state.ToJsonString());
+        await File.WriteAllTextAsync(Binding, JsonValue.Create(previous).ToJsonString());
+        var snapshot = await File.ReadAllBytesAsync(State);
+        var identity = await File.ReadAllBytesAsync(Binding);
+
+        var error = await Assert.ThrowsAsync<IOException>(() => Request());
+
+        Assert.Contains("saved queue identity", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Recover damaged queue storage", error.Message, StringComparison.Ordinal);
+        Assert.Equal(snapshot, await File.ReadAllBytesAsync(State));
+        Assert.Equal(identity, await File.ReadAllBytesAsync(Binding));
+        Assert.Empty(Directory.GetDirectories(Queue));
     }
 
     [Fact]
@@ -510,10 +531,9 @@ public sealed class LocalEvidenceQueueTests : IDisposable
         using var active = await Request();
         active.Retain();
         active.Dispose();
-        var binding = PathUnder(_root, "queue.identity");
-        File.Move(binding, PathUnder(_root, "saved-identity"));
+        File.Move(Binding, PathUnder(_root, "saved-identity"));
         Assert.Throws<IOException>(() => Gate.Recover(Queue, active.Slot, active.Owner));
-        Assert.False(File.Exists(binding));
+        Assert.False(File.Exists(Binding));
     }
 
     [Fact]
@@ -549,6 +569,25 @@ public sealed class LocalEvidenceQueueTests : IDisposable
         clock.Advance(TimeSpan.FromSeconds(1));
         using var admitted = await next.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.NotEqual(active.Slot, admitted.Slot);
+    }
+
+    [Fact]
+    public async Task ChangedBindingDuringRelease_PreservesTheSpecificRefusalAndOwner()
+    {
+        using var active = await Request();
+        var original = await File.ReadAllBytesAsync(Binding);
+        using var diagnostic = new StringWriter();
+        ValidationConsole.Use(TextWriter.Null, diagnostic);
+        await File.WriteAllTextAsync(Binding, "\"foreign\"");
+
+        var error = Assert.Throws<IOException>(active.Dispose);
+
+        Assert.Contains("saved queue identity", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"slot {active.Slot}, owner {active.Owner:N}", diagnostic.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("Cannot safely use", diagnostic.ToString(), StringComparison.Ordinal);
+        await File.WriteAllBytesAsync(Binding, original);
+        Gate.Recover(Queue, active.Slot, active.Owner);
+        Assert.Empty(Directory.GetDirectories(Queue));
     }
 
     [Fact]
@@ -609,14 +648,37 @@ public sealed class LocalEvidenceQueueTests : IDisposable
         using var two = second.Lease;
         Assert.Throws<IOException>(() => transaction.Grant(second.Entry, LocalEvidenceDiskBudget.ColdBytes));
         Assert.Throws<IOException>(() => transaction.MarkUncertain(first.Entry));
-        Assert.Throws<IOException>(() => transaction.DiscardUnpublished(first.Entry));
+        Assert.Throws<IOException>(() => transaction.DiscardUnpublished(first.Entry, one));
         Assert.Throws<IOException>(() => transaction.Grant(first.Entry, 0));
         var granted = transaction.Grant(first.Entry, LocalEvidenceDiskBudget.ColdBytes);
         Assert.Throws<IOException>(() => transaction.Remove(first.Entry));
-        transaction.Remove(granted);
+        transaction.Remove(granted, one);
         Assert.Throws<IOException>(() => transaction.MarkUncertain(granted));
-        transaction.Remove(second.Entry);
+        transaction.Remove(second.Entry, two);
+        one.VerifyBinding();
+        two.VerifyBinding();
         transaction.Commit();
+        Assert.Throws<ObjectDisposedException>(one.VerifyBinding);
+        Assert.Throws<ObjectDisposedException>(two.VerifyBinding);
+        Assert.Empty(Directory.GetDirectories(Queue));
+    }
+
+    [Fact]
+    public void DiscardUnpublished_ClosesTheAbortedTicketBeforeRemovingItsDirectory()
+    {
+        using var store = Store.Open(Queue, create: true);
+        using var first = store.TryBegin();
+        Assert.NotNull(first);
+        var ticket = first.Enqueue();
+        using var owner = ticket.Lease;
+        first.Dispose();
+
+        using var retry = store.TryBegin();
+        Assert.NotNull(retry);
+        Assert.Empty(retry.Entries);
+        owner.VerifyBinding();
+        retry.DiscardUnpublished(ticket.Entry, owner);
+        Assert.Throws<ObjectDisposedException>(owner.VerifyBinding);
         Assert.Empty(Directory.GetDirectories(Queue));
     }
 

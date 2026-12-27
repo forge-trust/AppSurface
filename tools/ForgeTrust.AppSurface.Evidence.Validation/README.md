@@ -297,6 +297,11 @@ Use the updated validator across all participating worktrees after the upgrade.
 Older validators, separate OS lock namespaces, CI, builds and standalone test commands can still
 consume resources independently.
 
+During release or cancellation, the [queue store](./LocalEvidenceQueueStore.cs) commits the removal
+before closing the owner's lease. It keeps the queue locked while verifying and retiring that
+owner's directory. On Windows the lock file must close before the directory can be emptied.
+A failure to remove the directory leaves a diagnostic and does not undo the committed release.
+
 #### Rehearse the queue
 
 Run the [process tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceQueueProcessTests.cs)
@@ -349,7 +354,12 @@ needed to prove a safe release. Neither age nor a missing lease proves that chil
 The validator refuses damaged state. Use the matching validator for an older format and
 [`local-recover`](#recover-an-interrupted-validation) for an intact abandoned grant.
 
-If a cleanup tool removed required files, coordinate a maintenance window with the queue owner.
+If the saved queue identity differs from the directory, preserve both the queue and its identity
+file. A volume can have a different device number after a remount. A matching file ID alone cannot
+establish continuity, even for an empty queue. Never edit either identity to force a match.
+[`task evidence:plan`](#local-development) inspects the worktree and skips the machine queue.
+
+For an identity mismatch or missing queue files, coordinate a maintenance window with the queue owner.
 
 1. Pause new launches on the entire host, including automation. Drain all validators and waiters.
    Verify that **every** child in every participating checkout has stopped. Check running processes,
@@ -412,6 +422,8 @@ A managed execution checks for a reusable pass before admitting fresh producers.
   the incoming estimate to the recorded bytes of all active and uncertain slots, plus 2.5 GiB for
   outside writers and 1 GiB for recovery once. Waiting tickets consume no bytes. These estimates
   can count existing writes again. Startup builds and independent jobs can write outside the queue.
+  If your [shared NuGet caches](https://learn.microsoft.com/nuget/consume-packages/managing-the-global-packages-and-cache-folders)
+  are on another volume, check its free space separately. A restore during packing can write there.
   One through four warm runs need **10.5, 17.5, 24.5 and 31.5 GiB** free at admission. Four cold
   runs need **63.5 GiB**. A cold run plus a warm run need **25.5 GiB**.
 - If other active jobs can finish, a shortage triggers an automatic wait with volume and space details.

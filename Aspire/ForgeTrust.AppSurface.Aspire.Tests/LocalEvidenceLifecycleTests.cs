@@ -164,10 +164,11 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         var workspace = PathUnder(Scratch, "evidence-workspace-" + Guid.NewGuid().ToString("N"));
         using var original = LocalEvidenceLifecycle.Start(Control, workspace, "local");
         var record = Assert.Single(Directory.GetFiles(Control, "*.jsonl"));
-        var snapshot = File.ReadAllBytes(record);
+        var snapshot = ReadWhileWriterOpen(record);
+        Assert.NotEmpty(snapshot);
         var failure = Record.Exception(() => LocalEvidenceLifecycle.Start(Control, workspace, "local"));
         Assert.True(failure is IOException or UnauthorizedAccessException);
-        Assert.Equal(snapshot, File.ReadAllBytes(record));
+        Assert.Equal(snapshot, ReadWhileWriterOpen(record));
         if (!OperatingSystem.IsWindows())
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(record));
     }
@@ -263,7 +264,7 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
 
         Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
         Assert.False(Directory.Exists(Control));
-        Assert.Equal("keep", File.ReadAllText(original));
+        Assert.Equal("keep"u8.ToArray(), ReadWhileWriterOpen(original));
     }
 
     [Fact]
@@ -303,6 +304,15 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         Assert.ThrowsAny<IOException>(() => LocalEvidenceLifecycle.RetireControlFile(pending, marker));
         Assert.Equal("output", File.ReadAllText(pending));
         Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+    }
+
+    private static byte[] ReadWhileWriterOpen(string path)
+    {
+        // Windows checks the new reader's sharing mode against the retained writer's access.
+        using var reader = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[reader.Length];
+        reader.ReadExactly(bytes);
+        return bytes;
     }
 
     private static FileStream CreateMarker(string path, ReadOnlySpan<byte> contents = default)
@@ -550,7 +560,8 @@ public sealed class LocalEvidenceLifecycleTests : IDisposable
         await Assert.ThrowsAnyAsync<IOException>(() => LocalEvidenceOutput.RunAsync(_repository, "local", Git, async (_, run) =>
         {
             await run.AdmitProducersAsync(queue, [output], default);
-            File.Delete(pending);
+            // Rename so Windows can reuse the name while the original marker is still open.
+            File.Move(pending, PathUnder(Control, "displaced"));
             if (replace) File.WriteAllText(pending, "replacement");
             run.BeginProduction(default);
             return LocalEvidenceOutput.RunOutcome.NoChanges;

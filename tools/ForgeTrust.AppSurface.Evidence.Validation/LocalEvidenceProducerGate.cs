@@ -76,9 +76,8 @@ internal static class LocalEvidenceProducerGate
                 await Task.Delay(TimeSpan.FromMilliseconds(busy ? 30 : 500), clock, cancellationToken);
             }
         }
-        catch (Exception error) when (IsStorageFailure(error))
+        catch (Exception error) when (IsUnreportedStorageFailure(error))
         {
-            if (error is IOException && LocalEvidenceDiskBudget.IsRefusal(error)) throw;
             throw QueueFailure(name, error);
         }
         finally
@@ -147,25 +146,30 @@ internal static class LocalEvidenceProducerGate
             return new(status, shortage);
 
         if (uncertain.Length != 0)
-            throw LocalEvidenceDiskBudget.Refuse($"{shortage} Unresolved local validation reservations. " +
+            throw RepositoryEvidenceOutputMessages.ReportRefusal($"{shortage} Unresolved local validation reservations. " +
                 "Confirm the exact run and all children have stopped before using " +
                 string.Join(" or ", uncertain.Select(e => e.Recovery)) + ".");
-        throw LocalEvidenceDiskBudget.Refuse($"{shortage} Free space and retry. Use task evidence:plan to inspect retained workspaces.");
+        throw RepositoryEvidenceOutputMessages.ReportRefusal(
+            $"{shortage} Free space and retry. Use task evidence:plan to inspect retained workspaces.");
     }
 
     private static LocalEvidenceQueueStore Open(string name, bool create)
     {
         try { return LocalEvidenceQueueStore.Open(name, create); }
-        catch (Exception error) when (IsStorageFailure(error)) { throw QueueFailure(name, error); }
+        catch (Exception error) when (IsUnreportedStorageFailure(error)) { throw QueueFailure(name, error); }
     }
+
+    private static bool IsUnreportedStorageFailure(Exception error) =>
+        IsStorageFailure(error) && !RepositoryEvidenceOutputMessages.IsReportedRefusal(error);
 
     private static bool IsStorageFailure(Exception error) =>
         error is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException
             or JsonException or OverflowException or NotSupportedException;
 
     private static IOException QueueFailure(string name, Exception cause) =>
-        LocalEvidenceDiskBudget.Refuse($"Cannot safely use the local validation queue at '{name}'. Check permissions, " +
-            "queue format and storage. Preserve all reservations and inspect with task evidence:plan.", cause);
+        RepositoryEvidenceOutputMessages.ReportRefusal($"Cannot safely use the local validation queue at '{name}'. Check permissions, " +
+            "queue format and storage. Preserve all reservations. See 'Recover damaged queue storage' in " +
+            "tools/ForgeTrust.AppSurface.Evidence.Validation/README.md.", cause);
 
     /// <summary>Waits briefly for a concurrent writer before settling a grant. A timeout leaves its durable state intact.</summary>
     /// <param name="store">Open queue whose state must be locked.</param>
@@ -191,10 +195,10 @@ internal static class LocalEvidenceProducerGate
             var match = change.Entries.SingleOrDefault(e => e.Owner == entry.Owner && e.Ticket == entry.Ticket);
             if (match is null)
             {
-                change.DiscardUnpublished(entry);
+                change.DiscardUnpublished(entry, owner);
                 return;
             }
-            change.Remove(match);
+            change.Remove(match, owner);
             change.Commit();
         }
         catch (Exception error) when (IsStorageFailure(error))
@@ -217,7 +221,7 @@ internal static class LocalEvidenceProducerGate
             change.Recover(slot, owner);
             change.Commit();
         }
-        catch (Exception error) when (IsStorageFailure(error) && !LocalEvidenceDiskBudget.IsRefusal(error))
+        catch (Exception error) when (IsUnreportedStorageFailure(error))
         {
             throw QueueFailure(name, error);
         }
@@ -253,7 +257,7 @@ internal static class LocalEvidenceProducerGate
                 using var change = BeginSettlement(store);
                 lease.VerifyBinding();
                 if (_retain) change.MarkUncertain(entry);
-                else change.Remove(entry);
+                else change.Remove(entry, lease);
                 change.Commit();
             }
             catch (Exception error) when (IsStorageFailure(error))
@@ -261,6 +265,7 @@ internal static class LocalEvidenceProducerGate
                 if (!_retain)
                     RepositoryEvidenceOutputMessages.ReportFileFailure(
                         $"Could not confirm release of slot {Slot}, owner {Owner:N}. Inspect the queue and all children before using {entry.Recovery}.");
+                if (RepositoryEvidenceOutputMessages.IsReportedRefusal(error)) throw;
                 throw QueueFailure(store.DirectoryPath, error);
             }
             finally

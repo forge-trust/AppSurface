@@ -118,7 +118,7 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
         var component = Path.GetFileName(DirectoryPath);
         if (ReadBinding(parent, component) is { } binding)
         {
-            if (binding != _identity) throw InvalidState();
+            if (binding != _identity) throw IdentityMismatch();
             return;
         }
 
@@ -144,10 +144,10 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
             var state = JsonSerializer.Deserialize<Snapshot>(file, Json) ?? throw InvalidState();
             // A drained v1 queue has no unpriced grants. Preserve its identity and ticket counter.
             if ((state.Version != Format && !(state.Version == 1 && state.Entries is { Count: 0 }))
-                || state.Root != _identity || _identity != Identity(_root)
                 || state.NextTicket <= 0 || state.Entries is null)
                 throw InvalidState();
 
+            if (state.Root != _identity || _identity != Identity(_root)) throw IdentityMismatch();
             ValidateEntries(state);
             VerifyBinding();
             return new Transaction(this, lease, state.NextTicket, state.Entries);
@@ -185,6 +185,11 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
 
     private static IOException InvalidState() =>
         new("Inconsistent or incompatible queue. Inspect the running validator versions and reservations before migration.");
+
+    private IOException IdentityMismatch() =>
+        RepositoryEvidenceOutputMessages.ReportRefusal($"The saved queue identity does not match the directory at '{DirectoryPath}'. " +
+            "Preserve the queue and its .identity file. Follow 'Recover damaged queue storage' in " +
+            "tools/ForgeTrust.AppSurface.Evidence.Validation/README.md before retrying.");
 
     private static string Identity(CoverageRunOutputLease directory)
     {
@@ -227,7 +232,7 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
     internal sealed class Transaction(LocalEvidenceQueueStore store, CoverageArtifactOperationLease lease,
         long nextTicket, List<Entry> entries) : IDisposable
     {
-        private readonly List<Entry> _removed = [];
+        private readonly List<(Entry Entry, CoverageArtifactOperationLease? Owner)> _removed = [];
         private long _nextTicket = nextTicket;
         private bool _dirty;
 
@@ -295,19 +300,21 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
             _dirty = true;
         }
 
-        /// <summary>Removes only the exact ticket and grant supplied by the owner.</summary>
-        internal void Remove(Entry entry)
+        /// <summary>Schedules retirement of the exact ticket after the new snapshot is published.</summary>
+        /// <param name="entry">The current waiting or granted entry.</param>
+        /// <param name="owner">The live caller's lease, or null for an abandoned ticket. The caller still owns disposal on failure.</param>
+        internal void Remove(Entry entry, CoverageArtifactOperationLease? owner = null)
         {
             if (!entries.Remove(entry)) throw InvalidState();
-            _removed.Add(entry);
+            _removed.Add((entry, owner));
             _dirty = true;
         }
 
-        /// <summary>Discards an uncommitted caller's private lease directory after a failed first admission.</summary>
-        internal void DiscardUnpublished(Entry entry)
+        /// <summary>Closes the caller's lease and retires its directory only if the ticket never reached the snapshot.</summary>
+        internal void DiscardUnpublished(Entry entry, CoverageArtifactOperationLease owner)
         {
             if (entries.Any(e => e.Owner == entry.Owner)) throw InvalidState();
-            Retire(entry);
+            Retire(entry, owner);
         }
 
         /// <summary>Releases a verified operator-selected owner only after independently obtaining its OS lease.</summary>
@@ -315,7 +322,8 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
         {
             var entry = entries.SingleOrDefault(e => e.Slot == slot && e.Owner == owner);
             if (slot <= 0 || entry is null || !IsAbandoned(entry))
-                throw LocalEvidenceDiskBudget.Refuse("Cannot recover this reservation. Verify the slot and owner and confirm all commands have stopped.");
+                throw RepositoryEvidenceOutputMessages.ReportRefusal(
+                    "Cannot recover this reservation. Verify the slot and owner and confirm all commands have stopped.");
             Remove(entry);
         }
 
@@ -332,11 +340,11 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
                 durableDirectoryEntry: true);
             _dirty = false;
 
-            foreach (var removed in _removed) Retire(removed);
+            foreach (var (removed, owner) in _removed) Retire(removed, owner);
             _removed.Clear();
         }
 
-        private void Retire(Entry removed)
+        private void Retire(Entry removed, CoverageArtifactOperationLease? owner)
         {
             var root = store._root;
             try
@@ -346,6 +354,9 @@ internal sealed class LocalEvidenceQueueStore : IDisposable
                 {
                     if (directory is null || Identity(directory) != removed.LeaseIdentity) return;
                     id = directory.ArtifactDirectoryIdentity;
+                    // The queue lock and verified directory still pin this retirement. Windows cannot
+                    // empty the directory while our handle keeps its lock file pending deletion.
+                    owner?.Dispose();
                 }
                 root.DeleteArtifactEntry(removed.LeaseName, 2, id);
             }

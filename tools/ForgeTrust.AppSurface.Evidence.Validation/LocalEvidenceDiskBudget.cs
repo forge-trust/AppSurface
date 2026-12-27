@@ -82,7 +82,8 @@ internal sealed record LocalEvidenceDiskBudget(IReadOnlyList<string> Volumes, lo
     internal static void RequireCovered(long reserved, long current)
     {
         if (current > reserved)
-            throw Refuse("Local build outputs or restore cache changed while waiting. Rerun task evidence for a larger disk reservation.");
+            throw RepositoryEvidenceOutputMessages.ReportRefusal(
+                "Local build outputs or restore cache changed while waiting. Rerun task evidence for a larger disk reservation.");
     }
 
     /// <summary>Only the four estimates produced by the bounded inventory are valid durable grants.</summary>
@@ -108,7 +109,7 @@ internal sealed record LocalEvidenceDiskBudget(IReadOnlyList<string> Volumes, lo
     internal static void RequireAvailableSpace(string path, Func<string, long>? readAvailableBytes = null, long reservedBytes = ColdBytes)
     {
         if (Shortage([path], reservedBytes, readAvailableBytes) is { } reason)
-            throw Refuse(reason + " Free space before retrying.");
+            throw RepositoryEvidenceOutputMessages.ReportRefusal(reason + " Free space before retrying.");
     }
 
     /// <summary>One deficient location. Only the location and threshold identify a change in wait reason.</summary>
@@ -144,29 +145,14 @@ internal sealed record LocalEvidenceDiskBudget(IReadOnlyList<string> Volumes, lo
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or OverflowException)
             {
-                throw Refuse($"Cannot determine free space for local evidence at '{fullPath}'. Check the volume and retry.", exception);
+                throw RepositoryEvidenceOutputMessages.ReportRefusal(
+                    $"Cannot determine free space for local evidence at '{fullPath}'. Check the volume and retry.", exception);
             }
             if (available < required)
                 shortage ??= new(fullPath, available, required);
         }
         return shortage;
     }
-
-    /// <summary>Reports only the controlled admission diagnostic before the CLI sanitizes I/O exceptions.</summary>
-    /// <param name="message">A storage diagnostic assembled by the validator.</param>
-    /// <param name="cause">An optional read failure whose details stay out of console output.</param>
-    /// <returns>The exception to propagate through normal failure and cleanup handling.</returns>
-    internal static IOException Refuse(string message, Exception? cause = null)
-    {
-        RepositoryEvidenceOutputMessages.ReportFileFailure(message);
-        var failure = new IOException(message, cause);
-        failure.Data[typeof(LocalEvidenceDiskBudget)] = true;
-        return failure;
-    }
-
-    /// <summary>Identifies a refusal that already reported its diagnostic, so callers can propagate it once.</summary>
-    /// <param name="failure">The original exception caught during admission, recovery or settlement.</param>
-    internal static bool IsRefusal(Exception failure) => failure.Data.Contains(typeof(LocalEvidenceDiskBudget));
 
     /// <summary>Reads space available to the caller on the volume containing a directory or its nearest existing ancestor.</summary>
     /// <param name="path">A directory path, which may not exist yet.</param>

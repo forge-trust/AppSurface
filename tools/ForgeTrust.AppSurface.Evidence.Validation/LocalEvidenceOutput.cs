@@ -93,7 +93,7 @@ internal static class LocalEvidenceOutput
         public void Dispose()
         {
             try { Settle(); }
-            catch (IOException error) when (LocalEvidenceDiskBudget.IsRefusal(error))
+            catch (IOException error) when (RepositoryEvidenceOutputMessages.IsReportedRefusal(error))
             {
                 // The queue already reported the failure and the affected reservation.
             }
@@ -149,7 +149,7 @@ internal static class LocalEvidenceOutput
             if (retained is null or >= LocalEvidenceDiskBudget.RetainedLimit)
             {
                 Deferred = true;
-                throw LocalEvidenceDiskBudget.Refuse("Review retained local evidence before starting another managed run. " +
+                throw RepositoryEvidenceOutputMessages.ReportRefusal("Review retained local evidence before starting another managed run. " +
                     "The worktree has at least 2.5 GiB of logical scratch or the inventory is incomplete. " +
                     "Use task evidence:plan to list retained paths. Keep all unverified evidence.");
             }
@@ -238,7 +238,7 @@ internal static class LocalEvidenceOutput
             {
                 Settlement.Observe(failure);
                 if (Deferred && _producerLease is not null && _marker is not null
-                    && failure is not OperationCanceledException && !LocalEvidenceDiskBudget.IsRefusal(failure))
+                    && failure is not OperationCanceledException && !RepositoryEvidenceOutputMessages.IsReportedRefusal(failure))
                     RepositoryEvidenceOutputMessages.ReportFileFailure(
                         "Could not verify the checkout, inputs or plan after admission. Check the requested base and current files, " +
                         "then rerun task evidence." + (OutputClaim is null ? "" : " Use a fresh --output directory."));
