@@ -20,6 +20,13 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     private const string ConfigTest = "Config/ForgeTrust.AppSurface.Config.Tests/LogicalKeyContractTests.cs";
     private const string GoogleSource = "Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/AppSurfaceGoogleSecretManagerModule.cs";
     private const string AutofacSource = "Dependency/ForgeTrust.AppSurface.Dependency.Autofac/AppSurfaceAutofacModule.cs";
+    private const string WebPushSender = "Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs";
+    private const string WebPushReadme = "Web/ForgeTrust.AppSurface.Web.Push/README.md";
+    private const string DurableTestingSource = "Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs";
+    private const string PostgreSqlTestingSource = "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/PostgreSqlFixture.cs";
+    private const string CoreSource = "ForgeTrust.AppSurface.Core/X.cs";
+    private const string SyntheticCliTest = "Cli/ForgeTrust.AppSurface.Cli.Tests/X.cs";
+    private const string SyntheticWebPushSource = "Web/ForgeTrust.AppSurface.Web.Push/X.cs";
     private const string PolicyPath = ".github/evidence.policy.json";
     private readonly string _repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
     private readonly string _temporaryRoot = Directory.CreateTempSubdirectory("scoped-coverage-routing-").FullName;
@@ -29,17 +36,14 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     public static TheoryData<string[], string?, string[], bool> RoutingCases => new()
     {
         // A leaf package change runs only its affected tests plus package checks, and never the native matrix.
-        { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs"], null, ["package-checks", "scoped-web-push"], false },
-        { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs"], "coverage", ["scoped-web-push"], false },
-        { ["Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs"], null,
-            ["package-checks", "scoped-durable-testing"], false },
-        { ["PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/PostgreSqlFixture.cs"], null,
-            ["package-checks", "scoped-postgresql-testing"], false },
-        { ["Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs",
-            "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/PostgreSqlFixture.cs"], null,
+        { [WebPushSender], null, ["package-checks", "scoped-web-push"], false },
+        { [WebPushSender], "coverage", ["scoped-web-push"], false },
+        { [DurableTestingSource], null, ["package-checks", "scoped-durable-testing"], false },
+        { [PostgreSqlTestingSource], null, ["package-checks", "scoped-postgresql-testing"], false },
+        { [DurableTestingSource, PostgreSqlTestingSource], null,
             ["package-checks", "scoped-durable-testing", "scoped-postgresql-testing"], false },
-        { ["Durable/ForgeTrust.AppSurface.Durable.Testing/DurableHostScenario.cs",
-            "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/packages.lock.json"], "coverage", ["solution-coverage"], true },
+        { [DurableTestingSource, "PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing/packages.lock.json"],
+            "coverage", ["solution-coverage"], true },
         { [ConfigSource], null, ["package-checks", "scoped-config"], false },
         { [GoogleSource], null, ["package-checks", "scoped-config-google-secret-manager"], false },
         { [AutofacSource], null, ["package-checks", "scoped-dependency-autofac"], false },
@@ -58,7 +62,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         { [AutofacSource, CliTest], "coverage",
             ["scoped-dependency-autofac", "scoped-tests-cli-tests"], false },
         // Source plus its tests selects both scoped routes.
-        { ["Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs", "Web/ForgeTrust.AppSurface.Web.Push.Tests/X.cs"], "coverage",
+        { [WebPushSender, "Web/ForgeTrust.AppSurface.Web.Push.Tests/X.cs"], "coverage",
             ["scoped-tests-web-push-tests", "scoped-web-push"], false },
         // A project file can change what other assemblies receive, so it keeps the repository-wide gate.
         { ["Web/ForgeTrust.AppSurface.Web.Push/ForgeTrust.AppSurface.Web.Push.csproj"], "coverage", ["solution-coverage"], true },
@@ -72,16 +76,16 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         // Slow suites in three other projects read this example's files by path, so it has no area route.
         { ["examples/durable-postgresql/Program.cs"], "coverage", ["solution-coverage"], true },
         // Package documentation stays a package-only check.
-        { ["Web/ForgeTrust.AppSurface.Web.Push/README.md"], null, ["package-checks"], false },
+        { [WebPushReadme], null, ["package-checks"], false },
         // A test-only change runs only the changed test project.
         { [CliTest], "coverage", ["scoped-tests-cli-tests"], false },
         { ["ForgeTrust.AppSurface.Core.Tests/X.cs"], "coverage", ["scoped-tests-core-tests"], false },
         // A test project another test project compiles against brings its dependent along.
         { ["examples/durable-external-activation.tests/X.cs"], "coverage", ["scoped-tests-durableexternalactivationexample-tests"], false },
         // A heavily shared source keeps the repository-wide gate, and redundant scoped routes are dropped.
-        { ["ForgeTrust.AppSurface.Core/X.cs", "Cli/ForgeTrust.AppSurface.Cli.Tests/X.cs"], "coverage", ["solution-coverage"], true },
-        { ["ForgeTrust.AppSurface.Core/X.cs", "Cli/ForgeTrust.AppSurface.Cli.Tests/X.cs"], null, ["package-checks", "solution-coverage"], true },
-        { ["Web/ForgeTrust.AppSurface.Web.Push/X.cs", "ForgeTrust.AppSurface.Core/X.cs"], "coverage", ["solution-coverage"], true },
+        { [CoreSource, SyntheticCliTest], "coverage", ["solution-coverage"], true },
+        { [CoreSource, SyntheticCliTest], null, ["package-checks", "solution-coverage"], true },
+        { [SyntheticWebPushSource, CoreSource], "coverage", ["solution-coverage"], true },
     };
 
     [Theory]
@@ -104,8 +108,8 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [Theory]
     [InlineData("Aspire/ForgeTrust.AppSurface.Aspire.Tests/X.cs", true)]
     [InlineData("tools/ForgeTrust.AppSurface.PackageIndex.Tests/X.cs", true)]
-    [InlineData("Cli/ForgeTrust.AppSurface.Cli.Tests/X.cs", false)]
-    [InlineData("ForgeTrust.AppSurface.Core/X.cs", false)]
+    [InlineData(SyntheticCliTest, false)]
+    [InlineData(CoreSource, false)]
     public async Task TransportCheck_IsOwnedByScopedCoverageOnlyWhenPackageIndexIsIncluded(string path, bool expected)
     {
         var (_, selection) = await PlanAsync([path], "coverage");
@@ -250,7 +254,8 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
         "Config/ForgeTrust.AppSurface.Config.Testing.Tests/ForgeTrust.AppSurface.Config.Testing.Tests.csproj",
         "Config/ForgeTrust.AppSurface.Config.Tests/ForgeTrust.AppSurface.Config.Tests.csproj",
     })]
-    public async Task ConfigRoutes_UseTwoParallelSlotsWithoutExclusiveProjects(string path, string route, string[] expectedProjects)
+    public async Task ConsoleExampleAndConfigTesting_UseTwoParallelSlotsWithoutExclusiveProjects(
+        string path, string route, string[] expectedProjects)
     {
         var (scope, execution) = await PlanScopedRouteAsync(path, route);
         Assert.Equal(expectedProjects.Order(StringComparer.Ordinal), scope.Projects.Order(StringComparer.Ordinal));
@@ -296,9 +301,9 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [InlineData(ConfigSource)]
     [InlineData(GoogleSource)]
     [InlineData(AutofacSource)]
-    [InlineData("Web/ForgeTrust.AppSurface.Web.Push/AppSurfaceWebPushSender.cs")]
+    [InlineData(WebPushSender)]
     [InlineData(CliTest)]
-    [InlineData("Web/ForgeTrust.AppSurface.Web.Push/README.md")]
+    [InlineData(WebPushReadme)]
     public async Task FullCoverage_ForcesTheRepositoryWideGateWhateverTheChangeSelects(string path)
     {
         var (scoped, _) = await PlanAsync([path], "coverage");
@@ -313,8 +318,8 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ForgeTrust.AppSurface.Core/X.cs", true)]
-    [InlineData("Web/ForgeTrust.AppSurface.Web.Push/X.cs", false)]
+    [InlineData(CoreSource, true)]
+    [InlineData(SyntheticWebPushSource, false)]
     public async Task FullCoverage_KeepsTheNativeMatrixTheChangeSelects(string path, bool expected)
     {
         foreach (var fullCoverage in new[] { true, false })
@@ -338,7 +343,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [Fact]
     public async Task FullCoverage_FalseKeepsThePathSelectedRoute()
     {
-        var (plan, _) = await PlanAsync(["Web/ForgeTrust.AppSurface.Web.Push/X.cs"], "coverage", fullCoverage: false);
+        var (plan, _) = await PlanAsync([SyntheticWebPushSource], "coverage", fullCoverage: false);
 
         Assert.Equal(["scoped-web-push"], plan.Profile.Producers.Select(producer => producer.Id));
     }
@@ -348,7 +353,7 @@ public sealed class RepositoryScopedCoverageRoutingTests : IDisposable
     [InlineData("packages")]
     [InlineData("native")]
     public async Task FullCoverage_RequiresTheCoverageLane(string scope) =>
-        await Assert.ThrowsAsync<ValidationUsageException>(() => PlanAsync(["Web/ForgeTrust.AppSurface.Web.Push/X.cs"], scope, fullCoverage: true));
+        await Assert.ThrowsAsync<ValidationUsageException>(() => PlanAsync([SyntheticWebPushSource], scope, fullCoverage: true));
 
     [Fact]
     public void ResolveScope_RejectsFullCoverageOutsideTheCoverageLane()

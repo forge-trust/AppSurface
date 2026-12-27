@@ -536,8 +536,8 @@ tests, policy changes, or broader infrastructure changes follows the normal [nat
 ### Scoped patch coverage routes
 
 Most pull requests touch one package or one test project, yet the repository-wide `solution-coverage`
-producer runs all ~60 test projects (about 49 minutes of collection on CI) plus the native Linux,
-Windows and macOS matrix. The checked-in policy now routes those changes to the shipped
+producer runs all ~60 test projects (about 49 minutes of collection on CI). The policy can route
+changes confined to a mapped source area or test project to the
 [scoped patch coverage](../../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#scoped-patch-coverage)
 claim instead. A route runs only the affected test projects and scores only the changed lines of the
 assemblies it declares, with the same 95% line / 85% branch Codecov-mode patch thresholds and 0.5-point
@@ -624,9 +624,14 @@ canonical template, so a policy edit cannot weaken the thresholds, timeout or re
 
 `selection.json` reports `requiresSolutionCoverage`, `requiresScopedCoverage`, and `requiresCoverage`
 (either one). When a change selects both `solution-coverage` and a scoped route, for example a Core edit
-together with a Web.Push edit, the scoped routes are dropped: the repository-wide gate already covers
-them. `requiresNativeCoverage` still needs `solution-coverage` plus another non-scoped producer, so a
-scoped route never starts the native matrix.
+together with a Web.Push edit, the repository-wide gate covers both and the planner drops the scoped route.
+
+While coverage stays scoped, `requiresNativeCoverage` is false even when package checks run.
+If two scoped routes would repeat Aspire.Tests or Cli.Tests, the [coverage planner](RepositoryEvidenceWorkflow.cs)
+promotes them to one `solution-coverage` run to avoid exceeding the
+[build job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) deadline.
+With package checks still selected, `requiresNativeCoverage` becomes true and the
+[native matrix](../../guides/coverage-fan-in.md#current-ci-path) runs.
 
 **Choosing a source route.** The [hosted Config comparison](https://github.com/forge-trust/AppSurface/issues/950#issuecomment-8056136055)
 used the same Release schedule as the checked-in route. The affected projects include some long suites.
@@ -638,12 +643,10 @@ Check the generated project lists and compare their coverage with a full run bef
 | [Google Secret Manager](../../Config/ForgeTrust.AppSurface.Config.GoogleSecretManager/README.md) | `scoped-config-google-secret-manager` | Google Secret Manager, Aspire, CLI and RazorWire integration |
 | [Autofac](../../Dependency/ForgeTrust.AppSurface.Dependency.Autofac/README.md) | `scoped-dependency-autofac` | Autofac and Aspire |
 
-A Config source edit plus a Config.Tests edit selects `scoped-config`, `scoped-tests-config-tests` and
-one set of package checks. The second claim reruns Config.Tests. The [coverage planner](RepositoryEvidenceWorkflow.cs)
-uses one solution run when two scoped claims would repeat Aspire.Tests or Cli.Tests, since two independent
-collections can exceed the [build job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml)
-deadline. For example, editing Config and Google Secret Manager together keeps package checks and runs the
-full native matrix on a pull request. Editing two files in Config selects its source route once.
+Editing two Config source files selects `scoped-config` once. Editing Config source and Config.Tests
+selects both `scoped-config` and `scoped-tests-config-tests`. Config.Tests runs twice, package checks
+run once and coverage stays scoped. Editing Config and Google Secret Manager source together would
+repeat both Aspire.Tests and Cli.Tests, so the pull request runs full coverage with the native matrix.
 
 [LocalSecrets](../../Config/ForgeTrust.AppSurface.Config.LocalSecrets/README.md) retains native coverage for
 platform-specific secret stores. Core, Web, Evidence, the CLI, Aspire, RazorWire, Docs and the validation tool
@@ -694,8 +697,9 @@ timing and transport fixtures do not compete with another test project. It verif
 successful timing inventory, and requires 95% line / 85% branch coverage with 0.5-point tolerance. Applicable
 patch gates retain 95/85 and Codecov mode. The [CLI patch gate](../../Cli/ForgeTrust.AppSurface.Cli/README.md#appsurface-coverage-gate)
 documents that a direct patch metric with no measurable changed lines or branches reports 100%. Local patch snapshots include current tracked and
-untracked content, so uncommitted code participates. Subject to the [tool manifest exception](#tool-manifest-coverage-selection), CI PRs whose root policy
-selects coverage and another producer require native Linux/Windows/macOS supplementation and independent aggregate acceptance.
+untracked content, so uncommitted code participates. Pull requests that select
+[native fan-in](../../guides/coverage-fan-in.md#current-ci-path) require Linux, Windows and macOS
+coverage and independent aggregate acceptance.
 The native producer inventory publishes `v3DiffPolicyId` for hosted capture steps. The receiving
 producer uses that same [screenshot diff policy](../../guides/coverage-fan-in.md#screenshot-baseline-updates)
 and checks its ID and the accepted patch hash in the verified diff metadata. Only v3 capture and fan-in
@@ -1173,7 +1177,8 @@ dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/Forge
 `requiresNativeCoverage`, `requiresKeycloakNativeCoverage`, `useV3FanIn`,
 `includeKeycloakNativeCoverage`, `requiresPackageChecks`, `producerIds`) and
 `evidence-summary.md` into a fresh directory. `requiresNativeCoverage` selects the matrix from the unforced root
-plan. It is true for Keycloak coverage or for solution coverage with another non-scoped producer outside
+plan after [scoped route promotion](#scoped-patch-coverage-routes). It is true for Keycloak coverage
+or for solution coverage with a non-coverage producer outside
 the [tool-manifest exception](#tool-manifest-coverage-selection). `--full-coverage` alone never selects the matrix.
 `useV3FanIn` is true for PRs requiring native coverage and for pushes requiring Keycloak coverage.
 `includeKeycloakNativeCoverage` selects the two ARM64 captures and primary symbols for Keycloak PRs and pushes.
