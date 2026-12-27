@@ -4,13 +4,17 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
-/// <summary>Bounded detached protected allocation records; data never creates a native owner or acceptance proof.</summary>
+/// <summary>Bounded detached protected worker records; data never creates a native owner or acceptance proof.</summary>
 internal static class LinuxSlotNegativeObservation
 {
     internal const int MaximumInspectionBytes = 1024;
     internal const int MaximumWorkerBytes = 2048;
+    /// <summary>First N04 frame, emitted only after the worker completes the original READY exchange.</summary>
+    internal const string BrokerReady = "ASEVDOBS-READY:N04\n";
+    internal const string BrokerPeerPrefix = "ASEVDOBS-PEER:";
+    private const string DiagnosticHelp = " Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n";
     internal const string WorkerTerminal = "ASEVDOBS:Allocate:Io\n" + AllocationRejected;
-    internal const string AllocationRejected = "ASEVD409: Fresh output allocation or activation failed. Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n";
+    internal const string AllocationRejected = "ASEVD409: Fresh output allocation or activation failed." + DiagnosticHelp;
 
     /// <summary>Projects a fixed fixture after actual descriptor checks; pure calls validate shape only.</summary>
     internal static byte[] EncodeInspection(string caseId, string phase, LinuxProtectedMetadata parent,
@@ -61,9 +65,9 @@ internal static class LinuxSlotNegativeObservation
     internal static byte[] EncodeCheckpoint(string caseId, string phase, LinuxRunAccountSnapshot accounts,
         LinuxProtectedMetadata parent, LinuxProtectedMetadata? other, int signal)
     {
-        if (caseId is not ("N07" or "N08" or "N09") || phase is not ("setup" or "post_join")
-            || signal != (phase == "post_join" && caseId != "N07" ? LinuxAllocationCancellation.SigInt : 0)
-            || !accounts.HasDistinctNonRootIdentities() || (other is null) != (caseId == "N08")
+        if (caseId is not ("N04" or "N07" or "N08" or "N09") || phase is not ("setup" or "post_join")
+            || signal != (phase == "post_join" && caseId is ("N08" or "N09") ? LinuxAllocationCancellation.SigInt : 0)
+            || !accounts.HasDistinctNonRootIdentities() || (other is null) != (caseId is "N04" or "N08")
             || !WorkerDirectory(parent, accounts)) throw Rejected();
         if (other is { } directory && (!WorkerDirectory(directory, accounts) || directory.Inode == parent.Inode
             || directory.DeviceMajor != parent.DeviceMajor || directory.DeviceMinor != parent.DeviceMinor))
@@ -86,32 +90,21 @@ internal static class LinuxSlotNegativeObservation
         directory.Inode != 0 && directory.LinkCount != 0 && directory.Uid == accounts.WorkerUid
         && directory.Gid == accounts.WorkerGid && directory.Mode == 0x41c0;
 
-    /// <summary>Parses only complete joined streams and the exact existing allocation failure, without I/O.</summary>
+    /// <summary>Parses only complete joined streams and the exact selected worker failure, without I/O.</summary>
     /// <remarks>The original worker holder must establish physical joins before supplying its output receipt.</remarks>
     internal static byte[] EncodeJoinedOutput(string caseId, SupervisionOutputReceipt output)
     {
         try
         {
-            if (caseId is not ("N05" or "N06" or "N07" or "N08" or "N09") || output is null || !output.Successful
+            if (caseId is not ("N04" or "N05" or "N06" or "N07" or "N08" or "N09") || output is null || !output.Successful
                 || output.Stdout.Prefix.IsDefault || output.Stderr.Prefix.IsDefault
                 || output.Stdout.ReceivedBytes != 0 || output.Stdout.Prefix.Length != 0
                 || output.Stderr.ReceivedBytes is <= 0 or > MaximumWorkerBytes
                 || output.Stderr.ReceivedBytes != output.Stderr.Prefix.Length)
                 throw Rejected();
             var stderr = output.Stderr.Prefix.AsSpan();
-            var diagnostic = stderr;
-            var terminal = WorkerTerminal;
-            if (LinuxAllocationCancellation.Checkpoint(caseId) is not null)
-            {
-                var phase = LinuxAllocationCancellation.PhaseFrame(caseId);
-                if (!stderr.StartsWith(phase)) throw Rejected();
-                diagnostic = stderr[phase.Length..];
-                terminal = $"ASEVDOBS:Allocate:Cancelled\n{LinuxAllocationCancellation.ClosedMarker(caseId)}\n" + AllocationRejected;
-            }
-            var newline = diagnostic.IndexOf((byte)'\n');
-            if (newline is <= 0 or >= 1024 || stderr.Contains((byte)'\r')
-                || !diagnostic[(newline + 1)..].SequenceEqual(Encoding.UTF8.GetBytes(terminal))) throw Rejected();
-            RequireAllocationFailure(caseId, diagnostic[..newline]);
+            if (caseId == "N04") RequireBrokerOutput(stderr);
+            else RequireAllocationOutput(caseId, stderr);
 
             var prefix = "issue779-" + caseId.ToLowerInvariant();
             var raw = JsonSerializer.SerializeToUtf8Bytes(new
@@ -129,6 +122,35 @@ internal static class LinuxSlotNegativeObservation
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException
             or KeyNotFoundException or FormatException or OverflowException)
         { throw Rejected(); }
+    }
+
+    private static void RequireBrokerOutput(ReadOnlySpan<byte> stderr)
+    {
+        const string start = BrokerReady + BrokerPeerPrefix;
+        const string end = "\nASEVDOBS:Cleanup:Admission\nASEVD402: The protected broker identity changed." + DiagnosticHelp;
+        var frame = Encoding.ASCII.GetString(stderr);
+        if (frame.Length <= start.Length + end.Length || !frame.StartsWith(start, StringComparison.Ordinal)
+            || !frame.EndsWith(end, StringComparison.Ordinal)) throw Rejected();
+        var pid = frame.AsSpan(start.Length, frame.Length - start.Length - end.Length);
+        if (pid[0] == '0' || pid.ContainsAnyExceptInRange('0', '9')
+            || !int.TryParse(pid, System.Globalization.CultureInfo.InvariantCulture, out _)) throw Rejected();
+    }
+
+    private static void RequireAllocationOutput(string caseId, ReadOnlySpan<byte> stderr)
+    {
+        var diagnostic = stderr;
+        var terminal = WorkerTerminal;
+        if (LinuxAllocationCancellation.Checkpoint(caseId) is not null)
+        {
+            var phase = LinuxAllocationCancellation.PhaseFrame(caseId);
+            if (!stderr.StartsWith(phase)) throw Rejected();
+            diagnostic = stderr[phase.Length..];
+            terminal = $"ASEVDOBS:Allocate:Cancelled\n{LinuxAllocationCancellation.ClosedMarker(caseId)}\n" + AllocationRejected;
+        }
+        var newline = diagnostic.IndexOf((byte)'\n');
+        if (newline is <= 0 or >= 1024 || stderr.Contains((byte)'\r')
+            || !diagnostic[(newline + 1)..].SequenceEqual(Encoding.UTF8.GetBytes(terminal))) throw Rejected();
+        RequireAllocationFailure(caseId, diagnostic[..newline]);
     }
 
     private static void RequireAllocationFailure(string caseId, ReadOnlySpan<byte> diagnostic)
