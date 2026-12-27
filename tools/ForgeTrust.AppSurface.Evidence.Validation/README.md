@@ -66,6 +66,19 @@ The hand-built string rule follows local assignments, copies, and deconstruction
 
 When a hand-built path starts with a local that precedes a separator or a drive prefix, the relative helper requires proof that the local is relative and nonempty. An empty leading value can expose the separator or drive prefix. In that case the diagnostic asks for an explicit root and omits replacement segments.
 
+The [Git reader](./RepositoryGitChanges.cs) stages one Release tree per required commit with
+`git cat-file --batch`. It verifies each object's identity and length before publishing the tree.
+A failed write or malformed object discards the staged files.
+
+For a committed comparison, Git resolves both revisions when finding the unique merge base.
+The local comparison pins the checked-out commit before reading the range. The pull-request
+comparison checks the event head against the checkout after reading the changed paths.
+The [verifier](./PathPolicyVerifier.cs) checks the checkout again before returning a verdict.
+Within that comparison, `PathPolicySourceReader` keeps up to 4,194,304 UTF-16 code units
+of decoded source and keys for declaration analysis and line matching. Keys include the exact
+commit and case-sensitive Git path. Larger inputs go through the same bounded Git reader on demand.
+Never substitute files from a compiled snapshot or retain source across comparisons.
+
 The verifier compares Release compiler inputs, generated files and preprocessor symbols. Debug-only branches are outside this check. The [full workflow](#shared-release-build) requires every tracked C# file to have an owner. The default local comparison expands from the Git diff. A changed project can also affect unchanged code in referencing projects. When a member of a partial type can change how `Path`, `File`, or `Directory` binds, the check rescans the other declarations of that type. For a required source omitted from project evaluation, the verifier checks the nearest project directory for inputs added during compilation. Directory build props and targets can also trigger analysis of linked and included files outside their directory or projects that import them explicitly. Missing history, ambiguous merge bases or occurrences, invalid source entries, unresolved required contexts, and stale or invalid exceptions fail as check errors. A docs-only PR still validates the exception entries.
 
 If a cancelled build still holds a file on Windows, [scratch cleanup](./PathPolicyScratch.cs) retries deletion after 50, 100 and 200 ms for sharing or lock violations. The SDK work runs once. An error removing the directory after a completed scan fails the check. If the scan already failed or was cancelled, the command preserves that outcome and reports the cleanup error separately.
@@ -103,7 +116,7 @@ Within one snapshot and configuration, the [compiler workspace](./PathPolicyComp
 
 The SDK's default source glob can pick up generated assembly attributes from a nested project's `obj` directory. Before starting batches, the [validator](./PathPolicyCompilerBatch.cs) captures enclosing projects individually, working from the outermost directory inward. It follows references on both sides of the overlap, so an unselected parent still builds through its actual caller. The plan includes [explicit fixture owners and nearest projects](./PathPolicyCompilation.cs) for sources missing from evaluation. Compiler inputs still determine which late sources belong to each project. When one build requires both projects, MSBuild controls the reference order. Such projects should exclude nested build outputs from their source globs.
 
-Restore can enable an import that was invisible during discovery, such as a target conditioned on the existence of `obj/project.assets.json`. A later restore can reveal a dependency on a parent after an earlier build has already written nested compiler outputs. When the inventory contains nested projects and pending owners span separate builds, the [validator](./PathPolicyCompilerBatch.cs) restores every pending owner before compiling any of them. Compatible owners share a restore. Individual owners retain their response files and fixture feed. Restore lets each dependency select its own frameworks so that an owner’s target framework cannot invalidate a dependency’s lock file. The validator then refreshes the graph and orders the builds using the original source selection. A single shared batch, a single owner or a flat project layout skips this extra pass.
+Restore can enable an import that was invisible during discovery, such as a target conditioned on the existence of `obj/project.assets.json`. A later restore can reveal a dependency on a parent after an earlier build has already written nested compiler outputs. When the inventory contains nested projects and pending owners span separate builds, the [validator](./PathPolicyCompilerBatch.cs) restores every pending owner before compiling any of them. The [ordering restore settings](./PathPolicyBuildSettings.cs) determine both which batches can share a restore and which properties go to MSBuild. Batches that differ only by target framework share one ordering restore, with each project path listed once. Lock mode, consumer settings and import hooks must match. Individual owners retain their response files and fixture feed. Compiler capture still builds each framework separately. Restore lets each dependency select its own frameworks so that an owner’s target framework cannot invalidate a dependency’s lock file. The validator then refreshes the graph and orders the builds using the original source selection. A single shared batch, a single owner or a flat project layout skips this extra pass.
 
 Before building any batch owner, the [batch filter](./PathPolicyInventoryTask.cs) evaluates the owners and their dependencies again with fresh imports. A new reference to another owner or an unexamined project requires individual capture for the caller and its consumers. If any reachable project was outside the traversal, the filter stops the entire traversal before compilation. The validator refreshes the full reference graph and reorders pending owners, keeping the original source selection and completed contexts. Each interrupted traversal removes at least one owner from batch eligibility. Independent owners can still build together.
 
@@ -133,7 +146,7 @@ The [compiler capture fields](./PathPolicyCompilation.cs) define the individual 
 
 The compiler tests count SDK process exits through [`PathPolicyCompilationOptions.RecordStage`](./PathPolicyCompilation.cs). Each load counts inventory queries, ordering restores, batch traversals, individual builds and forced captures separately. Each `ResponseFileInventory` exit contributes once to the inventory total and once to its response-file subtotal. Use the subtotal to check repeated discovery and framework queries across an ordering restore. Failed commands count once they exit. A command that fails to start has no exit to count. Repeated queries can reuse a diagnostic filename, so counting log files can miss work.
 
-[Individual capture](./PathPolicyCompilation.cs) handles single projects, multi-target builds, custom imports, file-based programs and isolated package fixtures. Compiler and file-based queries write each MSBuild JSON result to a fresh scratch file so build notices on standard output cannot corrupt it. The SDK still has to succeed and supply valid JSON. If the scratch path contains a switch separator, the query uses a temporary directory. If even that path is ambiguous, it requires the entire standard output to be valid JSON. An incremental build can omit compiler arguments. The verifier retries that owner individually and forces compilation if needed. A failed restore, build or evaluation fails the check.
+[Individual capture](./PathPolicyCompilation.cs) handles single projects, multi-target builds, custom imports, file-based programs and isolated package fixtures. Compiler and file-based queries write each MSBuild JSON result to a fresh scratch file so build notices on standard output cannot corrupt it. The SDK still has to succeed and supply valid JSON. If the scratch path contains a switch separator, the query uses a temporary directory. If even that path is ambiguous, it requires the entire standard output to be valid JSON. An incremental build can omit compiler arguments. The verifier retries that owner individually and forces compilation if needed. Only the immediate forced retry reuses the successful restore with `--no-restore`. A failed restore, build or evaluation fails the check.
 
 The [direct scan](./PathPolicyRules.cs) binds calls once per syntax tree, reports direct path constructions and returns the set of bodies that need [control-flow analysis](./PathPolicyFlowScanner.cs). Calls inside a lambda or local function select the enclosing body so the scanner can reach their nested graphs. Top-level statements share one graph. When the set is empty, the verifier keeps the direct findings and skips flow analysis.
 
@@ -148,6 +161,12 @@ The [input verifier](./PathPolicyCompatibilityInputs.cs) checks the manifest’s
 **Docs.** When the committed head contains the [Docs overlay](https://github.com/forge-trust/AppSurface/blob/main/tests/fixtures/DocsPathPolicyReferences.targets), shared inventory, individual response-file queries and compiler capture all use the Docs project in the snapshot under analysis. This applies even to a merge base that predates the overlay. The [concept consumer](https://github.com/forge-trust/AppSurface/blob/main/tests/fixtures/docs-concept-consumer/README.md) and [native consumers](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/docs-native-evidence.yml) use ordinary lockfile rules. Separate packed proofs supply `AppSurfacePackageVersion` to exercise the packaged dependency graph.
 
 Without the overlay, direct and transitive consumers share a [private feed](./PathPolicyFixtureFeed.cs) containing Docs and its first-party dependencies built from the snapshot. The RazorWire compiler package uses the committed browser assets and skips the pack-time freshness check. The [RazorWire runtime contract](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.RazorWire/Docs/runtime-contract-pipeline.md#pack-guard) governs regular packages.
+
+The [Docs compiler feed](./PathPolicyFixtureFeed.cs) runs locked restore and pack in manifest order
+using the [sequential traversal](../ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs).
+Each invocation handles up to ten compatible projects under the same three-minute limit. RazorWire
+and projects with their own response files run separately. Check the group log for SDK errors.
+Every expected archive must exist before the next group starts.
 
 The [file-based Console sample](../../examples/file-based-console/README.md) restores published packages using its SDK directive pins, without repository-level imports or central package management.
 
@@ -297,7 +316,10 @@ When a package manager links to a source workspace, its Git-ignored build direct
 Installed dependency files, including executables, still count as inputs. On Unix,
 an execute-permission change also invalidates a retained pass. In the managed output directory, the
 reuse scan excludes the validator's retained archives and `.scratch/` tree and includes other
-ignored files. If an ignored or inherited input is a named pipe or another non-regular file, an
+ignored files. The [Git reader](./RepositoryGitChanges.cs) lists ignored files under `TestResults/`
+individually, even when Git reports the whole directory. It uses `git check-ignore` for other
+directory entries because Git can also report a visible parent of an ignored file.
+If an ignored or inherited input is a named pipe or another non-regular file, an
 ignored directory falls outside the supported inventory, or the scan reaches its limits, the
 validator reports the repository-relative path when available and runs the selected checks fresh.
 When the plan selects package checks, a separate inventory fingerprints project files and templates
@@ -318,8 +340,10 @@ after upgrading produces a newly verified archive and records its identity for f
 The [local workflow tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs) use independent
 worktrees and receipts. For an invalidation case, create a passing archive and receipt before changing
 the input. Exercise a full reuse hit when the scenario depends on that hit. Fixed-host fixtures may
-share a successful `dotnet --info` report. Tests that change SDK selection or probe behavior must
-observe each call. This fixture optimization leaves the live validator's input checks unchanged.
+share a successful `dotnet --info` report. Archive failures, cancellation, cleanup and lock contention
+use the fixture's private NuGet configuration. The archive replacement lifecycle still runs real SDK
+and NuGet discovery. Tests that change SDK selection or probe behavior must observe each call.
+This fixture optimization leaves the live validator's input checks unchanged.
 
 Use `task evidence -- --fresh true` for a new compact pass after changing machine state outside this
 identity, such as a running Docker service or an external feed, or when reproducing an intermittent result. The equivalent direct option is `--fresh true`
@@ -890,6 +914,14 @@ can install a private copy without repeating the pack step. By default, a
 packs the checkout CLI once for both validation and tamper cases. An explicit tamper package or
 `APPSURFACE_TAMPER_TEST_REPOSITORY` applies only to tamper tests. The fixture copies the clean
 consumer history before mutations. Installations, proof output and scratch remain private to each case.
+
+The [report tamper cases](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)
+collect once per class for a fixed consumer commit, package hash and command. The fixture checks
+the project reports and managed retention before saving the input. It copies the report bytes into
+each fresh workspace, leaving leases and ownership markers behind. Each case runs its own installed
+gate, injects one fault after the gate runs and checks the producer's rejection and cleanup.
+Source and package mutations and successful consumer journeys still execute their own commands.
+
 The [Docs redirect tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsSourceRouteRedirectTests.cs),
 [consumer layout tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsConsumerLayoutPlaywrightTests.cs)
 and [light-theme tests](../../Web/ForgeTrust.RazorWire.IntegrationTests/AppSurfaceDocsStyleTokenPlaywrightTests.cs)
@@ -901,15 +933,30 @@ copy a committed baseline, including the Git index, into a fresh directory per c
 test workflow reads one real SDK report. Cases that change the selected SDK or exercise a probe
 wrapper use `probeEverySdkRead`. Production always probes again. The
 [path-policy tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
-use the full nested, linked, file-based and test project fixture for cross-owner diagnostics.
+use production, test, nested and linked sources for cross-owner diagnostics. Only the violating
+revision adds a file-based program. The SDK would otherwise evaluate it during every scan.
+Separate tests cover edits to existing scripts and changes to their includes.
 The broad-change case needs only the production owner, alias, linked source and unowned files.
+The legacy-call tests group independent files under one production project. One Git comparison
+checks that harmless edits pass. Another requires exactly one diagnostic per changed file, including
+both UTF-8 and BOM-marked UTF-16 sources. The partial-type comparison changes only declarations
+and requires a finding for each unchanged caller. It keeps an unrelated project that must never build
+to catch scans that include every source. Keep cases that change ownership, compiler inputs or
+exception validity in separate repositories so one failure cannot hide another. For new linked callers,
+pair a shared binding with different bindings in the same comparison. Check the exact diagnostic
+count, paths and owner guidance. A new caller has no base occurrence to compile. Use existing files
+when the case needs to compare against legacy code.
 
 The [Tailwind source fixture](../ForgeTrust.AppSurface.PackageIndex.Tests/TailwindRepositorySeed.cs)
 owns one clean checkout per test class and verifies its commit and status. Each case creates its
 own producer bundles and outputs. Use an independent checkout for any test that changes source.
 
-[Fan-in fixtures](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureSource.cs) share only
-the expected SDK version for unpinned temporary projects. Every commit gets a new source identity.
+[Fan-in fixtures](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureSource.cs) share
+the expected SDK version across unpinned temporary projects. Every commit gets a new source identity.
+[Applicability](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs) and
+[screenshot](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
+cases can share an immutable history and its expected Git diff or hash. Acceptance and verification
+still inspect the checkout. Give each source mutation its own repository.
 [Native workflow tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
 copy a clean two-commit history and restore inside the copy for builds and executions. Cases that
 require rejection before collection can omit the restore. One primary capture covers both the single-
@@ -933,12 +980,28 @@ the clone and its roles before releasing the next fixture. A failed reset discar
 change server settings need their own container. Socket tests count disconnect time against the same
 30-second preflight budget.
 
+The [Durable Doctor fixture](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorFixture.cs)
+uses the template's migrations and verifies compatibility after configuring the clone's roles and
+runtime epoch. Each before-and-after check reads the catalog afresh, then reads the ordered rows,
+sequences, prune function and store identity in one batch. Reusing an earlier observation could
+hide a write by the command under test. An absent schema needs only the catalog read.
+
 The [Durable Doctor package build](../../Cli/ForgeTrust.AppSurface.Cli.Tests/DurableDoctorInstalledToolTests.cs)
 uses private build outputs, package cache and feed. Its candidate build produces the Release
 dependency binaries. The test packs the CLI's declared first-party dependencies transitively with
 `--no-build` against those same private outputs and version. When the CLI bundles PostgreSQL, only
 the provider archive is needed to check the bundled DLL against the build and installed tool.
 Its own dependencies enter the feed only when required by the CLI's install graph.
+
+For Linux solution coverage the [candidate job](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) performs the
+locked restore and CLI pack once. It packs the PostgreSQL provider from those Release outputs
+without rebuilding and records the provider DLL's SHA-512 plus both archive SHA-256 values in
+`candidate.json`. Only the collection step exports `APPSURFACE_DOCTOR_CANDIDATE_FEED`. The installed
+test checks the checkout commit and tree, SDK, version, package metadata and hashes before installing
+from a private copy. The installed DLL must match the producer and both packages. A supplied stale
+feed or new first-party install dependency fails the test. Update the producer and consumer together
+if the CLI stops bundling the provider. The tamper fixture override cannot supply this proof.
+
 The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
 serialize real process and pipe checks.
 
@@ -1256,7 +1319,26 @@ Pass `--no-restore true` after restoring every candidate project with the locked
 
 The native acceptance workflow uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
 
-In a fresh `reuse` feed built from source, [feed preparation](./PackedCandidateFeed.cs) packs the CLI first. The six libraries bundled by the CLI use `pack --no-build` against that same Release build. Readiness and Aspire still build independently. Supplying a CLI archive or extending an existing feed provides no such build outputs. The [admission check](./EvidenceReusePackageAdmission.cs) compares the packaged DLLs with the bundled bytes before accepting a feed.
+In a fresh `reuse` feed built from source, [feed preparation](./PackedCandidateFeed.cs) orders packs by
+build dependency independently of the [admission catalog](./PackedCandidatePackages.cs). The CLI packs first.
+The six bundled libraries use `pack --no-build` against that same Release build before another project
+can rebuild shared dependencies. The [package traversal](../ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs)
+packs compatible libraries sequentially in one SDK process. A project with an automatic response file
+keeps its own invocation. Each group has one `pack-*-batch.log` and every expected archive must exist
+before the next invocation. [Evidence.Aspire](../../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/ForgeTrust.AppSurface.Evidence.Aspire.csproj)
+then builds its direct Readiness dependency. Readiness packs last with `--no-build`. A failed pack
+stops the sequence. A supplied archive, a neutral feed or a restore alone cannot establish these
+build outputs. The [admission check](./EvidenceReusePackageAdmission.cs) compares the packaged DLLs
+with the bundled bytes before accepting a feed.
+
+During Linux solution coverage, the [packed journey](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePackedReuseJourneyTests.cs)
+receives `APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT` for the completed Release solution build.
+It sets `PackedCandidateFeed.Request.BuiltReleaseCommit` only for a fresh `Reuse` feed with
+`NoRestore` and no supplied tool. Before writing the feed, preparation compares the commit to HEAD
+and checks the informational version of every project DLL in `bin/Release/net10.0`. Missing or
+stale outputs fail. The tool packs separately, followed by the compatible library batch. Both
+use `--no-build`. An ordinary restore never opts into this path. Prepared native feeds keep their
+existing admission checks.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.
 

@@ -8,8 +8,11 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-native")]
-public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflowTests.ConsumerTemplate template)
-    : IClassFixture<CoverageFanInNativeWorkflowTests.ConsumerTemplate>
+public sealed class CoverageFanInNativeWorkflowTests(
+    CoverageFanInNativeWorkflowTests.ConsumerTemplate template,
+    CoverageFanInNativeWorkflowTests.DependencyTemplate dependency)
+    : IClassFixture<CoverageFanInNativeWorkflowTests.ConsumerTemplate>,
+      IClassFixture<CoverageFanInNativeWorkflowTests.DependencyTemplate>
 {
     [Theory]
     [InlineData("--assume-unchanged")]
@@ -23,7 +26,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
     {
         using var fixture = await Fixture.CreateAsync(template, restore: setting == "clean-inactive-submodule");
         if (setting is "ignored-submodule" or "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule" or "clean-inactive-submodule" or "replaced-submodule-tree")
-            await fixture.PrepareSubmoduleAsync(setting);
+            await fixture.PrepareSubmoduleAsync(dependency, setting);
         else
             await fixture.HideTrackedEditAsync(setting);
         var policy = await fixture.PolicyAsync();
@@ -78,7 +81,8 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
     [Fact]
     public async Task CollectAcceptsProjectTrackedByAPinnedSubmodule()
     {
-        using var fixture = await Fixture.CreateAsync(template);
+        // Restore only after the test project is present at its final submodule location.
+        using var fixture = await Fixture.CreateAsync(template, restore: false);
         await fixture.PinFirstTestProjectAsSubmoduleAsync();
         var policy = await fixture.PolicyAsync();
         using var progress = new StringWriter();
@@ -145,7 +149,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
     [Fact]
     public async Task CollectDoesNotCertifyOldBinariesForTheCurrentCommit()
     {
-        using var fixture = await Fixture.CreateAsync(template);
+        using var fixture = await Fixture.CreateAsync(template, restore: false);
         await fixture.BuildAsync();
         await fixture.AddFailingNativeTestAsync();
         var policy = await fixture.PolicyAsync(useAllNative: true);
@@ -353,6 +357,10 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         return importedPath;
     }
 
+    /// <summary>Read-only Git remote shared by submodule cases. Each case clones its own checkout and index.</summary>
+    public sealed class DependencyTemplate() : CoverageFanInTestRepository(
+        [("dependency.txt", "pinned source")], ("dependency.txt", "replacement source"));
+
     /// <summary>Owns the immutable two-commit consumer before restores, submodules and index mutations.</summary>
     public sealed class ConsumerTemplate : IAsyncLifetime
     {
@@ -373,7 +381,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         private const string CurrentDecision = "value >= 0 ? \"non-negative\" : \"negative\"";
         private const string BaselineDecision = "value < 0 ? \"negative\" : \"non-negative\"";
 
-        internal string Solution => Path.Join(Repository, "Consumer.slnx");
+        internal string Solution => TestPathUtils.PathUnder(Repository, "Consumer.slnx");
         internal string[] TestProjects =>
         [
             "Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj",
@@ -385,9 +393,9 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         internal string NativeCollection => TestPathUtils.PathUnder(Temp.Path, "native-collection");
         internal string Composition => TestPathUtils.PathUnder(Temp.Path, "composition");
 
-        /// <summary>Creates a private two-commit repository. Only pre-collection rejections can omit the SDK restore.</summary>
+        /// <summary>Creates a private two-commit repository with optional SDK restore.</summary>
         /// <param name="template">The clean checkout, including Git objects and the index.</param>
-        /// <param name="restore">Keep true for all cases that build, run tests or inspect generated outputs.</param>
+        /// <param name="restore">Disable for pre-collection refusals or when the case performs its own restore.</param>
         internal static Task<Fixture> CreateAsync(ConsumerTemplate template, bool restore = true) =>
             PrepareAsync(new Fixture(), async fixture =>
             {
@@ -500,27 +508,20 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
             await Command(remote, "git", "add", ".");
             await EvidenceGitTestRunner.RunIdentityFixtureAsync(remote, "commit", "-m", "track first coverage test project");
             await Command(Repository, "git", "rm", "-r", "--", projectDirectory);
-            Directory.Delete(source, recursive: true); // Only the fixture's ignored build output remains.
+            Assert.False(Directory.Exists(source));
             await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "add", "--", remote, projectDirectory);
             await CommitAsync("pin first coverage test project");
             await Command(Repository, "dotnet", "restore", TestProjects[0], "--ignore-failed-sources");
             Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
         }
 
-        internal async Task PrepareSubmoduleAsync(string setting)
+        internal async Task PrepareSubmoduleAsync(DependencyTemplate dependency, string setting)
         {
-            var remote = TestPathUtils.PathUnder(Temp.Path, "submodule-source");
-            Directory.CreateDirectory(remote);
-            await Command(remote, "git", "init");
-            await File.WriteAllTextAsync(Path.Join(remote, "dependency.txt"), "pinned source");
-            await Command(remote, "git", "add", ".");
-            await EvidenceGitTestRunner.RunIdentityFixtureAsync(remote, "commit", "-m", "pinned dependency");
-            var pinned = await Command(remote, "git", "rev-parse", "HEAD");
-            await File.WriteAllTextAsync(Path.Join(remote, "dependency.txt"), "replacement source");
-            await EvidenceGitTestRunner.RunIdentityFixtureAsync(remote, "commit", "-am", "different dependency");
-            var different = await Command(remote, "git", "rev-parse", "HEAD");
-            await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "add", "--name", "dependency", "--", remote, "dependency");
-            var submodule = Path.Join(Repository, "dependency");
+            var different = (await dependency.IdentityAsync()).Commit;
+            var pinned = dependency.BaseCommit;
+            Assert.NotNull(pinned);
+            await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "add", "--name", "dependency", "--", dependency.Repository, "dependency");
+            var submodule = TestPathUtils.PathUnder(Repository, "dependency");
             await Command(submodule, "git", "checkout", "--detach", pinned);
             await Command(Repository, "git", "config", "-f", ".gitmodules", "submodule.dependency.ignore", "all");
             await Command(Repository, "git", "add", ".gitmodules");
@@ -531,7 +532,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
             if (setting is "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule")
             {
                 await Command(submodule, "git", "update-index", "--assume-unchanged", "--", "dependency.txt");
-                await File.WriteAllTextAsync(Path.Join(submodule, "dependency.txt"), "changed source");
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(submodule, "dependency.txt"), "changed source");
                 Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--ignore-submodules=none"));
             }
             else if (setting == "replaced-submodule-tree")
@@ -551,8 +552,9 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
             Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
         }
 
+        /// <summary>Restores and builds the healthy revision once before introducing a failing test.</summary>
         internal Task<string> BuildAsync() =>
-            Command(Repository, "dotnet", "build", "Consumer.slnx", "--configuration", "Release", "--no-restore");
+            Command(Repository, "dotnet", "build", "Consumer.slnx", "--configuration", "Release", "-p:RestoreIgnoreFailedSources=true");
 
         internal async Task AddFailingNativeTestAsync()
         {

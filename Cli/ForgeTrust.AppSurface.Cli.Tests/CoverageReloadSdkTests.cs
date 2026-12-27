@@ -174,6 +174,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         internal const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
         private readonly TestDirectory _directory = TestDirectory.Create();
         private string? _unavailable;
+        private bool _restoreRequired;
         internal string Root => _directory.Path;
         internal string Project => TestPathUtils.PathUnder(_directory.Path, "Probe", "Probe.csproj");
 
@@ -283,6 +284,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             CoverageRunDriver driver, string scenario, bool build = false,
             bool noRestore = false, string? framework = null, bool noBuild = false, string[]? settingsArguments = null)
         {
+            // Only a run that can restore can replace the graph created during fixture initialization.
+            if (!noRestore && !noBuild) _restoreRequired = true;
             var run = CreateRun(driver, scenario, build, noRestore, framework, settingsArguments);
             using var console = run.Console;
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -324,8 +327,12 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         /// <summary>Restores the multi-target graph after a previous driver's single-target run.</summary>
         internal async Task PrepareMultiTargetAsync()
         {
-            var result = await RestoreAsync();
-            Assert.True(result.ExitCode == 0, result.Output);
+            if (_restoreRequired)
+            {
+                var result = await RestoreAsync();
+                Assert.True(result.ExitCode == 0, result.Output);
+                _restoreRequired = false;
+            }
             Assert.Equal(["dotnet=", "web="], File.ReadAllLines(TestPathUtils.PathUnder(_directory.Path, "setup-observations", "restore.txt")));
         }
 

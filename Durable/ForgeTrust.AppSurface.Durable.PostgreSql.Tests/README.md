@@ -2,6 +2,12 @@
 
 Most tests request an empty PostgreSQL database, apply the migrations they need and own that database through disposal. The Work definition and Flow reference-workload classes additionally support the [#931 fixture experiment](../../docs/designs/issue-931-durable-postgresql-fixtures.md). Each test that needs a ready store receives a distinct database, store identity and epoch. The Flow codec-rejection test uses an empty database in both modes.
 
+The [test clock](PostgreSqlIntegrationTestDatabase.cs) checks the connected database identity before
+sending role setup, clock initialization and the function ownership query in one transactional batch.
+It records the role and function OIDs before commit. Each [handoff case](PostgreSqlDurableHandoffRejectionTests.cs)
+uses the store ID returned when its own epoch was initialized. Reread the database when checking
+state after a mutation.
+
 ## Select and discover the cohorts
 
 Run from the repository root with the SDK pinned by [global.json](../../global.json). Discovery needs no database.

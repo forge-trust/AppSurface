@@ -100,41 +100,38 @@ internal sealed partial class PostgreSqlIntegrationTestDatabase : IAsyncDisposab
                 var roleName = $"appsurface_clock_reader_{Guid.NewGuid():N}";
                 await using var transaction = await connection.BeginTransactionAsync();
                 await VerifyConnectedIdentityAsync(connection, transaction, CancellationToken.None);
-                await ExecuteAsync($"CREATE ROLE \"{roleName}\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;", transaction);
-                await ExecuteAsync("CREATE SCHEMA appsurface_test_clock;", transaction);
-                await ExecuteAsync($"GRANT USAGE, CREATE ON SCHEMA appsurface_durable TO {roleName};", transaction);
-                await ExecuteAsync($"GRANT {roleName} TO CURRENT_USER;", transaction);
-                await ExecuteAsync("REVOKE ALL ON SCHEMA appsurface_test_clock FROM PUBLIC;", transaction);
-                await ExecuteAsync(
-                    "CREATE TABLE appsurface_test_clock.execution_clock (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), clock_value timestamp with time zone NOT NULL);",
-                    transaction);
-                await using (var insert = new NpgsqlCommand(
-                    "INSERT INTO appsurface_test_clock.execution_clock (singleton, clock_value) VALUES (true, @clock_value);",
-                    connection,
-                    transaction))
-                {
-                    insert.Parameters.AddWithValue("clock_value", instant);
-                    await insert.ExecuteNonQueryAsync();
-                }
-
-                await ExecuteAsync($"GRANT USAGE ON SCHEMA appsurface_test_clock TO \"{roleName}\";", transaction);
-                await ExecuteAsync($"GRANT SELECT ON appsurface_test_clock.execution_clock TO \"{roleName}\";", transaction);
-                await ExecuteAsync(
-                    "CREATE OR REPLACE FUNCTION appsurface_durable.work_execution_now() " +
-                    "RETURNS timestamp with time zone LANGUAGE sql VOLATILE SECURITY DEFINER " +
-                    "SET search_path = pg_catalog AS " +
-                    "$$ SELECT clock_value FROM appsurface_test_clock.execution_clock WHERE singleton $$;",
-                    transaction);
-                await ExecuteAsync(
-                    $"ALTER FUNCTION appsurface_durable.work_execution_now() OWNER TO \"{roleName}\";",
-                    transaction);
-                await ExecuteAsync("REVOKE ALL ON FUNCTION appsurface_durable.work_execution_now() FROM PUBLIC;", transaction);
-                await ExecuteAsync($"REVOKE CREATE ON SCHEMA appsurface_durable FROM {roleName};", transaction);
-                await ExecuteAsync($"REVOKE {roleName} FROM CURRENT_USER;", transaction);
-                await using (var identity = new NpgsqlCommand(
-                    "SELECT proowner, oid FROM pg_catalog.pg_proc WHERE oid = 'appsurface_durable.work_execution_now()'::regprocedure",
-                    connection, transaction))
-                await using (var reader = await identity.ExecuteReaderAsync())
+                // Verify the lease first. Send the ordered DDL, parameterized seed and identity read
+                // together, keeping the private role, rollback and pre-commit OID capture per database.
+                await using var setup = new NpgsqlBatch(connection, transaction);
+                var commands = setup.BatchCommands;
+                commands.Add(new($"CREATE ROLE \"{roleName}\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"));
+                commands.Add(new("CREATE SCHEMA appsurface_test_clock"));
+                commands.Add(new($"GRANT USAGE, CREATE ON SCHEMA appsurface_durable TO {roleName}"));
+                commands.Add(new($"GRANT {roleName} TO CURRENT_USER"));
+                commands.Add(new("REVOKE ALL ON SCHEMA appsurface_test_clock FROM PUBLIC"));
+                commands.Add(new("""
+                    CREATE TABLE appsurface_test_clock.execution_clock (
+                        singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                        clock_value timestamp with time zone NOT NULL)
+                    """));
+                var insert = new NpgsqlBatchCommand(
+                    "INSERT INTO appsurface_test_clock.execution_clock (singleton, clock_value) VALUES (true, @clock_value)");
+                insert.Parameters.AddWithValue("clock_value", instant);
+                commands.Add(insert);
+                commands.Add(new($"GRANT USAGE ON SCHEMA appsurface_test_clock TO \"{roleName}\""));
+                commands.Add(new($"GRANT SELECT ON appsurface_test_clock.execution_clock TO \"{roleName}\""));
+                commands.Add(new("""
+                    CREATE OR REPLACE FUNCTION appsurface_durable.work_execution_now()
+                    RETURNS timestamp with time zone LANGUAGE sql VOLATILE SECURITY DEFINER
+                    SET search_path = pg_catalog AS
+                    $$ SELECT clock_value FROM appsurface_test_clock.execution_clock WHERE singleton $$
+                    """));
+                commands.Add(new($"ALTER FUNCTION appsurface_durable.work_execution_now() OWNER TO \"{roleName}\""));
+                commands.Add(new("REVOKE ALL ON FUNCTION appsurface_durable.work_execution_now() FROM PUBLIC"));
+                commands.Add(new($"REVOKE CREATE ON SCHEMA appsurface_durable FROM {roleName}"));
+                commands.Add(new($"REVOKE {roleName} FROM CURRENT_USER"));
+                commands.Add(new("SELECT proowner, oid FROM pg_catalog.pg_proc WHERE oid = 'appsurface_durable.work_execution_now()'::regprocedure"));
+                await using (var reader = await setup.ExecuteReaderAsync())
                 {
                     if (!await reader.ReadAsync())
                     {
@@ -167,12 +164,6 @@ internal sealed partial class PostgreSqlIntegrationTestDatabase : IAsyncDisposab
         finally
         {
             _lifecycleGate.Release();
-        }
-
-        async ValueTask ExecuteAsync(string sql, NpgsqlTransaction transaction)
-        {
-            await using var command = new NpgsqlCommand(sql, transaction.Connection, transaction);
-            await command.ExecuteNonQueryAsync();
         }
     }
 

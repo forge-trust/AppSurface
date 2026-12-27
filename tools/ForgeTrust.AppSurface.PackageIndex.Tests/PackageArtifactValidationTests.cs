@@ -4811,8 +4811,20 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
             CancellationToken.None);
 
         Assert.True(report.Succeeded, report.FirstFailure);
+        string[] createProjects =
+        [
+            "dotnet new classlib", "dotnet new xunit", "dotnet new xunit msbuild", "dotnet new xunit sentinel"
+        ];
+        string[] addDrivers = ["dotnet add package", "dotnet add msbuild package"];
+        // Include setup so an unexpected restore or build cannot disappear behind an operation filter.
         Assert.Equal(
             [
+                "dotnet new sln",
+                .. createProjects,
+                "dotnet sln add",
+                "dotnet add reference",
+                "dotnet add reference msbuild",
+                .. addDrivers,
                 "dotnet new tool-manifest",
                 "dotnet tool install",
                 "appsurface --version",
@@ -4833,11 +4845,20 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
                 "appsurface coverage gate patch-target cleanup",
                 "appsurface coverage gate"
             ],
-            commandRunner.Requests
-                .Where(request => request.OperationName is "dotnet new tool-manifest" or "dotnet tool install" or "appsurface --version" or "appsurface deployment gcp-cloud-run observe-execution --help" or "dotnet restore Cloud Run API consumer" or "dotnet build Cloud Run API consumer" or "dotnet run Cloud Run API consumer" or "appsurface release compose preview" or "appsurface release compose apply" or "appsurface canary poll --help" or "appsurface canary poll pass" or "appsurface canary poll non-pass" or "appsurface coverage run" or "appsurface coverage run msbuild" or "appsurface coverage merge" or "appsurface coverage gate" or "appsurface coverage gate patch targets" or "appsurface coverage gate patch-target cleanup")
-                .Select(request => request.OperationName)
-                .ToArray());
+            commandRunner.Requests.Select(request => request.OperationName).ToArray());
+        foreach (var operation in createProjects.Concat(addDrivers))
+        {
+            var setup = Assert.Single(commandRunner.Requests, request => request.OperationName == operation);
+            Assert.Contains("--no-restore", setup.Arguments);
+        }
         var coverageRunRequest = Assert.Single(commandRunner.Requests, request => request.OperationName == "appsurface coverage run");
+        Assert.DoesNotContain("--no-build", coverageRunRequest.Arguments);
+        Assert.DoesNotContain("--no-restore", coverageRunRequest.Arguments);
+        var msbuildRun = Assert.Single(commandRunner.Requests, request => request.OperationName == "appsurface coverage run msbuild");
+        Assert.Contains("--no-build", msbuildRun.Arguments);
+        Assert.Equal("msbuild", ReadOption(msbuildRun.Arguments, "--coverage-driver"));
+        Assert.Equal(coverageRunRequest.WorkingDirectory, msbuildRun.WorkingDirectory);
+        Assert.Equal(ReadOption(coverageRunRequest.Arguments, "--solution"), ReadOption(msbuildRun.Arguments, "--solution"));
         Assert.Contains("--exclude-test-project", coverageRunRequest.Arguments);
         Assert.Contains("**/Smoke.Browser.Tests.csproj", coverageRunRequest.Arguments);
         var patchTargetGateRequest = Assert.Single(

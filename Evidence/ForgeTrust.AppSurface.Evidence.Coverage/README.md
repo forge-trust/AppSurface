@@ -63,7 +63,11 @@ When [resource capacities](#run-scoped-resource-dispatch) apply, preflight uses 
 inputs for restore and evaluation. Output and runtime switches carry their SDK markers so a conditional
 settings file resolves the same way during discovery and execution. The post-build check refreshes
 reload choices while retaining the original host plan for [output verification](CoverageRunResources.cs).
-Each listing and execution still requires its own grant.
+The resource resolver reads the same fresh MSBuild response for the project and each selected inner
+framework. It checks resource items, target paths, framework selection and host drift before scheduling.
+A missing response gets its own query. Responses belong to a single execution state and are discarded
+after discovery. Passive projections and late inline builds can select different outputs and keep
+their separate queries. Each listing and execution still requires its own grant.
 
 When an implicit build runs separately, it replaces any previous project log. The test child sets
 `CoverageRunProcessRequest.AppendOutput` only after that build succeeds. This keeps both streams in
@@ -262,6 +266,10 @@ For issue #899, six native lifecycle tests passed on macOS ARM64 for current-mou
 together at every metadata check. The directory is last so embedded newlines stay in the path.
 `VerifyMetadataAsync` returns the current format for the immediate diff read. Never reuse a prior
 observation across a proof boundary. Missing fields and shallow history prevent acceptance.
+The [engine](./CoverageFanInEngine.cs) uses the initialization check for the first checkout
+observation. Later source checks reread metadata, including the check immediately before publication.
+For each submodule, one Git invocation reads the commit and checkout root together. The engine
+checks both against the pinned values and requires a clean status before inspecting the child index.
 
 The supported [Coverage facade](../../Coverage/ForgeTrust.AppSurface.Coverage/README.md) maps frozen typed requests into internal `CoverageFanInEngineRequest`/`CoverageFanInExpected` snapshots. The engine returns an internal bounded result, not a CLI or Aspire object. The new facade has intentional friend access; consumers still cannot import orchestration, native filesystem, collector, gate or storage implementation types from this support package.
 
