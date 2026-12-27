@@ -585,6 +585,42 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task SourceReader_ReusesOnlyTheExactCommitAndPathWithinItsBudget()
+    {
+        var reads = 0;
+        var reader = new PathPolicySourceReader((_, _, _) => Task.FromResult((++reads).ToString()),
+            characterLimit: "base".Length + "File.cs".Length + 1);
+
+        Assert.Equal("1", await reader.ReadAsync("base", "File.cs", CancellationToken.None));
+        Assert.Equal("2", await reader.ReadAsync("head", "File.cs", CancellationToken.None));
+        Assert.Equal("3", await reader.ReadAsync("base", "file.cs", CancellationToken.None));
+        Assert.Equal("4", await reader.ReadAsync("head", "File.cs", CancellationToken.None));
+        Assert.Equal("1", await reader.ReadAsync("base", "File.cs", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            reader.ReadAsync("base", "File.cs", new CancellationToken(canceled: true)));
+        Assert.Equal(4, reads);
+    }
+
+    [Fact]
+    public async Task SourceReader_DoesNotRetainAFailedOrInterruptedRead()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var reads = 0;
+        var reader = new PathPolicySourceReader((_, _, _) =>
+        {
+            if (++reads == 1) throw new InvalidDataException();
+            if (reads == 2) cancellation.Cancel();
+            return Task.FromResult("source");
+        });
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => reader.ReadAsync("head", "file.cs", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync("head", "file.cs", cancellation.Token));
+        Assert.Equal("source", await reader.ReadAsync("head", "file.cs", CancellationToken.None));
+        Assert.Equal("source", await reader.ReadAsync("head", "file.cs", CancellationToken.None));
+        Assert.Equal(3, reads);
+    }
+
+    [Fact]
     public async Task CollectCommittedPathPolicyAsync_PinsTheCommittedRangeAndTree()
     {
         await InitializeRepositoryAsync();
@@ -941,6 +977,26 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadCatFileObjectsAsync_WritesTheVerifiedBlobWithoutReplacingAnExistingFile()
+    {
+        var (content, blob) = await CreateCatFileBlobAsync();
+        blob = blob with { Path = "src/nested/Input.cs" };
+        var staging = TestPathUtils.PathUnder(_root, "verified");
+        using var response = new MemoryStream(CatFileResponse(blob, content.Length, content), writable: false);
+
+        await RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, CancellationToken.None);
+
+        Assert.Equal(response.Length, response.Position);
+        var output = TestPathUtils.PathUnder(staging, blob.Path);
+        Assert.Equal(content, await File.ReadAllBytesAsync(output));
+        await File.WriteAllTextAsync(output, "existing");
+        response.Position = 0;
+        await Assert.ThrowsAnyAsync<IOException>(() =>
+            RepositoryGitChanges.ReadCatFileObjectsAsync(response, [blob], staging, CancellationToken.None));
+        Assert.Equal("existing", await File.ReadAllTextAsync(output));
+    }
+
+    [Fact]
     public async Task ReadCatFileObjectsAsync_PropagatesCallerCancellation()
     {
         var (content, blob) = await CreateCatFileBlobAsync();
@@ -1034,6 +1090,25 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Assert.Equal(head, changes.BaseCommit);
         Assert.Empty(changes.Paths);
         Assert.Contains("empty changed-path inventory", generalFailure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectPullRequestPathPolicyAsync_RejectsMissingAndNonCommitTargets()
+    {
+        await InitializeRepositoryAsync();
+        Write("tracked.txt", "baseline\n");
+        var head = await CommitAllAsync("baseline");
+        var tree = await GitAsync("rev-parse", "HEAD^{tree}");
+        foreach (var target in new[] { tree, new string('0', head.Length) })
+        {
+            var eventFile = await WriteEventAsync("pull-request.json", new
+            {
+                pull_request = new { @base = new { sha = target }, head = new { sha = head } },
+            });
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None));
+            Assert.Contains("Git command failed", failure.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

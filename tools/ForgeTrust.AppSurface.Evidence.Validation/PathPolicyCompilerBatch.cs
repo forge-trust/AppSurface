@@ -63,17 +63,18 @@ internal static partial class PathPolicyCompilation
     }
 
     /// <summary>Exposes restore-dependent references across all pending builds before any of them can write compiler outputs.</summary>
+    /// <remarks>Only owners admitted to shared traversals can share an ordering restore. NuGet selects
+    /// frameworks per project, so combine traversals with identical restore properties across frameworks.
+    /// Compiler capture still uses each original framework and rechecks the restored graph.</remarks>
     private static async Task RestoreForOrderingAsync(CompilerWorkspace workspace, ProjectCaptureKey[] pending,
         (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] batches, CancellationToken cancellationToken)
     {
-        // Capture layers separate callers from explicit framework builds of their dependencies.
-        // Ordering restore has no explicit framework, so compatible layers can share one traversal.
-        foreach (var layer in batches.GroupBy(batch => batch.Settings))
+        foreach (var compatible in batches.GroupBy(batch => batch.Settings.ForOrderingRestore()))
         {
+            var projects = compatible.SelectMany(batch => batch.Projects).DistinctBy(key => key.ProjectPath, PathComparer);
             var driver = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".proj");
-            var traversal = CreateRestoreTraversal(layer.SelectMany(batch => batch.Projects));
-            await File.WriteAllTextAsync(driver, traversal.ToString(), cancellationToken);
-            await RestoreAsync(layer.Key.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
+            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(projects).ToString(), cancellationToken);
+            await RestoreAsync(compatible.Key.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
         }
 
         // One restore covers all frameworks of an individual entry and preserves its response files and feed.

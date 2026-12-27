@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using ForgeTrust.AppSurface.Core;
+using ForgeTrust.AppSurface.PackageIndex;
 
 namespace ForgeTrust.AppSurface.Evidence.Validation;
 
@@ -89,18 +90,34 @@ internal sealed class PathPolicyFixtureFeed
     {
         var root = Directory.CreateDirectory(PathUtils.PathUnder(scratch, nameof(PathPolicyFixturePackages.DocsCandidate))).FullName;
         var feed = Directory.CreateDirectory(PathUtils.PathUnder(root, "feed")).FullName;
-        foreach (var (id, relativeProject) in GetDocsPackagesToPack(snapshotRoot))
+        // Preserve project-local SDK arguments and report missing projects in manifest order.
+        var groups = PackageProjectBatch.Group(snapshotRoot, GetDocsPackagesToPack(snapshotRoot),
+            item => item.ProjectPath != RazorWireProject && File.Exists(PathUtils.PathUnder(snapshotRoot, item.ProjectPath))
+                ? item.ProjectPath : null, PackageProjectBatch.PackLimit);
+        foreach (var group in groups)
         {
-            var project = PathUtils.PathUnder(snapshotRoot, relativeProject.Split('/'));
+            var (first, relativeProject) = group[0];
+            var stage = group.Count == 1 ? first : first + "-batch";
+            var project = PathUtils.PathUnder(snapshotRoot, relativeProject);
+            if (group.Count > 1)
+            {
+                project = PathUtils.PathUnder(root, stage + ".proj");
+                await File.WriteAllTextAsync(project, PackageProjectBatch.PackDriver(snapshotRoot,
+                    group.Select(item => item.ProjectPath), includeRestore: true), cancellationToken).ConfigureAwait(false);
+            }
+
             var start = PackedProofProcess.CreateStartInfo(dotnet,
                 ["pack", project, "--configuration", configuration, "--output", feed, "-m:1",
                     "-p:Version=" + CandidateVersion, "-p:PackageVersion=" + CandidateVersion, "-p:RestoreLockedMode=true"],
                 snapshotRoot);
+            // Ignore response files above the generated driver. Group members have none of their own.
+            if (group.Count > 1)
+                start.ArgumentList.Add("-noAutoResponse");
             // The isolated compiler feed uses the Git snapshot's assets. Release packs verify freshness separately.
             if (relativeProject == RazorWireProject)
                 start.ArgumentList.Add("-p:VerifyRazorWireGeneratedAssetsBeforePack=false");
 
-            var result = await PackedProofProcess.RunAsync("pack-" + id, start, PathUtils.PathUnder(root, id + ".log"),
+            var result = await PackedProofProcess.RunAsync("pack-" + stage, start, PathUtils.PathUnder(root, stage + ".log"),
                 cancellationToken, TimeSpan.FromMinutes(3)).ConfigureAwait(false);
             if (result.ExitCode != 0)
             {
@@ -108,10 +125,13 @@ internal sealed class PathPolicyFixtureFeed
                     ? File.ReadLines(log).FirstOrDefault(line => line.Contains("error ", StringComparison.OrdinalIgnoreCase))
                     : null;
                 throw new InvalidOperationException(
-                    $"Path policy failed to pack '{id}' for {nameof(PathPolicyFixturePackages.DocsCandidate)} compiler context (exit {result.ExitCode}). {diagnostic}");
+                    $"Path policy failed to pack '{string.Join(", ", group.Select(item => item.Id))}' for {nameof(PathPolicyFixturePackages.DocsCandidate)} compiler context (exit {result.ExitCode}). {diagnostic}");
             }
-            if (!File.Exists(PathUtils.PathUnder(feed, id + "." + CandidateVersion + ".nupkg")))
-                throw new InvalidOperationException($"Path policy pack did not produce '{id}' version '{CandidateVersion}'.");
+            foreach (var (id, _) in group)
+            {
+                if (!File.Exists(PathUtils.PathUnder(feed, id + "." + CandidateVersion + ".nupkg")))
+                    throw new InvalidOperationException($"Path policy pack did not produce '{id}' version '{CandidateVersion}'.");
+            }
         }
 
         // All first-party references must resolve from this exact source-built family.

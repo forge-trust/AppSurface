@@ -21,9 +21,9 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
     private static EvidenceCoverageScope FixtureScope() =>
         new(["Tests/Fixture.Tests.csproj"], [new("src/**", "Fixture")]);
 
-    private static EvidenceProfile ScopedProfile() =>
+    private static EvidenceProfile ScopedProfile(EvidenceCoverageExecutionOptions? execution = null) =>
         new("scoped", EvidenceProfileScope.Targeted, [],
-            [ScopedCoverageProducer.Declaration("scoped-fixture", FixtureScope())], []);
+            [ScopedCoverageProducer.Declaration("scoped-fixture", FixtureScope()) with { CoverageExecution = execution }], []);
 
     private static EvidenceProfile SolutionProfile() =>
         new("solution", EvidenceProfileScope.Targeted, [],
@@ -112,10 +112,10 @@ public sealed class LocalCoverageReloadIdentityTests : IDisposable
         Assert.NotNull(initial);
         Assert.NotNull(scopedInitial);
         Assert.NotEqual(initial, scopedInitial);
-        var debug = scoped with { Producers = [scoped.Producers.Single() with { CoverageExecution = new("Debug") }] };
-        var debugIdentity = await Capture(debug);
-        Assert.NotNull(debugIdentity);
-        Assert.NotEqual(scopedInitial, debugIdentity);
+        Assert.Equal(scopedInitial, await Capture(ScopedProfile(new("Release"))));
+        var debug = await Capture(ScopedProfile(new("Debug")));
+        Assert.NotNull(debug);
+        Assert.NotEqual(scopedInitial, debug);
         Assert.Equal(initial, await Capture(solution));
 
         await fixture.ChangeAsync("Tests/policy.runsettings", Settings("false"));

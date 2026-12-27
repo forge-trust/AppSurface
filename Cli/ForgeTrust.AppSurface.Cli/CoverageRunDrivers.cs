@@ -863,6 +863,7 @@ internal static class CoverageRunDriverPreflight
     /// <param name="supervisor">Run-scoped supervisor for evaluation operations and cancellation.</param>
     /// <param name="inputs">The same build identity projection used for build and test listings.</param>
     /// <param name="cancellationToken">Cancellation token for evaluation.</param>
+    /// <param name="currentEvaluation">Optional capability lookup from the same post-build inputs. A miss queries MSBuild.</param>
     /// <returns>One JSON result for a single-target project, or one inner-build result per selected target framework.</returns>
     /// <exception cref="InvalidDataException">A selected target or its evaluated output path cannot be resolved.</exception>
     internal static async Task<IReadOnlyList<string>> EvaluateResourceTargetsAsync(
@@ -872,11 +873,14 @@ internal static class CoverageRunDriverPreflight
         ICoverageRunProcessRunner processRunner,
         CoverageRunWatchdogSupervisor supervisor,
         CoverageResourceBuildInputs inputs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string?, string?>? currentEvaluation = null)
     {
         var evaluation = new ProjectEvaluation(project, configuration, solutionDirectory,
             processRunner, supervisor, inputs, cancellationToken);
-        var outerJson = await evaluation.EvaluateResourcesAsync(targetFramework: null).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var outerJson = currentEvaluation?.Invoke(null)
+            ?? await evaluation.EvaluateResourcesAsync(targetFramework: null).ConfigureAwait(false);
         if (!TryReadResourceEvaluation(outerJson, out var outerProperties, out var frameworks, out var declaresFrameworks))
         {
             throw new InvalidDataException($"{project.RelativePath}: resource evaluation returned unresolved MSBuild data");
@@ -902,7 +906,9 @@ internal static class CoverageRunDriverPreflight
         var results = new List<string>(frameworks.Count);
         foreach (var framework in frameworks)
         {
-            var innerJson = await evaluation.EvaluateResourcesAsync(framework).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var innerJson = currentEvaluation?.Invoke(framework)
+                ?? await evaluation.EvaluateResourcesAsync(framework).ConfigureAwait(false);
             if (!TryReadResourceEvaluation(innerJson, out var innerProperties, out _, out _))
             {
                 throw new InvalidDataException($"{project.RelativePath} [{framework}]: resource evaluation returned unresolved MSBuild data");

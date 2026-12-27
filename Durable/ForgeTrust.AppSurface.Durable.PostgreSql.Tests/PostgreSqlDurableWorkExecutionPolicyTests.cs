@@ -1121,8 +1121,11 @@ public sealed class PostgreSqlDurableWorkExecutionPolicyTests
         TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(1), TimeSpan.FromHours(2), "exponential-v1");
 
     internal sealed class Lab(PostgreSqlIntegrationTestDatabase database, PostgreSqlDurableWorkClient client,
-        PostgreSqlDurableWorkTransactionWriter writer, PostgreSqlDurableWorkStore store, Guid epoch, IDurableWorkRegistry registry) : IAsyncDisposable
+        PostgreSqlDurableWorkTransactionWriter writer, PostgreSqlDurableWorkStore store, Guid epoch, Guid storeId,
+        IDurableWorkRegistry registry) : IAsyncDisposable
     {
+        /// <summary>Store identity returned by this case's epoch initialization, before any test mutation.</summary>
+        internal Guid StoreId { get; } = storeId;
         internal Guid Epoch { get; } = epoch;
         internal IDurableWorkRegistry Registry { get; } = registry;
         internal PostgreSqlIntegrationTestDatabase Database { get; } = database;
@@ -1141,7 +1144,8 @@ public sealed class PostgreSqlDurableWorkExecutionPolicyTests
             var storeId = (Guid)(await initialize.ExecuteScalarAsync())!;
             var options = new PostgreSqlDurableWorkOptions(epoch, storeId);
             var registry = suppliedRegistry ?? PostgreSqlTestWorkContracts.CreateDeleteProviderAccessRegistry();
-            return new(database, new(database.DataSource, registry, options), new(database.DataSource, registry, options), new(database.DataSource, epoch), epoch, registry);
+            return new(database, new(database.DataSource, registry, options), new(database.DataSource, registry, options),
+                new(database.DataSource, epoch), epoch, storeId, registry);
         }
 
         internal async Task<PostgreSqlEffectPermit> AdmitReadyAsync(DurableWorkRequest request)

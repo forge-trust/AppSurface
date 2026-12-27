@@ -125,14 +125,15 @@ internal readonly record struct PathPolicyBuildSettings(
             "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference," + StagedFixtureSource.ItemName,
             $"-getResultOutputFile:\"{output}\""];
 
+    /// <summary>Defines both the grouping key and the MSBuild settings for an ordering restore.</summary>
+    /// <returns>Capture settings without an inner framework, so dependencies restore their own frameworks.</returns>
+    internal PathPolicyBuildSettings ForOrderingRestore() => this with { TargetFramework = null };
+
     /// <summary>Restores an owner or traversal without compiling, so ordering can account for newly visible references.</summary>
     /// <param name="input">Absolute project or restore driver path. Individual projects retain automatic response files.</param>
     /// <returns>Capture settings without an explicit framework. Each dependency restores its own framework and lock file.</returns>
-    internal List<string> RestoreArguments(string input)
-    {
-        var restore = this with { TargetFramework = null };
-        return ["msbuild", input, "-nologo", "-v:q", "-t:Restore", .. PropertyArguments(restore.CaptureProperties())];
-    }
+    internal List<string> RestoreArguments(string input) =>
+        ["msbuild", input, "-nologo", "-v:q", "-t:Restore", .. PropertyArguments(ForOrderingRestore().CaptureProperties())];
 
     /// <summary>Requests a normal Build with the compiler inputs needed for semantic analysis.</summary>
     /// <param name="input">Absolute SDK project, traversal driver or file-based entry path.</param>
