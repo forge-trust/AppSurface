@@ -12,7 +12,7 @@ SLOT = (
     "b9c94b96ab6fe54ceeaa425e24e77ed2f270506eed2be222b7fd0dd527e6fade",
 )
 DISPATCHERS = {
-    "None": SLOT, "N05": SLOT, "N06": SLOT, "N07": SLOT, "N08": SLOT, "N09": SLOT,
+    "None": SLOT, "N04": SLOT, "N05": SLOT, "N06": SLOT, "N07": SLOT, "N08": SLOT, "N09": SLOT,
 }
 
 

@@ -41,14 +41,15 @@ internal abstract class CoverageFanInFixture : IDisposable
 
     /// <summary>Publishes synthetic evidence with the same contract, digest and limits as the fixture's policy.</summary>
     /// <remarks>Use a fresh directory for a copied baseline. Replace only an owned generation when
-    /// testing whether independent verification detects changed facts under a valid marker.</remarks>
+    /// testing whether independent verification detects changed facts under a valid marker.
+    /// Set imported only for a capture from a portable supplement.</remarks>
     internal Task PublishGenerationAsync(CoverageFanInPolicy policy, string directory, string stage,
-        IReadOnlyDictionary<string, byte[]> files, bool replace)
+        IReadOnlyDictionary<string, byte[]> files, bool replace, bool imported = false)
     {
         var expected = CoveragePolicyEncoding.CreateExpected(policy);
         return CoverageFanInPublication.PublishAsync(directory, Repository, stage,
             Guid.NewGuid().ToString("N"), expected.Digest, files, replace, expected.Bounds,
-            CancellationToken.None, contractVersion: expected.ContractVersion);
+            CancellationToken.None, imported: imported, contractVersion: expected.ContractVersion);
     }
 
     /// <summary>Transfers the prepared fixture to the caller only when setup succeeds.</summary>

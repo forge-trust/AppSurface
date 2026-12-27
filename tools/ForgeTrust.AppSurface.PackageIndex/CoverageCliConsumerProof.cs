@@ -167,50 +167,13 @@ internal sealed class CoverageCliConsumerProofWorkflow : ICoverageCliConsumerPro
             return BuildReport(context, commands, artifacts);
         }
 
-        if (!await RunRequiredAsync(DotNetCommand(context, ["new", "classlib", "-n", "Smoke"], "dotnet new classlib", "creating smoke library")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["new", "xunit", "-n", "Smoke.Tests"], "dotnet new xunit", "creating smoke tests")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["new", "xunit", "-n", "Smoke.Msbuild.Tests"], "dotnet new xunit msbuild", "creating MSBuild compatibility smoke tests")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["new", "xunit", "-n", "Smoke.Browser.Tests"], "dotnet new xunit sentinel", "creating excluded failing sentinel tests")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
         var solutionPath = ResolveSmokeSolutionPath(fixtureDirectory);
-        if (!await RunRequiredAsync(DotNetCommand(context, ["sln", solutionPath, "add", "Smoke/Smoke.csproj", "Smoke.Tests/Smoke.Tests.csproj", "Smoke.Msbuild.Tests/Smoke.Msbuild.Tests.csproj", "Smoke.Browser.Tests/Smoke.Browser.Tests.csproj"], "dotnet sln add", "adding smoke projects")))
+        foreach (var command in SmokeProjectCommands(context, solutionPath))
         {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["add", "Smoke.Tests/Smoke.Tests.csproj", "reference", "Smoke/Smoke.csproj"], "dotnet add reference", "adding smoke project reference")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["add", "Smoke.Msbuild.Tests/Smoke.Msbuild.Tests.csproj", "reference", "Smoke/Smoke.csproj"], "dotnet add reference msbuild", "adding MSBuild smoke project reference")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["add", "Smoke.Tests/Smoke.Tests.csproj", "package", "coverlet.collector", "--version", "10.0.1"], "dotnet add package", "adding the default Coverlet collector to smoke tests")))
-        {
-            return BuildReport(context, commands, artifacts);
-        }
-
-        if (!await RunRequiredAsync(DotNetCommand(context, ["add", "Smoke.Msbuild.Tests/Smoke.Msbuild.Tests.csproj", "package", "coverlet.msbuild", "--version", "10.0.1"], "dotnet add msbuild package", "adding the explicit Coverlet compatibility driver to its dedicated smoke tests")))
-        {
-            return BuildReport(context, commands, artifacts);
+            if (!await RunRequiredAsync(command))
+            {
+                return BuildReport(context, commands, artifacts);
+            }
         }
 
         await WriteSmokeFixtureAsync(fixtureDirectory, cancellationToken);
@@ -474,10 +437,11 @@ internal sealed class CoverageCliConsumerProofWorkflow : ICoverageCliConsumerPro
             return BuildReport(context, commands, artifacts, semanticProof);
         }
 
+        // The collector built the whole solution. Only the selected tests and coverage driver change.
         var coverageMsbuildDirectory = Path.Join(fixtureDirectory, "TestResults", "coverage-msbuild");
         if (!await RunRequiredAsync(ToolCommand(
             context,
-            ["coverage", "run", "--solution", solutionPath, "--exclude-test-project", "**/Smoke.Browser.Tests.csproj", "--exclude-test-project", "**/Smoke.Tests.csproj", "--coverage-driver", "msbuild", "--include", "[Smoke]*", "--output", coverageMsbuildDirectory],
+            ["coverage", "run", "--solution", solutionPath, "--exclude-test-project", "**/Smoke.Browser.Tests.csproj", "--exclude-test-project", "**/Smoke.Tests.csproj", "--coverage-driver", "msbuild", "--no-build", "--include", "[Smoke]*", "--output", coverageMsbuildDirectory],
             "appsurface coverage run msbuild",
             "running packaged coverage CLI through the explicit MSBuild compatibility driver")))
         {
@@ -825,6 +789,41 @@ internal sealed class CoverageCliConsumerProofWorkflow : ICoverageCliConsumerPro
             stderrPath,
             result.StandardOutput,
             result.StandardError);
+    }
+
+    /// <summary>Creates and wires the smoke projects in execution order, deferring restore to the first coverage run.</summary>
+    /// <param name="context">The isolated consumer environment shared by the SDK commands.</param>
+    /// <param name="solutionPath">The solution produced by the installed SDK.</param>
+    /// <returns>Setup commands to run until the first failure, before writing the fixture sources.</returns>
+    private static IEnumerable<ExternalCommandRequest> SmokeProjectCommands(
+        CoverageCliConsumerProofContext context, string solutionPath)
+    {
+        const string library = "Smoke/Smoke.csproj";
+        const string tests = "Smoke.Tests/Smoke.Tests.csproj";
+        const string compatibility = "Smoke.Msbuild.Tests/Smoke.Msbuild.Tests.csproj";
+        const string sentinel = "Smoke.Browser.Tests/Smoke.Browser.Tests.csproj";
+
+        yield return NewProject("classlib", "Smoke", "dotnet new classlib", "creating smoke library");
+        yield return NewProject("xunit", "Smoke.Tests", "dotnet new xunit", "creating smoke tests");
+        yield return NewProject("xunit", "Smoke.Msbuild.Tests", "dotnet new xunit msbuild", "creating MSBuild compatibility smoke tests");
+        yield return NewProject("xunit", "Smoke.Browser.Tests", "dotnet new xunit sentinel", "creating excluded failing sentinel tests");
+
+        yield return DotNetCommand(context, ["sln", solutionPath, "add", library, tests, compatibility, sentinel],
+            "dotnet sln add", "adding smoke projects");
+        yield return DotNetCommand(context, ["add", tests, "reference", library],
+            "dotnet add reference", "adding smoke project reference");
+        yield return DotNetCommand(context, ["add", compatibility, "reference", library],
+            "dotnet add reference msbuild", "adding MSBuild smoke project reference");
+        yield return AddCoverlet(tests, "coverlet.collector", "dotnet add package",
+            "adding the default Coverlet collector to smoke tests");
+        yield return AddCoverlet(compatibility, "coverlet.msbuild", "dotnet add msbuild package",
+            "adding the explicit Coverlet compatibility driver to its dedicated smoke tests");
+
+        ExternalCommandRequest NewProject(string template, string name, string operation, string description) =>
+            DotNetCommand(context, ["new", template, "-n", name, "--no-restore"], operation, description);
+
+        ExternalCommandRequest AddCoverlet(string project, string package, string operation, string description) =>
+            DotNetCommand(context, ["add", project, "package", package, "--version", "10.0.1", "--no-restore"], operation, description);
     }
 
     private static ExternalCommandRequest DotNetCommand(

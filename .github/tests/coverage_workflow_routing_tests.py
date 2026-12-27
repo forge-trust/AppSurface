@@ -789,7 +789,11 @@ class PathPolicyWorkflowTests(unittest.TestCase):
             with self.subTest(event=event, commit=commit), tempfile.TemporaryDirectory(prefix="collection ") as temporary:
                 root = Path(temporary)
                 dotnet = root / "dotnet"
-                dotnet.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FIXTURE_ARGS"\n', encoding="utf-8")
+                dotnet.write_text(
+                    '#!/bin/sh\nset -eu\n'
+                    'test "$APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT" = "$COVERAGE_SOURCE_COMMIT"\n'
+                    'test "$APPSURFACE_DOCTOR_CANDIDATE_FEED" = "$RUNNER_TEMP/coverage-candidate-feed"\n'
+                    'printf "%s\\n" "$@" > "$FIXTURE_ARGS"\n', encoding="utf-8")
                 dotnet.chmod(0o700)
                 args = root / "args"
                 env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
@@ -797,7 +801,7 @@ class PathPolicyWorkflowTests(unittest.TestCase):
                            VALIDATOR_DLL=str(root / "validator.dll"), COVERAGE_CLI_PATH=str(root / "appsurface"),
                            COVERAGE_COLLECTION_DIRECTORY_NAME=FIXTURE_COLLECTION_NAME, COVERAGE_RUN_ATTEMPT="1",
                            COVERAGE_CLI_CANDIDATE_FEED_NAME="coverage-candidate-feed",
-                           COVERAGE_CLI_CANDIDATE_VERSION="1.0.0-ci.1",
+                           COVERAGE_CLI_CANDIDATE_VERSION="1.0.0-ci.1", COVERAGE_SOURCE_COMMIT="a" * 40,
                            COVERAGE_INCLUDE_KEYCLOAK="false", BUILT_RELEASE_COMMIT=commit, FIXTURE_ARGS=str(args))
                 result = subprocess.run(["bash", "-c", self.collect], env=env, text=True,
                                         capture_output=True, timeout=30)

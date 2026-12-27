@@ -195,7 +195,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
                 throw new PackageIndexException("Native generated content differs from the exact template candidate payload.");
             if (request.RunFirstWork)
             {
-                var result = await Run("first-work", ["test", generatedRoot, "--no-restore", "--filter", "FullyQualifiedName~FirstDurableWork", "--logger", "console;verbosity=detailed"], feedRoot, feedEnvironment, 180_000);
+                var result = await RunFirstWork("first-work", generatedRoot, feedRoot);
                 for (var i = 0; i < Checkpoints.Length; i++)
                 {
                     checkpointFlags[i] = result.StandardOutput.Contains(Checkpoints[i], StringComparison.Ordinal);
@@ -222,7 +222,7 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
             await Run("replacement-tests", ["test", replacementRoot, "--no-build", "--no-restore", "--filter", "Category!=PostgreSql&Category!=NativePostgreSql"], replacementRoot, feedEnvironment, 180_000);
             if (request.RunFirstWork)
             {
-                var replacement = await Run("replacement-first-work", ["test", replacementRoot, "--no-build", "--no-restore", "--filter", "FullyQualifiedName~FirstDurableWork", "--logger", "console;verbosity=detailed"], replacementRoot, feedEnvironment, 180_000);
+                var replacement = await RunFirstWork("replacement-first-work", replacementRoot, replacementRoot);
                 if (Checkpoints.Any(checkpoint => !replacement.StandardOutput.Contains(checkpoint, StringComparison.Ordinal)))
                     throw new PackageIndexException("A required replacement first-Work assertion checkpoint is missing.");
             }
@@ -234,6 +234,12 @@ internal sealed class DurableTemplateConsumerProof(IExternalCommandRunner comman
             await Uninstall(feedRoot, feedEnvironment);
             installed.RemoveAll(x => x.Directory == feedRoot);
             succeeded = true;
+
+            // Each tree has passed its own warning-as-error build and ordinary tests. Run the
+            // PostgreSQL checks against those same binaries, retaining the original working directory.
+            Task<ExternalCommandResult> RunFirstWork(string phase, string project, string workingDirectory) =>
+                Run(phase, ["test", project, "--no-build", "--no-restore", "--filter", "FullyQualifiedName~FirstDurableWork",
+                    "--logger", "console;verbosity=detailed"], workingDirectory, feedEnvironment, 180_000);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
         {
