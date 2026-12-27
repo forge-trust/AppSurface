@@ -190,9 +190,11 @@ internal static class RepositoryEvidenceWorkflow
     /// <summary>Runs one explicit repository planning, execution, or gate operation; incomplete evidence returns nonzero.</summary>
     /// <param name="request">Typed operation and trusted plan inputs.</param>
     /// <param name="cancellationToken">Cancels execution and artifact verification.</param>
-    internal static async Task<int> RunAsync(RepositoryEvidenceRequest request, CancellationToken cancellationToken)
+    /// <param name="planClaim">Retained explicit output used when planning a local validation.</param>
+    internal static async Task<int> RunAsync(RepositoryEvidenceRequest request, CancellationToken cancellationToken,
+        LocalEvidenceOutputClaim? planClaim = null)
     {
-        await RunCoreAsync(request, cancellationToken, localExecution: null);
+        await RunCoreAsync(request, cancellationToken, localExecution: null, planClaim);
         return 0;
     }
 
@@ -212,7 +214,7 @@ internal static class RepositoryEvidenceWorkflow
     }
 
     private static async Task<EvidenceManifest?> RunCoreAsync(RepositoryEvidenceRequest request,
-        CancellationToken cancellationToken, LocalExecutionContext? localExecution)
+        CancellationToken cancellationToken, LocalExecutionContext? localExecution, LocalEvidenceOutputClaim? planClaim = null)
     {
         request.Validate();
         var operation = request.Operation;
@@ -276,19 +278,32 @@ internal static class RepositoryEvidenceWorkflow
             };
         }
 
-        Directory.CreateDirectory(output);
-        await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanFileName),
-            EvidenceCanonicalJson.Serialize(plan), cancellationToken);
-        await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SelectionFileName),
-            coverageRoute.SerializeSelection(plan), cancellationToken);
         var summaryPath = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
-        await File.WriteAllTextAsync(summaryPath, Summary(plan), cancellationToken);
+        var planBytes = EvidenceCanonicalJson.Serialize(plan);
+        var selection = coverageRoute.SerializeSelection(plan);
+        var summary = Summary(plan);
+        if ((planClaim ?? managedRun?.OutputClaim) is { } claim)
+        {
+            var childName = operation == RepositoryEvidenceOperation.Plan
+                ? RepositoryEvidenceOutputLayout.PlanDirectoryName : RepositoryEvidenceOutputLayout.ProofDirectoryName;
+            await claim.WritePlanAsync(childName, planBytes, selection, summary, cancellationToken);
+        }
+        else
+        {
+            Directory.CreateDirectory(output);
+            await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.PlanFileName), planBytes, cancellationToken);
+            await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SelectionFileName), selection, cancellationToken);
+            await File.WriteAllTextAsync(summaryPath, summary, cancellationToken);
+        }
         if (operation == RepositoryEvidenceOperation.Plan) return null;
 
         var runner = new EvidenceCommandRunner();
         var command = managedRun?.Settlement.Track(runner.RunAsync) ?? runner.RunAsync;
         var artifactRoot = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
         await using var host = CreateHost(plan, artifactRoot, checks, settings, command);
+        if (managedRun is not null && plan.Profile.Producers.Count > 0)
+            VerifyBeforeHostExecution(managedRun, output, settings?.ScratchParent);
+        cancellationToken.ThrowIfCancellationRequested();
         managedRun?.BeginHostExecution();
         var result = await host.RunAsync(cancellationToken: cancellationToken);
         managedRun?.RecordHostCleanup(result.Metrics.CleanupCompleted);
@@ -307,6 +322,17 @@ internal static class RepositoryEvidenceWorkflow
         foreach (var producer in result.ProducerResults) ValidationConsole.Out.WriteLine($"{producer.ProducerId}: {producer.Outcome} {producer.Diagnostic}");
         await VerifyAsync(plan, result, artifactRoot, cancellationToken);
         return null;
+    }
+
+    /// <summary>Revalidates local output ownership and storage immediately before a repository host starts.</summary>
+    /// <param name="managedRun">The local invocation and its optional caller-owned output claim.</param>
+    /// <param name="output">The repository workflow output directory.</param>
+    /// <param name="scratchParent">The native host scratch parent, or null when no package workspace was selected.</param>
+    internal static void VerifyBeforeHostExecution(LocalEvidenceOutput.ManagedRun managedRun, string output, string? scratchParent)
+    {
+        ArgumentNullException.ThrowIfNull(managedRun);
+        managedRun.OutputClaim?.VerifyIdentity();
+        managedRun.RecheckAfterPack(output, scratchParent ?? Path.GetTempPath());
     }
 
     /// <summary>Registers the producers of a validated repository plan with their shared command runner.</summary>
@@ -363,6 +389,7 @@ internal static class RepositoryEvidenceWorkflow
 
         try
         {
+            execution.ManagedRun.OutputClaim?.VerifyIdentity();
             await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(provisional), CancellationToken.None);
             provisionalManifestPersisted = true;
             ValidationProof.Require(!execution.ManagedRun.CleanupUnconfirmed,
@@ -372,6 +399,7 @@ internal static class RepositoryEvidenceWorkflow
             var reusableInputDigest = verifyInputsAsync is null ? null : await verifyInputsAsync(cancellationToken);
             await execution.VerifySourceAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
+            execution.ManagedRun.OutputClaim?.VerifyIdentity();
             await WriteManifestAtomicallyAsync(proofDirectory, EvidenceCanonicalJson.Serialize(result), cancellationToken);
             return reusableInputDigest;
         }
@@ -385,7 +413,7 @@ internal static class RepositoryEvidenceWorkflow
                 : "\nLocal evidence verification failed; rerun evidence.\n";
             if (failure is PackageProjectSnapshot.VerificationException packageFailure)
                 note = "\n\n    " + packageFailure.Diagnostic + "\n" + note;
-            await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note);
+            await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath, note, execution.ManagedRun.OutputClaim);
             throw;
         }
     }

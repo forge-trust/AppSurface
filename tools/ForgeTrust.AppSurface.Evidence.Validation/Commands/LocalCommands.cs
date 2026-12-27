@@ -80,3 +80,29 @@ internal sealed partial class LocalPlanCommand(EvidenceValidationInvocation invo
     /// <inheritdoc />
     protected override bool PlanOnly => true;
 }
+
+/// <summary>Repairs a single abandoned reservation after the operator has checked for surviving writers.</summary>
+/// <param name="invocation">Current invocation state.</param>
+[Command("local-recover", Description = "Release an abandoned reservation only after confirming the exact run and all children stopped.")]
+internal sealed partial class LocalRecoverCommand(EvidenceValidationInvocation invocation) : EvidenceValidationCommand(invocation)
+{
+    /// <summary>Gets the shared coordinator path. Only embedded tests supply a private queue.</summary>
+    internal string ProducerGateName { get; init; } = LocalEvidenceProducerGate.MachineName;
+
+    /// <summary>Gets or sets the one-based slot reported by the validator.</summary>
+    [CommandOption("slot", Converter = typeof(RecoverySlotConverter), Description = "Reported local validation slot, 1 through 4.")]
+    public required int Slot { get; set; }
+
+    /// <summary>Gets or sets the run ID that must still occupy the selected slot.</summary>
+    [CommandOption("owner", Converter = typeof(RecoveryOwnerConverter), Description = "Exact run ID from the reservation diagnostic.")]
+    public required Guid Owner { get; set; }
+
+    /// <inheritdoc />
+    protected override Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LocalEvidenceProducerGate.Recover(ProducerGateName, Slot, Owner);
+        console.Output.WriteLine($"Released slot {Slot} for {Owner:N}. Worktree guards and evidence are unchanged.");
+        return Task.FromResult(0);
+    }
+}
