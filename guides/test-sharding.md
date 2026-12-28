@@ -139,6 +139,13 @@ raw and patch views in parser tests. Check the requested base, merge base and he
 published by acceptance. For a new edit, copy the baseline for the selected Git object format and
 read a fresh source identity after committing.
 
+The [Aspire producer tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceCoverageFanInProducerTests.cs)
+share a two-commit checkout and the payload bytes from one healthy primary capture and composition.
+Use [publication](../Evidence/ForgeTrust.AppSurface.Evidence.Coverage/CoverageFanInPublication.cs)
+to register each copy in a private store. Its completion marker belongs to that physical directory.
+Keep each acceptance directory and writer private. Import tests need only the captured payloads
+before composing the imported report. Aggregate-only and supplementary policies need their own generations.
+
 The [workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInWorkflowTests.cs)
 prepare each history only through the last required stage. A source-only case can borrow the
 patch checkout without running capture, composition or acceptance. Publish prerequisite payloads
