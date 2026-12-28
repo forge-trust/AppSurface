@@ -84,7 +84,7 @@ public sealed class DocsExportWorkflowContractTests
 
         var uploadStep = FindStep(steps, "Upload Pages artifact");
         Assert.Equal(PagesPublishCondition, GetScalar(uploadStep, "if"));
-        Assert.Equal("actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9", GetScalar(uploadStep, "uses"));
+        Assert.Equal("actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf", GetScalar(uploadStep, "uses"));
         var uploadOptions = GetMapping(uploadStep, "with");
         Assert.Equal("${{ runner.temp }}/appsurface-docs-pages", GetScalar(uploadOptions, "path"));
         Assert.Equal("true", GetScalar(uploadOptions, "include-hidden-files"));
@@ -255,7 +255,7 @@ public sealed class DocsExportWorkflowContractTests
 
         var docsOutlineEvidenceUploadStep = FindStep(buildSteps, "Upload docs outline layout evidence");
         Assert.Equal(
-            "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             GetScalar(docsOutlineEvidenceUploadStep, "uses"));
         Assert.Equal("${{ always() && !cancelled() }}", GetScalar(docsOutlineEvidenceUploadStep, "if"));
         var docsOutlineEvidenceUploadWith = GetMapping(docsOutlineEvidenceUploadStep, "with");
