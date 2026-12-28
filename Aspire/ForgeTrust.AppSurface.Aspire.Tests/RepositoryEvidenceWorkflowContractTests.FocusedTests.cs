@@ -43,7 +43,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("composite", runs["using"].AsScalar());
         var upload = Assert.Single(runs["steps"].AsSequence()).AsMapping();
         Assert.Equal("${{ always() }}", upload["if"].AsScalar());
-        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", upload["uses"].AsScalar());
+        Assert.Equal("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", upload["uses"].AsScalar());
         var inputs = upload["with"].AsMapping();
         Assert.Equal("${{ inputs.name }}", inputs["name"].AsScalar());
         Assert.Equal("warn", inputs["if-no-files-found"].AsScalar());

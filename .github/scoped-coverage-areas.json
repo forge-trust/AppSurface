@@ -1,10 +1,13 @@
 {
-  "description": "Hand-chosen leaf package areas for scoped patch coverage routes. Run `dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation -- scoped-routes --mode write` after editing this file or any project reference, then commit the regenerated .github/evidence.policy.json. Packages whose dependents include the slowest suites (Core, Web, Evidence, Cli, Aspire, RazorWire, Docs, the validation tool) are deliberately absent and keep the repository-wide gate. examples/durable-postgresql is absent because the Cli, Docs and PackageIndex tests read its files by path. List a test in extraTests when it opens or runs an area file by path; the generator cannot see that. Every solution test project gets its own test-only route automatically.",
+  "description": "Source areas for scoped patch coverage. List tests that read files by path in extraTests. The generator derives other project dependencies and test-only routes. After changing this file or a project reference, run `dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release -- scoped-routes --mode write` and commit .github/evidence.policy.json. See tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#scoped-patch-coverage-routes for selection criteria and exceptions.",
   "areas": [
     { "id": "aspire-testing", "directories": ["Aspire/ForgeTrust.AppSurface.Aspire.Testing"] },
     { "id": "auth-keycloak", "directories": ["Auth/ForgeTrust.AppSurface.Auth.Keycloak", "Auth/ForgeTrust.AppSurface.Auth.AspNetCore.Oidc"] },
     { "id": "auth-testing", "directories": ["Auth/ForgeTrust.AppSurface.Auth.Testing", "Web/ForgeTrust.RazorWire.Auth.AspNetCore", "examples/auth-web-razorwire-proof"] },
+    { "id": "config", "directories": ["Config/ForgeTrust.AppSurface.Config"] },
+    { "id": "config-google-secret-manager", "directories": ["Config/ForgeTrust.AppSurface.Config.GoogleSecretManager"] },
     { "id": "config-testing", "directories": ["Config/ForgeTrust.AppSurface.Config.Testing"] },
+    { "id": "dependency-autofac", "directories": ["Dependency/ForgeTrust.AppSurface.Dependency.Autofac"] },
     { "id": "durable-cloud-tasks", "directories": ["Durable/ForgeTrust.AppSurface.Durable.GoogleCloudTasks", "examples/durable-external-activation"] },
     { "id": "durable-testing", "directories": ["Durable/ForgeTrust.AppSurface.Durable.Testing"] },
     { "id": "postgresql-testing", "directories": ["PostgreSql/ForgeTrust.AppSurface.PostgreSql.Testing"] },

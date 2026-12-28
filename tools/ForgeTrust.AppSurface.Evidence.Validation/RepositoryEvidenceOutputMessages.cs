@@ -6,6 +6,8 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>Formats evidence summaries and writes best-effort console messages.</summary>
 internal static class RepositoryEvidenceOutputMessages
 {
+    private static readonly object ReportedRefusalKey = new();
+
     /// <summary>Formats the manifest claim and cleanup result for a completed evidence summary.</summary>
     /// <param name="manifest">The manifest to describe in the summary.</param>
     internal static string CompletedSummaryNote(EvidenceManifest manifest) =>
@@ -14,11 +16,15 @@ internal static class RepositoryEvidenceOutputMessages
     /// <summary>Appends a summary note and reports file errors without failing validation.</summary>
     /// <param name="summaryPath">The summary file to update.</param>
     /// <param name="text">The Markdown note to append.</param>
-    internal static async Task AppendSummaryBestEffortAsync(string summaryPath, string text)
+    /// <param name="claim">For explicit local output, use only the claimed proof summary. Other workflows use the supplied path.</param>
+    internal static async Task AppendSummaryBestEffortAsync(string summaryPath, string text, LocalEvidenceOutputClaim? claim = null)
     {
         try
         {
-            await File.AppendAllTextAsync(summaryPath, text, CancellationToken.None);
+            if (claim is not null)
+                await claim.AppendProofSummaryAsync(text);
+            else
+                await File.AppendAllTextAsync(summaryPath, text, CancellationToken.None);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -29,6 +35,22 @@ internal static class RepositoryEvidenceOutputMessages
     /// <summary>Reports an output file error while preserving the caller's result or original error.</summary>
     /// <param name="diagnostic">The message to write to standard error.</param>
     internal static void ReportFileFailure(string diagnostic) => WriteLineBestEffort(ValidationConsole.Error, diagnostic);
+
+    /// <summary>Reports a local validation refusal before the CLI sanitizes I/O exceptions.</summary>
+    /// <param name="message">A validator-controlled diagnostic safe to show to the operator.</param>
+    /// <param name="cause">An optional underlying failure whose details stay out of console output.</param>
+    /// <returns>The exception to throw and propagate without replacing the diagnostic.</returns>
+    internal static IOException ReportRefusal(string message, Exception? cause = null)
+    {
+        ReportFileFailure(message);
+        var failure = new IOException(message, cause);
+        failure.Data[ReportedRefusalKey] = true;
+        return failure;
+    }
+
+    /// <summary>Identifies errors from <see cref="ReportRefusal"/> so callers can skip generic storage diagnostics.</summary>
+    /// <param name="failure">The original exception from admission, recovery or settlement.</param>
+    internal static bool IsReportedRefusal(Exception failure) => failure.Data.Contains(ReportedRefusalKey);
 
     /// <summary>Announces completed output without changing the result if standard output fails.</summary>
     /// <param name="message">The message to write to standard output.</param>

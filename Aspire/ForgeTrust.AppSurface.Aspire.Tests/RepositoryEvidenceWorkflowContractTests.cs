@@ -441,7 +441,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
 
         var coverageUpload = FindStep(coverage, "Upload coverage security diagnostics");
         Assert.Equal("${{ always() && !matrix.keycloak && steps.native-coverage-paths.outcome == 'success' }}", coverageUpload["if"].AsScalar());
-        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", coverageUpload["uses"].AsScalar());
+        Assert.Equal("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", coverageUpload["uses"].AsScalar());
         var uploadWith = coverageUpload["with"].AsMapping();
         Assert.Equal("coverage-security-diagnostics-${{ matrix.producerId }}", uploadWith["name"].AsScalar());
         Assert.Equal(new[]
@@ -1058,7 +1058,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Equal("ignore", failureArtifact["if-no-files-found"].AsScalar());
         var diagnosticsUpload = FindStep(securitySteps, "Upload coverage security diagnostics");
         Assert.Equal("${{ always() && !matrix.keycloak && steps.native-coverage-paths.outcome == 'success' }}", diagnosticsUpload["if"].AsScalar());
-        Assert.Equal("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", diagnosticsUpload["uses"].AsScalar());
+        Assert.Equal("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", diagnosticsUpload["uses"].AsScalar());
         var diagnosticsArtifact = diagnosticsUpload["with"].AsMapping();
         Assert.Equal("coverage-security-diagnostics-${{ matrix.producerId }}", diagnosticsArtifact["name"].AsScalar());
         Assert.Equal([
@@ -1334,7 +1334,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("git fetch --no-tags origin \"$baseline\"", baseline["run"].AsScalar());
         Assert.DoesNotContain(new YamlScalarNode("continue-on-error"), baseline.Children.Keys);
         var setup = FindStep(steps, "Setup .NET SDK");
-        Assert.Equal("actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68", setup["uses"].AsScalar());
+        Assert.Equal("actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73", setup["uses"].AsScalar());
         Assert.Equal("${{ env.COVERAGE_SDK_VERSION }}", setup["with"].AsMapping()["dotnet-version"].AsScalar());
         var sdk = FindStep(steps, "Select exact coverage SDK");
         var restore = FindStep(steps, "Restore .NET packages (locked, cache-aware)");
@@ -1823,7 +1823,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         var matrix = strategy["matrix"].AsMapping();
         Assert.Single(matrix.Children);
         Assert.Equal(
-            ["None", "N05", "N06", "N07", "N08", "N09"],
+            ["None", "N04", "N05", "N06", "N07", "N08", "N09"],
             matrix["selector"].AsSequence().Select(node => node.AsScalar()));
         Assert.Equal("${{ matrix.selector }}", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
         var workers = workerJob["steps"].AsSequence();

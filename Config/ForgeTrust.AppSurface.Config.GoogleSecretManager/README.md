@@ -46,6 +46,12 @@ for current release risk, migration guidance, and readiness.
 dotnet package add ForgeTrust.AppSurface.Config.GoogleSecretManager
 ```
 
+If you pin the Google client directly, use [Google.Cloud.SecretManager.V1 3.1.0](https://www.nuget.org/packages/Google.Cloud.SecretManager.V1/3.1.0)
+with this provider. If you pass your own `SecretManagerServiceClient` to the
+[client adapter](GoogleSecretManagerClientAdapter.cs), rebuild that integration against the new client.
+The [Google client upgrade](https://cloud.google.com/dotnet/docs/reference/Google.Cloud.SecretManager.V1/latest/history)
+changes managed rotation APIs. AppSurface reads existing secret versions and needs no changes to secret mappings.
+
 Register `AppSurfaceGoogleSecretManagerModule` beside your app modules. It brings in `AppSurfaceConfigModule`, registers
 `GoogleSecretManagerConfigProvider`, and uses Application Default Credentials through the Google Cloud client library.
 

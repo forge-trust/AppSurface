@@ -75,6 +75,14 @@
           "Google.Api.Gax.Grpc": "[4.12.1, 5.0.0)"
         }
       },
+      "Google.LongRunning": {
+        "type": "Transitive",
+        "resolved": "3.5.0",
+        "contentHash": "W8xO6FA+rG8WjKOsyIjTKjeKLcyCrjBBYeEdZ4QBkKQcxmRczbrfKhKQmdorb2V35CqXeeTbue5Na6Zkgyv8ow==",
+        "dependencies": {
+          "Google.Api.Gax.Grpc": "[4.12.1, 5.0.0)"
+        }
+      },
       "Google.Protobuf": {
         "type": "Transitive",
         "resolved": "3.31.1",
@@ -355,7 +363,7 @@
         "dependencies": {
           "ForgeTrust.AppSurface.Config": "[0.1.0, )",
           "ForgeTrust.AppSurface.Core": "[0.1.0, )",
-          "Google.Cloud.SecretManager.V1": "[2.8.0, )",
+          "Google.Cloud.SecretManager.V1": "[3.1.0, )",
           "Microsoft.Extensions.Options": "[10.0.16, )"
         }
       },
@@ -389,13 +397,14 @@
       },
       "Google.Cloud.SecretManager.V1": {
         "type": "CentralTransitive",
-        "requested": "[2.8.0, )",
-        "resolved": "2.8.0",
-        "contentHash": "S5bDJUkR50TzEnZdaTwSY4S8q+VlTu3W00Te10x5fK0PdjY++3sOGj0cNxFSy9QjX34Iz4Fn1OxltvQ+qoHmPw==",
+        "requested": "[3.1.0, )",
+        "resolved": "3.1.0",
+        "contentHash": "XQVQjthU6of4YyIh0aG9RhCgR3AeGC/Hsbva3BRmeHGfTJ47p4MbknparOIs0ErbfG8DzuIOvs6TaFf33PRh+Q==",
         "dependencies": {
           "Google.Api.Gax.Grpc": "[4.13.1, 5.0.0)",
           "Google.Cloud.Iam.V1": "[3.5.0, 4.0.0)",
-          "Google.Cloud.Location": "[2.4.0, 3.0.0)"
+          "Google.Cloud.Location": "[2.4.0, 3.0.0)",
+          "Google.LongRunning": "[3.5.0, 4.0.0)"
         }
       },
       "Microsoft.Extensions.DependencyInjection": {

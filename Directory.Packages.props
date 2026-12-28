@@ -31,7 +31,7 @@
     <PackageVersion Include="GitHubActionsTestLogger" Version="3.0.6" />
     <PackageVersion Include="Google.Cloud.Tasks.V2" Version="3.7.0" />
     <PackageVersion Include="Grpc.Net.Client" Version="2.85.0" Condition="'$(MSBuildProjectName)' == 'ForgeTrust.AppSurface.Durable.GoogleCloudTasks' OR '$(MSBuildProjectName)' == 'ForgeTrust.AppSurface.Durable.GoogleCloudTasks.Tests'" />
-    <PackageVersion Include="Google.Cloud.SecretManager.V1" Version="2.8.0" />
+    <PackageVersion Include="Google.Cloud.SecretManager.V1" Version="3.1.0" />
     <PackageVersion Include="HtmlSanitizer" Version="[11.0.103]" />
     <PackageVersion Include="JunitXml.TestLogger" Version="8.1.0" />
     <PackageVersion Include="KubernetesClient" Version="19.0.2" />
@@ -69,8 +69,8 @@
     <PackageVersion Include="Scalar.AspNetCore" Version="2.21.0" />
     <!-- Testcontainers security floor for GHSA-h4g8-5qcx-7ccw and GHSA-fpgr-j7rx-jw2p. -->
     <PackageVersion Include="SSH.NET" Version="2026.0.1" />
-    <PackageVersion Include="TextMateSharp" Version="2.0.5" />
-    <PackageVersion Include="TextMateSharp.Grammars" Version="2.0.5" />
+    <PackageVersion Include="TextMateSharp" Version="3.0.2" />
+    <PackageVersion Include="TextMateSharp.Grammars" Version="3.0.2" />
     <!-- TreeSitter.DotNet is the static multi-language parser substrate used by the opt-in Python docs harvester. -->
     <PackageVersion Include="TreeSitter.DotNet" Version="1.3.0" />
     <PackageVersion Include="Tmds.DBus.Protocol" Version="0.95.2" />

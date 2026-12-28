@@ -12,9 +12,13 @@ internal static class ValidationInputs
     internal static string FreshOutput(string path)
     {
         var output = Path.GetFullPath(path);
-        if (Directory.Exists(output) || File.Exists(output)) throw new ValidationUsageException("--output must be fresh; the path already exists.");
+        if (Directory.Exists(output) || File.Exists(output)) throw ExistingOutput();
         return output;
     }
+
+    /// <summary>Reports the same output collision during argument validation, planning and exclusive publication.</summary>
+    /// <returns>A fresh usage exception for the caller to throw at the point of detection.</returns>
+    internal static ValidationUsageException ExistingOutput() => new("--output must be fresh; the path already exists.");
 
     /// <summary>Returns the installed coverage CLI path, or null when the source CLI should be used.</summary>
     /// <exception cref="ValidationUsageException">The path is relative or does not exist.</exception>

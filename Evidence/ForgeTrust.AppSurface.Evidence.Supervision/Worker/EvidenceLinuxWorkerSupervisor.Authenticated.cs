@@ -71,8 +71,19 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
     private async Task<JsonElement> RequestAsync<T>(T request, CancellationToken cancellationToken)
     {
         using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        await socket.ConnectAsync(new UnixDomainSocketEndPoint(_socketPath), cancellationToken).ConfigureAwait(false);
+#if EVIDENCE_PRIVATE_N04
+        // The second peer lives alongside the original listener in this job's private directory.
+        var path = await LinuxRunWorkspace.WaitForTestPeerAsync(_socketPath, Descriptor.WorkerGid, cancellationToken)
+            .ConfigureAwait(false);
+#else
+        var path = _socketPath;
+#endif
+        await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
         var peerPid = RequireRootPeer(socket);
+#if EVIDENCE_PRIVATE_N04
+        // Retain the PID observed on this exact connection for the isolated fixture only.
+        Console.Error.WriteLine(FormattableString.Invariant($"{LinuxSlotNegativeObservation.BrokerPeerPrefix}{peerPid}"));
+#endif
         using var stream = new NetworkStream(socket, ownsSocket: false);
         await WriteControlRequestAsync(stream, _brokerPid, peerPid, request, cancellationToken).ConfigureAwait(false);
         return await ReadControlResponseAsync(stream, cancellationToken).ConfigureAwait(false);
