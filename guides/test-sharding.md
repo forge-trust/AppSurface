@@ -266,8 +266,13 @@ For reference overrides, give each caller a unique symbol in the shared library.
 call binds to the framework in Release so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
 projects. Give the two response files distinct symbols and check that neither reaches the batch.
-For nested builds, use independent parent globs so the children can share a batch. Check which
-parent sees the symbol and verify that neither child inherits it.
+For nested builds, use independent parent globs. Put parent and child response files in
+different trees and check each owner's symbol before and after ordering restores through
+the query counts and final bindings. The ordinary projects should still share a batch.
+Use one compiler log to check that both restore warnings and standard-output notices stay
+out of the JSON result. For staged programs, check direct selection with ordinary inventory
+and owner expansion with a response file. Both must bind each program to the shared seed
+without pulling the other program into its compilation.
 An explicit reference and one created by a build target can share this setup. Keep the case
 where restore first reveals the target separate so the initial traversal must stop and replan.
 Check the two-framework ordering restore once with no response files. A separate graph

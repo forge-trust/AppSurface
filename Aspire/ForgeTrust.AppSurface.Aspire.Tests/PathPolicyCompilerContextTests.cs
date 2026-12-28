@@ -790,32 +790,6 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_SeparatesCompilerJsonFromBuildNoticesOnStandardOutput()
-    {
-        using var scratch = new ScratchDirectory();
-        WriteFile(scratch.Snapshot, "App/App.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <UsingTask TaskName="WriteNotice" TaskFactory="RoslynCodeTaskFactory"
-                         AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
-                <Task>
-                  <Code Type="Fragment" Language="cs">System.Console.WriteLine("/build: prerequisite notice");</Code>
-                </Task>
-              </UsingTask>
-              <Target Name="Notice" BeforeTargets="CoreCompile"><WriteNotice /></Target>
-            </Project>
-            """);
-        WriteFile(scratch.Snapshot, "App/A.cs", "public class A { }");
-
-        var contexts = await scratch.LoadAsync(["App/A.cs"]);
-
-        Assert.Equal("A", GetDeclaredTypeName(Assert.Single(contexts)));
-        Assert.Equal(1, scratch.Stages.Individual);
-        var logs = TestPathUtils.PathUnder(scratch.CompilerScratch, "path-policy-logs");
-        Assert.Contains(Directory.EnumerateFiles(logs), path => File.ReadAllText(path).Contains("/build: prerequisite notice", StringComparison.Ordinal));
-    }
-
-    [Fact]
     public async Task LoadAsync_RejectsBuildTargetsThatDoNotProduceCSharpCompilerArguments()
     {
         using var scratch = new ScratchDirectory();
@@ -1313,7 +1287,7 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_KeepsRestoreWarningsOutOfIndividualCompilerResults()
+    public async Task LoadAsync_KeepsRestoreWarningsAndBuildNoticesOutOfIndividualCompilerResults()
     {
         using var scratch = new ScratchDirectory("compiler,outputs");
         const string source = "Library/Source.cs";
@@ -1324,6 +1298,13 @@ public sealed class PathPolicyCompilerContextTests
               <Target Name="WarnDuringRestore" BeforeTargets="Restore">
                 <Warning Code="NU1903" Text="Audit warning from the base revision" />
               </Target>
+              <UsingTask TaskName="WriteNotice" TaskFactory="RoslynCodeTaskFactory"
+                         AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+                <Task>
+                  <Code Type="Fragment" Language="cs">System.Console.WriteLine("/build: prerequisite notice");</Code>
+                </Task>
+              </UsingTask>
+              <Target Name="Notice" BeforeTargets="CoreCompile"><WriteNotice /></Target>
             </Project>
             """);
         WriteFile(scratch.Snapshot, source, "public class Library { }");
@@ -1334,7 +1315,9 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(1, scratch.Stages.Individual);
         var logs = TestPathUtils.PathUnder(scratch.CompilerScratch, "path-policy-logs");
         var capture = Assert.Single(Directory.EnumerateFiles(logs, "path-policy-compile-*.log"));
-        Assert.Contains("NU1903", await File.ReadAllTextAsync(capture));
+        var log = await File.ReadAllTextAsync(capture);
+        Assert.Contains("NU1903", log);
+        Assert.Contains("/build: prerequisite notice", log, StringComparison.Ordinal);
         Assert.Empty(Directory.EnumerateFiles(scratch.Snapshot, ".path-policy-*.json"));
     }
 
@@ -1945,8 +1928,8 @@ public sealed class PathPolicyCompilerContextTests
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
         // Each parent must be captured before its own child's generated attributes exist.
-        // Only one parent opts out of traversal via its project-local response file.
-        string[] roots = ["ordinary", "response"];
+        // Keep the two response files in different trees. Each symbol must stay with its entry project.
+        string[] roots = ["ordinary", "response", "childResponse"];
         foreach (var root in roots)
         {
             WriteFile(snapshot, $"{root}/Parent.csproj", MinimalSdkProject);
@@ -1954,26 +1937,31 @@ public sealed class PathPolicyCompilerContextTests
             WriteFile(snapshot, $"{root}/nested/Shared.cs", """
                 #if PARENT
                 public class ResponseParent { }
+                #elif CHILD
+                public class ResponseChild { }
                 #else
                 public class Shared { }
                 #endif
                 """);
         }
         WriteFile(snapshot, "response/MSBuild.rsp", "-p:DefineConstants=PARENT");
+        WriteFile(snapshot, "childResponse/nested/MSBuild.rsp", "-p:DefineConstants=CHILD");
         WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
         WriteFile(snapshot, "Other/Other.cs", "public class Other { }");
 
-        var contexts = await scratch.LoadAsync(["ordinary/nested/Shared.cs", "response/nested/Shared.cs", "Other/Other.cs"]);
+        var contexts = await scratch.LoadAsync([.. roots.Select(root => $"{root}/nested/Shared.cs"), "Other/Other.cs"]);
 
         foreach (var root in roots)
         {
             var owners = contexts.Where(context => context.Path == $"{root}/nested/Shared.cs").ToArray();
             Assert.Equal([$"{root}/Parent.csproj", $"{root}/nested/Child.csproj"], owners.Select(context => context.Owner.EntryPath));
-            Assert.Equal([root == "response" ? "ResponseParent" : "Shared", "Shared"], owners.Select(GetDeclaredTypeName));
+            Assert.Equal(root == "response" ? "ResponseParent" : "Shared", GetDeclaredTypeName(owners[0]));
+            Assert.Equal(root == "childResponse" ? "ResponseChild" : "Shared", GetDeclaredTypeName(owners[1]));
         }
         Assert.Equal("Other", GetDeclaredTypeName(Assert.Single(contexts, context => context.Path == "Other/Other.cs")));
-        Assert.Equal(2, scratch.Stages.Individual);
-        Assert.Equal(1, scratch.Stages.Batches);
+        // Each response owner repeats both discovery and framework evaluation after the ordering restore.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 10, Batches: 1, Individual: 4,
+            ForcedCaptures: 0, Restores: 5, ResponseFileQueries: 8), scratch.Stages);
     }
 
     [Fact]
@@ -2177,27 +2165,6 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_CountsRepeatedResponseFileQueriesAcrossOrderingRestore()
-    {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "src/nested/MSBuild.rsp", "-p:DefineConstants=FROM_RESPONSE");
-        WriteFile(snapshot, "src/nested/Shared.cs", "public class Shared { }");
-
-        var contexts = await scratch.LoadAsync(["src/nested/Shared.cs"]);
-
-        Assert.Equal(["src/Parent.csproj", "src/nested/Child.csproj"], contexts.Select(context => context.Owner.EntryPath));
-        // The child repeats discovery and framework evaluation after the ordering restore.
-        Assert.Equal(4, scratch.Stages.ResponseFileQueries);
-        Assert.Equal(2, scratch.Stages.Restores);
-        Assert.Equal(2, scratch.Stages.Individual);
-        Assert.Equal(0, scratch.Stages.Batches);
-        Assert.Equal(0, scratch.Stages.ForcedCaptures);
-    }
-
-    [Fact]
     public async Task LoadAsync_StopsBeforeCompilationWhenAnIndividualOrderingRestoreFails()
     {
         using var scratch = new ScratchDirectory();
@@ -2256,6 +2223,8 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync(["src/Late.cs"], expandOwners: ["src/nested/Child.csproj"]);
 
         Assert.Equal(["Late", "Child"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 0, Individual: 2,
+            ForcedCaptures: 0, Restores: 2), scratch.Stages);
     }
 
     [Fact]
@@ -2791,9 +2760,9 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_CompilesDeclaredStagedSourcesIndependentlyWithSharedSeedReceipt(bool responseFile)
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task LoadAsync_CompilesDeclaredStagedSourcesIndependentlyWithSharedSeedReceipt(bool responseFile, bool expandOwner)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
@@ -2843,10 +2812,18 @@ public sealed class PathPolicyCompilerContextTests
             Console.WriteLine(Path.Combine(SeedReceipt.Root, "renamed"));
             """);
 
-        var contexts = await scratch.LoadAsync([lifecycleSource, renamedProbeSource]);
+        // Exercise both inventory readers and both selection paths. Each load must bind the
+        // two staged programs independently. Only expansion should return the shared seed.
+        var contexts = expandOwner
+            ? await scratch.LoadAsync([], expandOwners: [project])
+            : await scratch.LoadAsync([lifecycleSource, renamedProbeSource]);
 
         Assert.Equal(responseFile ? 2 : 0, scratch.Stages.ResponseFileQueries);
-        Assert.Equal([lifecycleSource, renamedProbeSource], contexts.Select(context => context.Path));
+        Assert.Equal(1, scratch.Stages.Individual);
+        Assert.Equal(0, scratch.Stages.ForcedCaptures);
+        string[] selected = expandOwner ? [seedReceipt, lifecycleSource, renamedProbeSource] : [lifecycleSource, renamedProbeSource];
+        Assert.Equal(selected.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
+        Assert.All(contexts, context => Assert.Equal(expandOwner, context.ExpandedOwner));
         var lifecycleContext = Assert.Single(contexts, context => context.Path == lifecycleSource);
         var renamedProbeContext = Assert.Single(contexts, context => context.Path == renamedProbeSource);
         var lifecycleDirectory = replay + "/lifecycle-probe";
@@ -2869,17 +2846,12 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(new[] { seedReceipt, lifecycleSource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(lifecycleContext));
         Assert.Equal(new[] { seedReceipt, renamedProbeSource }.Order(StringComparer.Ordinal), AuthoredFixtureInputs(renamedProbeContext));
 
-        foreach (var context in contexts)
+        foreach (var context in new[] { lifecycleContext, renamedProbeContext })
         {
             var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(context), CancellationToken.None));
             Assert.Equal("Path.Combine", finding.Rule);
             Assert.Contains("System.IO.Path.Combine", finding.Binding, StringComparison.Ordinal);
         }
-
-        var expanded = await scratch.LoadAsync([], expandOwners: [project]);
-        Assert.Equal(new[] { seedReceipt, lifecycleSource, renamedProbeSource }.Order(StringComparer.Ordinal),
-            expanded.Select(context => context.Path));
-        Assert.All(expanded, context => Assert.True(context.ExpandedOwner));
     }
 
     [Fact]
