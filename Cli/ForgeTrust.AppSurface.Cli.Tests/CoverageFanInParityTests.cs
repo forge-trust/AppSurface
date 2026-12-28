@@ -47,13 +47,11 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
     }
 
     [Fact]
-    public async Task RepublishedPlatformInputsPassCompositionAcceptanceAndVerificationBeforeMutation()
+    public async Task RepublishedPlatformInputsAndCompositionPassAcceptanceAndVerificationBeforeMutation()
     {
-        using var fixture = await source.CreateCompositionInputsAsync();
+        using var fixture = await source.CreateComposedAsync();
         var native = fixture.Native;
         Assert.Equal(3, native.Length);
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.ComposeAsync(fixture.Compose(native))).Outcome);
         Assert.True((await CoverageFanIn.AcceptAsync(fixture.Accept(native))).Accepted);
         Assert.True((await CoverageFanIn.VerifyAsync(fixture.Verify(native))).Verified);
     }
@@ -110,8 +108,8 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
     [Fact]
     public async Task ImportAndCompositionRejectTamperedRawCollectorBytes()
     {
-        using var fixture = await Fixture.CreateAsync(source);
-        await fixture.CapturePrimaryAsync();
+        // Keep the failing import separate from the healthy inputs used for the composition fault.
+        using var fixture = await source.CreateCompositionInputsAsync();
         var supplement = fixture.Policy.Supplements[0];
         var tamperedWire = fixture.WritePortableCapture(fixture.Policy, supplement);
         File.AppendAllText(TestPathUtils.PathUnder(tamperedWire, "collector.cobertura.xml"), "<!-- tampered -->");
@@ -121,7 +119,7 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
         Assert.Equal(CoverageOperationOutcome.Rejected, imported.Outcome);
         Assert.False(Directory.Exists(importOutput));
 
-        var native = await fixture.ImportThreePlatformCapturesAsync(fixture.Policy);
+        var native = fixture.Native;
         var persistedRaw = TestPathUtils.PathUnder(native[0], "collector.cobertura.xml");
         File.AppendAllText(persistedRaw, "<!-- tampered -->");
         var compositionOutput = TestPathUtils.PathUnder(fixture.Temp.Path, "tampered-raw-composition");
@@ -272,10 +270,8 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
     [InlineData(true)]
     public async Task CompositionReplacementPreservesModifiedOrUnknownOwnedContents(bool addUnknown)
     {
-        using var fixture = await source.CreateCompositionInputsAsync();
+        using var fixture = await source.CreateComposedAsync();
         var native = fixture.Native;
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.ComposeAsync(fixture.Compose(native))).Outcome);
         if (addUnknown)
             File.WriteAllText(TestPathUtils.PathUnder(fixture.Composed, "caller-owned.txt"), "preserve these bytes");
         else
@@ -293,11 +289,9 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
     [Fact]
     public async Task ChangedCompositionIsRejectedBeforeAcceptancePublishesEitherGate()
     {
-        using var fixture = await source.CreateCompositionInputsAsync();
+        using var fixture = await source.CreateComposedAsync();
         var native = fixture.Native;
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.ComposeAsync(fixture.Compose(native))).Outcome);
-        var compositionReport = Path.Join(fixture.Composed, "coverage.cobertura.xml");
+        var compositionReport = TestPathUtils.PathUnder(fixture.Composed, "coverage.cobertura.xml");
         File.WriteAllText(compositionReport,
             File.ReadAllText(compositionReport).Replace("hits=\"1\"", "hits=\"0\"", StringComparison.Ordinal));
 
@@ -328,6 +322,7 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
             Dictionary<string, byte[]>[] Native);
 
         private Task<Captures>? _captures;
+        private Task<Dictionary<string, byte[]>>? _composition;
 
         private async Task<Captures> CaptureAsync()
         {
@@ -352,6 +347,26 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
                 for (var i = 0; i < captures.Native.Length; i++)
                     await row.PublishGenerationAsync(row.Policy, native[i], "capture", captures.Native[i], replace: false, imported: true);
             });
+        }
+
+        /// <summary>Publishes the verified composition and its exact inputs into a new, private store.</summary>
+        /// <remarks>The receipt binds the policy and input manifest hashes. Reuse it only with these
+        /// unchanged payloads. Each case gets fresh generation markers and store registrations.</remarks>
+        internal async Task<Fixture> CreateComposedAsync()
+        {
+            var payloads = await (_composition ??= ComposeAsync());
+            return await CoverageFanInFixture.PrepareAsync(await CreateCompositionInputsAsync(),
+                row => row.PublishGenerationAsync(row.Policy, row.Composed, "composition", payloads,
+                    replace: false, imported: true));
+        }
+
+        private async Task<Dictionary<string, byte[]>> ComposeAsync()
+        {
+            using var fixture = await CreateCompositionInputsAsync();
+            var result = await CoverageFanIn.ComposeAsync(fixture.Compose(fixture.Native));
+            Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
+            Assert.True(result.Effects.Imported);
+            return CoverageFanInFixture.ReadPayloads(fixture.Composed);
         }
     }
 

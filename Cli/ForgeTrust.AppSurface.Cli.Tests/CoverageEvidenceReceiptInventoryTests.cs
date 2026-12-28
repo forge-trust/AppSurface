@@ -189,7 +189,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
                 ? CoverageEvidenceInventory.MaximumBytes + 1 : 0, failedGate), TimeProvider.System),
             maximumHistoryFiles: historyFileLimit ?? CoverageArtifactLimits.MaximumFiles));
         using var errors = new StringWriter();
-        var result = await repository.RunAsync(producer, plan, runRoot, storeRoot, errors);
+        var result = await repository.RunAsync(producer, plan, runRoot, storeRoot, errors, expectReload: hasInputs && cooperative);
 
         var producerResult = Assert.Single(result.Manifest.ProducerResults);
         Assert.Equal(failedGate || promotionConflict ? EvidenceProducerOutcome.Failed : EvidenceProducerOutcome.Passed,
@@ -297,7 +297,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
         var producer = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(
             new CoverageRunWorkflow(new Runner(solutionProjectPath: ProjectPath), new Generator(), TimeProvider.System)));
         var result = await repository.RunAsync(producer, plan, runRoot,
-            TestPathUtils.PathUnder(directory.Path, "receipt-store"), TextWriter.Null);
+            TestPathUtils.PathUnder(directory.Path, "receipt-store"), TextWriter.Null, expectReload: false);
 
         Assert.Equal(2, result.Manifest.ProducerResults.Count);
         Assert.All(result.Manifest.ProducerResults, item => Assert.Equal(EvidenceProducerOutcome.Passed, item.Outcome));
@@ -624,8 +624,11 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
     /// worktree, so run it in the nonparallel process-state collection. All report and receipt stores stay per case.</remarks>
     public sealed class FallbackRepository : IDisposable
     {
+        private const string Solution = $"<Solution><Project Path=\"{ProjectPath}\" /></Solution>";
+        private const string Project = "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
         private readonly Lazy<Task<EvidencePlan>> _plan;
         private EvidenceTestRepository? _repository;
+        private FixtureQueries? _queries;
 
         /// <summary>Defers Git and SDK setup for tests that only examine inventory data.</summary>
         public FallbackRepository()
@@ -640,9 +643,8 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
         {
             _repository = await EvidenceTestRepository.CreateAsync();
             TestSdkSelection.CopyTo(_repository.Root);
-            await _repository.WriteAsync(SolutionPath, $"<Solution><Project Path=\"{ProjectPath}\" /></Solution>");
-            await _repository.WriteAsync(ProjectPath,
-                "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+            await _repository.WriteAsync(SolutionPath, Solution);
+            await _repository.WriteAsync(ProjectPath, Project);
             await _repository.WriteAsync(InputPath, "internal class Input { }");
             await _repository.CommitAsync();
             Assert.True(File.Exists(TestPathUtils.PathUnder(_repository.Root, SolutionPath)));
@@ -656,22 +658,71 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
         }
 
         /// <summary>Runs the real resolver against the small checkout with the caller's private output paths.</summary>
+        /// <remarks>Only eligible cases should request both queries. Count live SDK launches across all cases,
+        /// and check the requests separately for each run so an earlier success cannot hide a missed probe.</remarks>
         internal async Task<EvidenceReuseRunResult> RunAsync(CoverageEvidenceProducer producer, EvidencePlan plan,
-            string runRoot, string storeRoot, TextWriter errors)
+            string runRoot, string storeRoot, TextWriter errors, bool expectReload)
         {
             var root = _repository?.Root ?? throw new InvalidOperationException("Prepare the starter plan before running coverage.");
+            var queries = _queries ??= new FixtureQueries(root);
+            queries.Requested.Clear();
             var original = Directory.GetCurrentDirectory();
             try
             {
                 Directory.SetCurrentDirectory(root);
-                return await new EvidenceReuseExecutionResolver(producer).RunAsync(plan, null,
+                var result = await new EvidenceReuseExecutionResolver(producer, reloadRunnerForTests: queries).RunAsync(plan, null,
                     TestPathUtils.PathUnder(root, SolutionPath), runRoot, verifyReuse: false, observationOnly: false,
                     storeRoot: storeRoot, waitTimeout: TimeSpan.FromSeconds(1), output: TextWriter.Null,
                     error: errors, cancellationToken: CancellationToken.None);
+                if (expectReload)
+                {
+                    Assert.Equal(["msbuild", "sln"], queries.Requested.Order(StringComparer.Ordinal));
+                    Assert.Equal(["sln", "msbuild"], queries.Launched);
+                }
+                else
+                    Assert.Empty(queries.Requested);
+                return result;
             }
             finally
             {
                 Directory.SetCurrentDirectory(original);
+            }
+        }
+
+        // The project has no SDK imports, conditional properties or settings. The serial promotion
+        // cases vary the private store and report contents only. Never reuse a producer identity.
+        private sealed class FixtureQueries(string root) : ICoverageRunProcessRunner
+        {
+            private readonly Dictionary<string, (string[] Arguments, CoverageRunProcessResult Result)> _results = new();
+            private readonly string _pin = File.ReadAllText(TestPathUtils.PathUnder(root, "global.json"));
+
+            internal HashSet<string> Requested { get; } = new(StringComparer.Ordinal);
+            internal List<string> Launched { get; } = [];
+
+            public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
+            {
+                var operation = request.Arguments[0];
+                Requested.Add(operation);
+                if (_results.TryGetValue(operation, out var prior))
+                {
+                    request.Lease.Complete();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Assert.Equal(root, request.WorkingDirectory);
+                    Assert.Equal(prior.Arguments, request.Arguments);
+                    Assert.Equal(_pin, File.ReadAllText(TestPathUtils.PathUnder(root, "global.json")));
+                    Assert.Equal(Solution, File.ReadAllText(TestPathUtils.PathUnder(root, SolutionPath)));
+                    Assert.Equal(Project, File.ReadAllText(TestPathUtils.PathUnder(root, ProjectPath)));
+                    return prior.Result;
+                }
+
+                Launched.Add(operation);
+                var result = await new CliWrapCoverageRunProcessRunner().RunAsync(request, cancellationToken);
+                Assert.Equal(root, request.WorkingDirectory);
+                Assert.Contains(operation, new[] { "sln", "msbuild" });
+                Assert.True(result.ExitCode == 0 && !result.OutputTruncated, result.Output);
+                Assert.NotNull(result.StandardOutput);
+                _results.Add(operation, (request.Arguments.ToArray(), result));
+                return result;
             }
         }
 

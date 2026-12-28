@@ -1882,32 +1882,41 @@ public sealed class PathPolicyCompilerContextTests
             ForcedCaptures: 0, Restores: orderingRestore ? 1 : 0), scratch.Stages);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_CapturesParentBeforeNestedBuildOutputsEnterItsCompileGlob(bool individualParent)
+    [Fact]
+    public async Task LoadAsync_CapturesParentBeforeNestedBuildOutputsEnterItsCompileGlob()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        const string parent = "src/Parent.csproj";
-        const string child = "src/nested/Child.csproj";
-        const string source = "src/nested/Shared.cs";
-        WriteFile(snapshot, parent, MinimalSdkProject);
-        WriteFile(snapshot, child, MinimalSdkProject);
-        WriteFile(snapshot, source, "public class Shared { }");
+        // Each parent must be captured before its own child's generated attributes exist.
+        // Only one parent opts out of traversal via its project-local response file.
+        string[] roots = ["ordinary", "response"];
+        foreach (var root in roots)
+        {
+            WriteFile(snapshot, $"{root}/Parent.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{root}/nested/Child.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"{root}/nested/Shared.cs", """
+                #if PARENT
+                public class ResponseParent { }
+                #else
+                public class Shared { }
+                #endif
+                """);
+        }
+        WriteFile(snapshot, "response/MSBuild.rsp", "-p:DefineConstants=PARENT");
         WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
         WriteFile(snapshot, "Other/Other.cs", "public class Other { }");
-        // Force the parent down the individual path while the child and Other can still batch.
-        if (individualParent)
-            WriteFile(snapshot, "src/MSBuild.rsp", "-p:DefineConstants=PARENT");
 
-        var contexts = await scratch.LoadAsync([source, "Other/Other.cs"]);
+        var contexts = await scratch.LoadAsync(["ordinary/nested/Shared.cs", "response/nested/Shared.cs", "Other/Other.cs"]);
 
-        Assert.Equal([parent, child], contexts.Where(context => context.Path == source)
-            .Select(context => context.Owner.EntryPath));
-        var stages = scratch.Stages;
-        Assert.Equal(1, stages.Individual);
-        Assert.Equal(1, stages.Batches);
+        foreach (var root in roots)
+        {
+            var owners = contexts.Where(context => context.Path == $"{root}/nested/Shared.cs").ToArray();
+            Assert.Equal([$"{root}/Parent.csproj", $"{root}/nested/Child.csproj"], owners.Select(context => context.Owner.EntryPath));
+            Assert.Equal([root == "response" ? "ResponseParent" : "Shared", "Shared"], owners.Select(GetDeclaredTypeName));
+        }
+        Assert.Equal("Other", GetDeclaredTypeName(Assert.Single(contexts, context => context.Path == "Other/Other.cs")));
+        Assert.Equal(2, scratch.Stages.Individual);
+        Assert.Equal(1, scratch.Stages.Batches);
     }
 
     [Fact]

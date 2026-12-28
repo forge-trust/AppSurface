@@ -14,9 +14,13 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 /// It does not replace the coverage engine's process runner or add a user-facing executable override.</param>
 /// <param name="sdkTimeProvider">Clock for the 30-second SDK probe deadline only. Defaults to system time.
 /// Tests may advance this clock once the real query process signals readiness.</param>
+/// <param name="reloadRunnerForTests">Optional test runner for the solution listing and MSBuild property queries
+/// of an immutable fixture. Production callers always use a fresh SDK query at each identity check. This does
+/// not replace version probes, Git inventory, settings reads or coverage execution.</param>
 /// <exception cref="ArgumentException">The supplied test executable path is not fully qualified.</exception>
 internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer coverageProducer,
-    string? sdkExecutableForTests = null, TimeProvider? sdkTimeProvider = null)
+    string? sdkExecutableForTests = null, TimeProvider? sdkTimeProvider = null,
+    ICoverageRunProcessRunner? reloadRunnerForTests = null)
 {
     /// <summary>Maximum elapsed time for a single SDK identity query, including draining both output pipes.</summary>
     internal static readonly TimeSpan SdkQueryTimeout = TimeSpan.FromSeconds(30);
@@ -179,7 +183,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             }
             var sdkVersion = RequiresCoverageIdentity(producer) ? initialSdkVersion : null;
             var adapter = new CoverageProducerAdapter(producer.Id, coverageProducer, fullSolutionPath, runOutput,
-                sdkVersion, ReadDotnetSdkVersionAsync, repositoryRoot);
+                sdkVersion, ReadDotnetSdkVersionAsync, repositoryRoot, reloadRunnerForTests);
             var isCoverageProducer = producer.IsCoverageProducer();
             var implementationIdentity = isCoverageProducer
                 ? CoverageImplementationIdentity
@@ -418,7 +422,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
     private sealed class CoverageProducerAdapter(
         string id, CoverageEvidenceProducer producer, string? solutionPath, ProducerRunOutput? runOutput,
         string? initialSdkVersion, Func<string?, CancellationToken, Task<string>> querySdkAsync,
-        string repositoryRoot) : IEvidenceProducer, IEvidenceProducerKeyMaterial, IEvidenceProducerReceiptEligibility
+        string repositoryRoot, ICoverageRunProcessRunner? reloadRunner) : IEvidenceProducer, IEvidenceProducerKeyMaterial, IEvidenceProducerReceiptEligibility
     {
         private string? _receiptIneligibilityReason;
         private CoverageReloadIdentity? _reload;
@@ -482,7 +486,7 @@ internal sealed class EvidenceReuseExecutionResolver(CoverageEvidenceProducer co
             if (string.Equals(initialSdkVersion, "unavailable", StringComparison.Ordinal)
                 || string.Equals(currentSdkVersion, "unavailable", StringComparison.Ordinal))
                 throw new InvalidOperationException("reuse.sdk_unavailable");
-            _reload = await CoverageReloadProbe.CaptureAsync(context.Producer, repositoryRoot, solutionPath, cancellationToken)
+            _reload = await CoverageReloadProbe.CaptureAsync(context.Producer, repositoryRoot, solutionPath, cancellationToken, reloadRunner)
                 .ConfigureAwait(false);
             ReloadUnavailable = _reload is null;
             if (_reload is null) throw new InvalidOperationException("reuse.reload_unavailable");

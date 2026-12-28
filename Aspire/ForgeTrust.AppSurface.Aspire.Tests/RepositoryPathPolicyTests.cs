@@ -244,24 +244,30 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
+    public async Task Operation_AcceptsSafeBindingsAndShiftedLegacyPathsAcrossGitSnapshots()
     {
-        await using var repository = await PathPolicyRepository.CreateWithLinkedAndNestedOwnersAsync();
+        await using var repository = await PathPolicyRepository.CreateWithLinkedSourceAsync(nestedOwner: false);
 
         await repository.CreateBranchAsync("safe-path-policy", SafeCandidateFiles());
-        // Keep both entry points under real process coverage for exit codes and streamed diagnostics.
         var safe = await repository.RunExecutableAsync(repository.OperationArguments("--base", "main"));
 
         AssertExitCode(safe, 0);
+        Assert.Contains("head Release: evaluating 2 projects", safe.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("base Release: evaluating 2 projects", safe.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("head Release: evaluating 0 file-based entries", safe.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("base Release: evaluating 0 file-based entries", safe.StandardOutput, StringComparison.Ordinal);
+    }
 
+    [Fact]
+    public async Task Operation_UsesGitSnapshotsAndBoundPathSemanticsAcrossSourceKinds()
+    {
+        await using var repository = await PathPolicyRepository.CreateWithLinkedSourceAsync(nestedOwner: true);
         await repository.CreateBranchAsync("changed-path-policy", ViolatingCandidateFiles());
         var violation = await repository.RunPullRequestAsync(asProcess: true);
 
         AssertExitCode(violation, 1);
-        // A file-based program requires separate SDK evaluation even when no edit selects it.
-        // Only the violating head needs that program. Edited programs have their own snapshot tests.
-        Assert.Contains("head Release: evaluating 0 file-based entries", safe.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("base Release: evaluating 0 file-based entries", safe.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("head Release: evaluating 3 projects", violation.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("base Release: evaluating 3 projects", violation.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("head Release: evaluating 1 file-based entries", violation.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("base Release: evaluating 0 file-based entries", violation.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("src/ChangedProductionPaths.cs", violation.Output, StringComparison.Ordinal);
@@ -289,7 +295,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("Filesystem path argument at line 10.", violation.Output, StringComparison.Ordinal);
         Assert.Contains("shared/LinkedPaths.cs:13:", violation.Output, StringComparison.Ordinal);
         Assert.Contains("src/nested/NestedPaths.cs", violation.Output, StringComparison.Ordinal);
-        Assert.Contains("src/nested/NestedPaths.cs:8:", violation.Output, StringComparison.Ordinal);
+        var nested = Assert.Single(violation.StandardError.Split('\n'),
+            line => line.StartsWith("Path policy: src/nested/NestedPaths.cs:8:", StringComparison.Ordinal));
+        Assert.Contains("src/ForgeTrust.Production.csproj|net10.0|Release", nested, StringComparison.Ordinal);
+        Assert.Contains("src/nested/ForgeTrust.Nested.csproj|net10.0|Release", nested, StringComparison.Ordinal);
         Assert.Contains("scripts/FileBased.cs", violation.Output, StringComparison.Ordinal);
         Assert.Contains("scripts/FileBased.cs:6:", violation.Output, StringComparison.Ordinal);
         Assert.Contains("Filesystem path argument at line 7.", violation.Output, StringComparison.Ordinal);
@@ -1559,44 +1568,79 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
     }
 
-    private const string ResponseSymbol = "PATH_POLICY_RESPONSE_FILE";
-    private const string EnabledResponse = "-p:DefineConstants=" + ResponseSymbol;
-    private const string DisabledResponse = "-p:DefineConstants=BASELINE_FLAG";
-
-    /// <summary>The Git operation applied to the last file in a response-file chain.</summary>
-    public enum ResponseFileEdit
+    [Fact]
+    public async Task Operation_ReportsExistingPathCombineWhenOnlyResponseFileChanges()
     {
-        /// <summary>Add or replace the file with a response that defines the test symbol.</summary>
-        Write,
-        /// <summary>Remove the tracked response file.</summary>
-        Delete,
-        /// <summary>Move the tracked response file out of automatic discovery.</summary>
-        Rename,
+        // Sibling scopes cannot select one another. Each linked source lives outside every
+        // changed directory, so a missed deletion, rename or addition loses its own diagnostic.
+        string[] owners = ["Added", "Modified", "Deleted", "Renamed", "Project"];
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Modified/Directory.Build.rsp"] = "-p:DefineConstants=BASELINE_FLAG",
+            ["Deleted/Directory.Build.rsp"] = "-p:DefineConstants=Deleted",
+            ["Renamed/Directory.Build.rsp"] = "-p:DefineConstants=Renamed",
+        };
+        foreach (var owner in owners)
+            AddResponseOwner(files, owner, owner is "Deleted" or "Renamed" ? "!" + owner : owner);
+
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.CreateBranchAsync("direct-response-changes", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["Added/Directory.Build.rsp"] = "-p:DefineConstants=Added",
+            ["Modified/Directory.Build.rsp"] = "-p:DefineConstants=Modified",
+            ["Renamed/Directory.Build.rsp.disabled"] = files["Renamed/Directory.Build.rsp"],
+            ["Project/nested/MSBuild.rsp"] = "-p:DefineConstants=Project",
+        }, removed: ["Deleted/Directory.Build.rsp", "Renamed/Directory.Build.rsp"]);
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertExitCode(result, 1);
+        var diagnostics = result.StandardError.Split('\n')
+            .Where(line => line.StartsWith("Path policy: ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(owners.Length, diagnostics.Length);
+        foreach (var owner in owners)
+            AssertResponseDiagnostic(owner, Assert.Single(diagnostics,
+                line => line.StartsWith($"Path policy: shared/{owner}.cs:", StringComparison.Ordinal)));
+
+        // The two additions can batch in the base, the deletion and rename in the head.
+        foreach (var snapshot in new[] { "base", "head" })
+            Assert.Contains($"{snapshot} Release: scheduling 5 project contexts: 0 ordered individually, 1 batches",
+                result.StandardOutput, StringComparison.Ordinal);
     }
 
-    /// <summary>Each row specifies the edit, original contents (null for an absent file) and paths from entry to edited file.</summary>
-    public static TheoryData<ResponseFileEdit, string?, string[]> ResponseFileChanges => new()
-    {
-        { ResponseFileEdit.Write, null, ["owner/Directory.Build.rsp"] },
-        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp"] },
-        { ResponseFileEdit.Delete, EnabledResponse, ["owner/Directory.Build.rsp"] },
-        { ResponseFileEdit.Rename, EnabledResponse, ["owner/Directory.Build.rsp"] },
-        { ResponseFileEdit.Write, null, ["owner/nested/MSBuild.rsp"] },
-        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp", "settings.rsp"] },
-        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp", "settings.args"] },
-        { ResponseFileEdit.Write, DisabledResponse, ["owner/Directory.Build.rsp", "settings.rsp", "settings"] },
-    };
-
     [Theory]
-    [MemberData(nameof(ResponseFileChanges))]
-    public async Task Operation_ReportsExistingPathCombineWhenOnlyResponseFileChanges(
-        ResponseFileEdit edit, string? initialContents, string[] chain)
+    [InlineData("settings.rsp")]
+    [InlineData("settings.args")]
+    [InlineData("settings", "settings.rsp")]
+    public async Task Operation_ReportsExistingPathCombineWhenOnlyIndirectResponseInputChanges(
+        string input, string? intermediate = null)
     {
-        const string sourcePath = "shared/ResponseFilePaths.cs";
-        const string ownerPath = "owner/nested/ResponseFileOwner.csproj";
-        var responseFile = chain[^1];
-        var condition = initialContents == EnabledResponse ? "!" + ResponseSymbol : ResponseSymbol;
-        var source = $$"""
+        // Keep one edit per comparison. Any edit can trigger every automatic file containing an include.
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["owner/Directory.Build.rsp"] = "@" + (intermediate ?? input),
+            [input] = "-p:DefineConstants=BASELINE_FLAG",
+        };
+        if (intermediate is not null)
+            files[intermediate] = "@" + input;
+        AddResponseOwner(files, "owner", "ENABLED");
+
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.CreateBranchAsync("indirect-response-change", new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [input] = "-p:DefineConstants=ENABLED",
+        });
+
+        var result = await repository.RunPullRequestAsync();
+
+        AssertResponseDiagnostic("owner", AssertSinglePathPolicyDiagnostic(result));
+    }
+
+    private static void AddResponseOwner(Dictionary<string, string> files, string owner, string condition)
+    {
+        files[$"{owner}/nested/ResponseFileOwner.csproj"] = PathPolicyRepository.ClassLibraryProject(
+            linkedSources: [$"../../shared/{owner}.cs"]);
+        files[$"shared/{owner}.cs"] = $$"""
             using System.IO;
 
             internal static class ResponseFilePaths
@@ -1606,48 +1650,13 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             #endif
             }
             """;
-        const string project = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><Compile Include="../../shared/ResponseFilePaths.cs" Link="ResponseFilePaths.cs" /></ItemGroup>
-            </Project>
-            """;
-        var baseFiles = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [sourcePath] = source,
-            [ownerPath] = project,
-        };
-        for (var i = 1; i < chain.Length; i++)
-            baseFiles[chain[i - 1]] = "@" + chain[i];
-        if (initialContents is not null)
-            baseFiles[responseFile] = initialContents;
+    }
 
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(baseFiles);
-        const string branch = "response-file-change";
-        switch (edit)
-        {
-            case ResponseFileEdit.Write:
-                await repository.CreateBranchAsync(branch, new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    [responseFile] = EnabledResponse,
-                });
-                break;
-            case ResponseFileEdit.Delete:
-                await repository.DeleteFileBranchAsync(branch, responseFile);
-                break;
-            case ResponseFileEdit.Rename:
-                await repository.RenameFileBranchAsync(branch, responseFile, responseFile + ".disabled");
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(edit));
-        }
-
-        var result = await repository.RunPullRequestAsync();
-
-        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
-        Assert.Contains($"{sourcePath}:6:", diagnostic, StringComparison.Ordinal);
+    private static void AssertResponseDiagnostic(string owner, string diagnostic)
+    {
+        Assert.Contains($"shared/{owner}.cs:6:", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
-        Assert.Contains($"Owner: {ownerPath}|", diagnostic, StringComparison.Ordinal);
+        Assert.Contains($"Owner: {owner}/nested/ResponseFileOwner.csproj|", diagnostic, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -2675,30 +2684,35 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         }
 
         /// <summary>
-        /// Links the same source into both production owners. The violating branch adds the file-based program.
+        /// Links the alias consumer into the production project. Only the multi-owner diagnostics
+        /// need a nested project and its ordering restores in both snapshots.
         /// </summary>
-        internal static Task<PathPolicyRepository> CreateWithLinkedAndNestedOwnersAsync()
+        /// <param name="nestedOwner">Also compile the linked and nested sources under a second owner.</param>
+        internal static Task<PathPolicyRepository> CreateWithLinkedSourceAsync(bool nestedOwner)
         {
             var files = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["src/ForgeTrust.Production.csproj"] = ClassLibraryProject(linkedSources: ["../shared/LinkedPaths.cs"]),
-                ["src/nested/ForgeTrust.Nested.csproj"] = ClassLibraryProject(
-                    linkedSources: ["../../shared/LinkedPaths.cs", "../GlobalUsings.cs", "../ShadowedPath.cs"]),
                 ["tests/ForgeTrust.Tests.csproj"] = ClassLibraryProject(isTestProject: true),
                 ["src/ExistingPaths.cs"] = LegacyProductionSource,
                 ["src/GlobalUsings.cs"] = GlobalUsingsSource,
                 ["src/ShadowedPath.cs"] = ShadowedPathSource,
                 ["tests/ExistingTestPaths.cs"] = LegacyTestSource,
                 ["shared/LinkedPaths.cs"] = LegacyLinkedSource,
-                ["src/nested/NestedPaths.cs"] = """
+            };
+            if (nestedOwner)
+            {
+                files["src/nested/ForgeTrust.Nested.csproj"] = ClassLibraryProject(
+                    linkedSources: ["../../shared/LinkedPaths.cs", "../GlobalUsings.cs", "../ShadowedPath.cs"]);
+                files["src/nested/NestedPaths.cs"] = """
                     namespace Fixture.Nested;
 
                     public static class NestedPaths
                     {
                         public static string Existing(string root) => root;
                     }
-                    """,
-            };
+                    """;
+            }
             return CreateFromFilesAsync(files);
         }
 
@@ -2730,10 +2744,14 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         /// <summary>
         /// Commits the supplied edits on a branch from the fixture baseline. Files use UTF-8 unless
         /// their repository-relative path matches <paramref name="utf16Path"/>, which selects UTF-16 with a BOM.
+        /// Supply tracked paths in <paramref name="removed"/> for mixed edits. Git detects renames by content.
         /// </summary>
-        internal async Task CreateBranchAsync(string branch, IReadOnlyDictionary<string, string> files, string? utf16Path = null)
+        internal async Task CreateBranchAsync(string branch, IReadOnlyDictionary<string, string> files,
+            string? utf16Path = null, IReadOnlyCollection<string>? removed = null)
         {
             await GitAsync("checkout", "--quiet", "-B", branch, "main");
+            if (removed is { Count: > 0 })
+                await GitAsync(["rm", "--", .. removed]);
             foreach (var (relativePath, content) in files)
                 await WriteAsync(relativePath, content, relativePath == utf16Path ? Encoding.Unicode : null);
             // Every branch starts at main. Only additions require a separate staging process.

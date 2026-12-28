@@ -130,10 +130,27 @@ Cases using the same strict v3 source diff copy the expected patch bytes. Accept
 the live repository. For a new edit, copy the baseline for the selected Git object format and
 read a fresh source identity after committing.
 The [platform parity tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInParityTests.cs)
-capture the primary and import all three supplements once for composition fault cases. Reuse the
-policy and payload bytes only. Publish them in a fresh store with new generation markers and the
-original import status. Verify the healthy composition before relying on rejection cases. Tests of
-capture and import still use fresh runs.
+capture the primary and import all three supplements once for composition fault cases. Compose
+once for cases that need a valid report to modify. The receipt binds the policy and input manifest
+hashes, so publish those exact payloads in a fresh store with new generation markers and the
+original import status. Check that the republished composition passes acceptance and verification.
+For raw collector tampering, reject a fresh damaged import first, then corrupt only the case's
+private copy of a valid import before composition.
+
+The [native collection tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeCollectionTests.cs)
+use one primary capture with two producers on the same platform. One declares its projects and
+one inherits the primary list. Check both inventories, imported bytes and replacement generations
+before accepting the combined result. Corrupt and restore each producer separately so verification
+must detect either change. To test the 10,000-entry discovery limit, move one directory from a
+single invocation to a second project and give it its own report. Both scans must fail for the
+cumulative entry count.
+
+The [receipt fallback tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageEvidenceReceiptInventoryTests.cs)
+share the two successful SDK queries for one fixed solution and an import-free project. Check
+the checkout, SDK pin, file contents and query arguments before replaying the listing and properties.
+Each eligible case must still ask for both queries. Run the SDK version, Git and receipt checks
+again for each eligible case. Use live queries whenever project evaluation or SDK selection can change.
+
 The [screenshot baseline tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
 share two read-only replacement histories, one with a measured source edit and one without.
 An independent Git process computes the expected patch hash once per history with a 30-second
@@ -205,6 +222,8 @@ For reference overrides, give each caller a unique symbol in the shared library.
 call binds to the framework in Release so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
 projects. Give the two response files distinct symbols and check that neither reaches the batch.
+For nested builds, use independent parent globs so the children can share a batch. Check which
+parent sees the symbol and verify that neither child inherits it.
 When several owners corrupt their compiler output, check each actual capture separately.
 The public load stops on the first invalid owner, which can hide later failures.
 For changes to the compiler input list, batch a directly selected project with an initially empty
@@ -212,6 +231,13 @@ owner. Check that only files in the captured compiler arguments reach each owner
 late additions with uppercase extensions. Keep separate Git snapshots for tests that depend on
 which input changed. Direct and transitive callers can share an inventory when each parent
 has its own compile glob and the test checks the correct parent type for each caller.
+
+For [repository scans](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs),
+direct response-file edits can share a Git comparison when their directory scopes are disjoint.
+Link each source from outside the edited directories and assert its own symbol, line and owner.
+Keep indirect includes in separate comparisons. Any edit can trigger all automatic files that
+contain an include. Give the safe alias comparison just the production and test projects. Keep
+the nested owner on both sides of the comparison that verifies multi-owner findings.
 
 Run repository comparisons through the validator entry point with a fresh console per invocation.
 Each comparison still creates real Git snapshots and starts its own SDK processes. Keep executable
