@@ -21,11 +21,10 @@ public sealed class CoverageFanInNativeWorkflowTests(
     [InlineData("hidden-edit-in-submodule")]
     [InlineData("hidden-edit-in-inactive-submodule")]
     [InlineData("replaced-submodule-tree")]
-    [InlineData("clean-inactive-submodule")]
     public async Task CollectChecksSourceEvenWhenGitHidesChanges(string setting)
     {
-        using var fixture = await Fixture.CreateAsync(template, restore: setting == "clean-inactive-submodule");
-        if (setting is "ignored-submodule" or "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule" or "clean-inactive-submodule" or "replaced-submodule-tree")
+        using var fixture = await Fixture.CreateAsync(template, restore: false);
+        if (setting is "ignored-submodule" or "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule" or "replaced-submodule-tree")
             await fixture.PrepareSubmoduleAsync(dependency, setting);
         else
             await fixture.HideTrackedEditAsync(setting);
@@ -35,13 +34,6 @@ public sealed class CoverageFanInNativeWorkflowTests(
         var result = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
             policy, fixture.Repository, fixture.PrimaryCapture, fixture.PrimaryCollection, "primary", 180,
             NoRestore: true), progress: progress);
-
-        if (setting == "clean-inactive-submodule")
-        {
-            Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
-            Assert.Equal(CoverageObservation.CollectedExecution, result.Observation);
-            return;
-        }
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.Equal("ASCOV302", Assert.Single(result.Diagnostics).Code);
@@ -147,12 +139,28 @@ public sealed class CoverageFanInNativeWorkflowTests(
     }
 
     [Fact]
-    public async Task CollectDoesNotCertifyOldBinariesForTheCurrentCommit()
+    public async Task CollectAcceptsCleanInactiveSubmoduleAndRejectsStaleConsumerBinariesAfterEdit()
     {
-        using var fixture = await Fixture.CreateAsync(template, restore: false);
-        await fixture.BuildAsync();
+        using var fixture = await Fixture.CreateAsync(template);
+        await fixture.PrepareSubmoduleAsync(dependency, "clean-inactive-submodule");
+        var healthyPolicy = await fixture.PolicyAsync();
+        using var primaryProgress = new StringWriter();
+        var primary = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
+            healthyPolicy, fixture.Repository, fixture.PrimaryCapture, fixture.PrimaryCollection, "primary", 180,
+            NoRestore: true), progress: primaryProgress);
+        Assert.True(primary.Outcome == CoverageOperationOutcome.Succeeded,
+            JsonSerializer.Serialize(primary) + Environment.NewLine + primaryProgress);
+        Assert.Equal(CoverageObservation.CollectedExecution, primary.Observation);
+        Assert.True(primary.Effects.GenerationCommitted);
+
+        // The primary just built and ran this assembly. Leave it in place across the source edit.
+        var assembly = TestPathUtils.PathUnder(fixture.Repository, "Consumer.Alpha.Tests", "bin", "Release",
+            "net10.0", "Consumer.Alpha.Tests.dll");
+        var healthyBytes = await File.ReadAllBytesAsync(assembly);
+        Assert.NotEmpty(healthyBytes);
         await fixture.AddFailingNativeTestAsync();
         var policy = await fixture.PolicyAsync(useAllNative: true);
+        Assert.NotEqual(healthyPolicy.Source.Commit, policy.Source.Commit);
         var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.NativeCapture,
             fixture.NativeCollection, "native", 180, SolutionPath: fixture.Solution, NoRestore: true, NoBuild: true);
 
@@ -163,6 +171,7 @@ public sealed class CoverageFanInNativeWorkflowTests(
         Assert.Null(skippedBuild.Observation);
         Assert.False(Directory.Exists(fixture.NativeCollection));
         Assert.False(Directory.Exists(fixture.NativeCapture));
+        Assert.Equal(healthyBytes, await File.ReadAllBytesAsync(assembly));
 
         // The forced rebuild is the failed-project collection. Check the failure and its
         // publication boundary on the same invocation that had stale binaries available.
@@ -178,6 +187,7 @@ public sealed class CoverageFanInNativeWorkflowTests(
         Assert.DoesNotContain(fixture.Repository, progress.ToString(), StringComparison.Ordinal);
         Assert.False(Directory.Exists(fixture.NativeCapture));
         Assert.True(Directory.Exists(fixture.NativeCollection));
+        Assert.NotEqual(healthyBytes, await File.ReadAllBytesAsync(assembly));
         var path = TestPathUtils.PathUnder(fixture.NativeCollection, "timings.json");
         using var timings = JsonDocument.Parse(await File.ReadAllBytesAsync(path));
         Assert.Contains(timings.RootElement.GetProperty("projects").EnumerateArray(),
@@ -552,15 +562,11 @@ public sealed class CoverageFanInNativeWorkflowTests(
             Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
         }
 
-        /// <summary>Restores and builds the healthy revision once before introducing a failing test.</summary>
-        internal Task<string> BuildAsync() =>
-            Command(Repository, "dotnet", "build", "Consumer.slnx", "--configuration", "Release", "-p:RestoreIgnoreFailedSources=true");
-
         internal async Task AddFailingNativeTestAsync()
         {
-            await File.WriteAllTextAsync(Path.Join(Repository, "Consumer.Alpha.Tests", "RequiredFailureTests.cs"),
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(Repository, "Consumer.Alpha.Tests", "RequiredFailureTests.cs"),
                 "namespace Consumer.Alpha.Tests; public sealed class RequiredFailureTests { [Xunit.Fact] public void RequiredExecutionFails() => Xunit.Assert.Equal(1, 2); }");
-            await Command(Repository, "git", "add", ".");
+            await Command(Repository, "git", "add", "--", "Consumer.Alpha.Tests/RequiredFailureTests.cs");
             await CommitAsync("add required failing producer test");
         }
 

@@ -3,13 +3,13 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
-/// <summary>Runs each buffered text query once for a single, immutable visual baseline checkout.</summary>
+/// <summary>Runs each buffered text query once for a single, immutable v3 fan-in checkout.</summary>
 /// <remarks>
 /// Use only for serial fixture setup or the common Git inputs to a fault injection. Create a new
 /// instance after any checkout, toolchain or environment change. Keep injected faults outside this
 /// runner and run public acceptance and verification against live Git and SDK processes.
 /// </remarks>
-internal sealed class VisualBaselineQueries : ICoverageRunProcessRunner
+internal sealed class CoverageFanInFixtureQueries : ICoverageRunProcessRunner
 {
     private static readonly string[] GitPrefix = CoverageFanInDiffContext.GitArgumentPrefix();
     private readonly CliWrapCoverageRunProcessRunner _process = new();
@@ -17,6 +17,40 @@ internal sealed class VisualBaselineQueries : ICoverageRunProcessRunner
 
     /// <summary>Number of real processes started, including any unsuccessful queries.</summary>
     internal int Launches { get; private set; }
+
+    /// <summary>Captures real producer files and composes them for a v3 rejection test.</summary>
+    /// <param name="primary">Fresh primary capture outside the immutable source tree.</param>
+    /// <param name="composition">Fresh output directory for the composed inputs.</param>
+    /// <param name="native">Optional synthetic native capture for the same policy and checkout.</param>
+    /// <remarks>Limit query reuse to this setup. The public operation under test gets no cached answers.</remarks>
+    internal static async Task PrepareRejectionAsync(CoverageFanInEngineRequest primary, string composition,
+        CoverageFanInEngineRequest? native = null)
+    {
+        Assert.Equal(3, primary.Expected.ContractVersion);
+        var queries = new CoverageFanInFixtureQueries();
+        var writers = CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null);
+        await PublishAsync("capture", primary);
+        if (native is not null)
+        {
+            Assert.Equal(primary.RepositoryRoot, native.RepositoryRoot);
+            Assert.Equal(primary.Expected.Digest, native.Expected.Digest);
+            await PublishAsync("capture", native);
+        }
+        await PublishAsync("compose", new(primary.Expected, primary.RepositoryRoot, composition,
+            PrimaryCaptureDirectory: primary.OutputDirectory,
+            SupplementaryCaptureDirectories: native is null ? [] : [native.OutputDirectory!]));
+
+        async Task PublishAsync(string operation, CoverageFanInEngineRequest request)
+        {
+            var result = await CoverageFanInEngine.ExecuteAsync(operation, request with { IdentityRunner = queries },
+                writers, CancellationToken.None);
+            Assert.True(result.Outcome == "Succeeded", JsonSerializer.Serialize(result));
+            Assert.True(result.Committed);
+            Assert.Equal("TrustedProducer", result.Observation);
+            // Git version, configuration, metadata, HEAD, status, index and SDK version.
+            Assert.Equal(7, queries.Launches);
+        }
+    }
 
     /// <inheritdoc />
     public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)

@@ -46,8 +46,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [InlineData(true)]
     public async Task NativeCaptureUsesOriginalOwnersAndCannotInflatePatchAcceptance(bool provideNormalizedCompatibilityInput)
     {
-        using var fixture = await inputs.CreateFixtureAsync(isolateRepository: true);
-        await fixture.SelectPatch();
+        using var fixture = await inputs.CreatePatchFixtureAsync();
         var supplement = new CoverageSupplement("native", Fixture.CurrentPlatform, "Category=fast");
         fixture.SetSupplements([supplement]);
         var raw = CollectorOwnerReport();
@@ -93,19 +92,10 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [InlineData("summary")]
     public async Task PortableSingleV2CaptureRequiresExactOriginalProjectionDespiteMatchingTransportHashes(string mutation)
     {
-        using var fixture = await inputs.CreateFixtureAsync();
-        var supplement = new CoverageSupplement("native", Fixture.CurrentPlatform, "Category=fast");
-        fixture.SetSupplements([supplement]);
-        var raw = CollectorOwnerReport();
-        raw.Descendants("class").First().Add(new System.Xml.Linq.XElement("methods",
-            new System.Xml.Linq.XElement("method", new System.Xml.Linq.XAttribute("name", "Run"),
-                new System.Xml.Linq.XAttribute("signature", "()"),
-                new System.Xml.Linq.XElement("lines", new System.Xml.Linq.XElement("line",
-                    new System.Xml.Linq.XAttribute("number", 1), new System.Xml.Linq.XAttribute("hits", 0))))));
-        raw.Save(fixture.Report);
-        var capture = await fixture.CaptureSupplement(supplement, "native");
-        var transported = fixture.CopyDirectory(capture, "transport");
-        var path = Path.Join(transported, "coverage.cobertura.xml");
+        using var fixture = await inputs.CreatePortableTransportAsync();
+        var supplement = Assert.Single(fixture.Policy.Supplements);
+        var transported = TestPathUtils.PathUnder(fixture.Temp.Path, "transport");
+        var path = TestPathUtils.PathUnder(transported, "coverage.cobertura.xml");
         var projection = System.Xml.Linq.XDocument.Load(path);
         var owners = projection.Descendants("class").Where(c => c.Attribute("name")!.Value is "A" or "B").ToArray();
         switch (mutation)
@@ -180,8 +170,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     public async Task PublicAcceptBindsTheDeclaredPatchSnapshotBeforePublishing(bool matchingHash, bool uppercase)
     {
         using var fixture = await inputs.CreateAsync(Through.Composition, patch: true);
-        var patch = await GitDiffReader.ReadDiffAsync(fixture.Repository, "HEAD^", CancellationToken.None);
-        var expectedHash = Hash(System.Text.Encoding.UTF8.GetBytes(patch));
+        var expectedHash = await inputs.ReadPatchHashAsync();
 
         var result = await CoverageFanIn.AcceptAsync(fixture.Accept() with
         { ExpectedPatchSha256 = matchingHash ? uppercase ? expectedHash.ToUpperInvariant() : expectedHash : new string('0', 64) });
@@ -247,10 +236,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [Fact]
     public async Task OwnedAcceptanceReplacementRetainsNumericRejectionAndCanRecover()
     {
-        using var fixture = await inputs.CreateFixtureAsync();
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(fixture.Compose())).Outcome);
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(fixture.Accept())).Outcome);
+        using var fixture = await inputs.CreateAsync(Through.Acceptance, includeProducer: true);
         var original = File.ReadAllText(fixture.Report);
         File.WriteAllText(fixture.Report, original.Replace("hits=\"1\"", "hits=\"0\"", StringComparison.Ordinal)
             .Replace("lines-covered=\"1\"", "lines-covered=\"0\"", StringComparison.Ordinal)
@@ -379,8 +365,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [Fact]
     public async Task OwnedReplacementReportsEffectsWithoutClaimingCreationOfAnExistingOutput()
     {
-        using var fixture = await inputs.CreateFixtureAsync();
-        Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
+        using var fixture = await inputs.CreateAsync(Through.Capture, includeProducer: true);
         var next = await CoverageFanIn.CaptureAsync(fixture.Capture() with { OutputMode = CoverageOutputMode.ReplaceOwned });
         Assert.Equal(CoverageOperationOutcome.Succeeded, next.Outcome);
         Assert.False(next.Effects.OutputCreated);
@@ -544,8 +529,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [Fact]
     public async Task NumericFailureRetainsRejectedGateReportsWithoutAnAcceptanceReceipt()
     {
-        using var fixture = await inputs.CreateFixtureAsync(isolateRepository: true);
-        await fixture.SelectPatch();
+        using var fixture = await inputs.CreatePatchFixtureAsync();
         File.WriteAllText(fixture.Report, File.ReadAllText(fixture.Report).Replace("hits=\"1\"", "hits=\"0\"", StringComparison.Ordinal)
             .Replace("lines-covered=\"1\"", "lines-covered=\"0\"", StringComparison.Ordinal)
             .Replace("line-rate=\"1\"", "line-rate=\"0\"", StringComparison.Ordinal));
@@ -663,9 +647,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [Fact]
     public async Task InvalidNewCaptureReplacementLeavesPriorGenerationUntouched()
     {
-        using var fixture = await inputs.CreateFixtureAsync();
-        Assert.Equal(CoverageOperationOutcome.Succeeded,
-            (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
+        using var fixture = await inputs.CreateAsync(Through.Capture, includeProducer: true);
         var before = Snapshot(fixture.Captured);
         var validTimings = File.ReadAllBytes(fixture.Timings);
         try
@@ -917,10 +899,8 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
         Assert.False(Directory.Exists(output));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task VerifyRechecksSourceAfterReadingAcceptedEvidenceWithoutChangingItsInputs(bool changeSource)
+    [Fact]
+    public async Task VerifyRechecksSourceAfterReadingAcceptedEvidenceWithoutChangingItsInputs()
     {
         using var fixture = await inputs.CreateFixtureAsync(isolateRepository: true);
         Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(fixture.Capture())).Outcome);
@@ -928,30 +908,38 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
         Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(fixture.Accept())).Outcome);
         var before = Snapshot(fixture.Captured).Concat(Snapshot(fixture.Composed)).Concat(Snapshot(fixture.Accepted)).ToArray();
         var policy = CoveragePolicyEncoding.Freeze(fixture.Policy);
-        var runner = new SourceChangeRunner(() =>
+
+        // Verify the same generation twice. Only the second read changes the private checkout.
+        await VerifyAsync(changeSource: false);
+        await VerifyAsync(changeSource: true);
+
+        async Task VerifyAsync(bool changeSource)
         {
-            if (changeSource)
+            var runner = new SourceChangeRunner(() =>
             {
-                File.AppendAllText(Path.Join(fixture.Repository, "checks", "Verification.csproj"), "\n<!-- changed during verification -->");
-            }
-        });
-        var request = new CoverageFanInEngineRequest(
-            new(CoveragePolicyEncoding.ToElement(policy), CoveragePolicyEncoding.Digest(policy)),
-            fixture.Repository, PrimaryCaptureDirectory: fixture.Captured, SupplementaryCaptureDirectories: [],
-            ComposedOutputDirectory: fixture.Composed, AcceptedOutputDirectory: fixture.Accepted)
-        { IdentityRunner = runner };
+                if (changeSource)
+                {
+                    File.AppendAllText(TestPathUtils.PathUnder(fixture.Repository, "checks", "Verification.csproj"), "\n<!-- changed during verification -->");
+                }
+            });
+            var request = new CoverageFanInEngineRequest(
+                new(CoveragePolicyEncoding.ToElement(policy), CoveragePolicyEncoding.Digest(policy)),
+                fixture.Repository, PrimaryCaptureDirectory: fixture.Captured, SupplementaryCaptureDirectories: [],
+                ComposedOutputDirectory: fixture.Composed, AcceptedOutputDirectory: fixture.Accepted)
+            { IdentityRunner = runner };
 
-        var result = await CoverageFanInEngine.ExecuteAsync("verify", request,
-            CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null), CancellationToken.None);
+            var result = await CoverageFanInEngine.ExecuteAsync("verify", request,
+                CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null), CancellationToken.None);
 
-        Assert.True(runner.ObservedSourceIndex);
-        Assert.Equal(changeSource ? "Rejected" : "Succeeded", result.Outcome);
-        Assert.Equal(!changeSource, result.Verified);
-        Assert.False(result.Accepted);
-        Assert.False(result.Created);
-        Assert.False(result.Committed);
-        Assert.True(result.CleanupComplete);
-        Assert.Equal(before, Snapshot(fixture.Captured).Concat(Snapshot(fixture.Composed)).Concat(Snapshot(fixture.Accepted)).ToArray());
+            Assert.True(runner.ObservedSourceIndex);
+            Assert.Equal(changeSource ? "Rejected" : "Succeeded", result.Outcome);
+            Assert.Equal(!changeSource, result.Verified);
+            Assert.False(result.Accepted);
+            Assert.False(result.Created);
+            Assert.False(result.Committed);
+            Assert.True(result.CleanupComplete);
+            Assert.Equal(before, Snapshot(fixture.Captured).Concat(Snapshot(fixture.Composed)).Concat(Snapshot(fixture.Accepted)).ToArray());
+        }
     }
 
     private sealed class SourceChangeRunner(Action afterSourceIndex) : ICoverageRunProcessRunner
@@ -999,21 +987,96 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     }
 
     /// <summary>Last prepared stage needed before invoking the operation under test.</summary>
-    internal enum Through { Capture, Composition, Acceptance }
+    internal enum Through { Source, Capture, Composition, Acceptance }
 
     /// <summary>
-    /// Owns one immutable Git source template and healthy payloads for fault-injection cases.
+    /// Owns read-only aggregate and patch histories and healthy payloads for fault-injection cases.
     /// Each case owns its artifact store and generation markers. Cases that mutate Git receive a private copy.
     /// </summary>
     public sealed class FaultInputs : IDisposable
     {
-        private readonly Dictionary<bool, Fixture> _baselines = new();
-        private readonly Lazy<Task<Fixture>> _template = new(CreateTemplateAsync);
+        private readonly Dictionary<bool, (Fixture Fixture, Through Stage)> _baselines = new();
+        private Fixture? _portable;
+        private string? _patchHash;
 
         /// <summary>Creates a case with a unique run identity and artifact store.</summary>
         /// <param name="isolateRepository">Copy the immutable source for a case that mutates Git state.</param>
         internal async Task<Fixture> CreateFixtureAsync(bool isolateRepository = false) =>
-            await Fixture.CreateFromTemplateAsync(await _template.Value, isolateRepository);
+            await Fixture.CreateFromTemplateAsync(await BaselineAsync(patch: false), isolateRepository);
+
+        /// <summary>Uses the read-only two-commit checkout with a new run, producer files and store.</summary>
+        internal async Task<Fixture> CreatePatchFixtureAsync() =>
+            await Fixture.CreateFromTemplateAsync(await BaselineAsync(patch: true), isolateRepository: false);
+
+        /// <summary>Hashes the fixed two-commit diff once. Public acceptance still reads the checkout for every case.</summary>
+        internal async Task<string> ReadPatchHashAsync()
+        {
+            var baseline = await BaselineAsync(patch: true);
+            return _patchHash ??= Hash(System.Text.Encoding.UTF8.GetBytes(
+                await GitDiffReader.ReadDiffAsync(baseline.Repository, "HEAD^", CancellationToken.None)));
+        }
+
+        /// <summary>Copies the original native capture into a private directory before any transport edits.</summary>
+        /// <remarks>Only the producer is shared. Each import runs against its own mutated bytes and receiving store.</remarks>
+        internal async Task<Fixture> CreatePortableTransportAsync()
+        {
+            var original = _portable ??= await CreatePortableCaptureAsync();
+            return await CoverageFanInFixture.PrepareAsync(new Fixture(original), row =>
+            {
+                row.CopyDirectory(original.Captured, "transport");
+                return Task.CompletedTask;
+            });
+        }
+
+        private async Task<Fixture> CreatePortableCaptureAsync() =>
+            await CoverageFanInFixture.PrepareAsync(await CreateFixtureAsync(), async fixture =>
+            {
+                var supplement = new CoverageSupplement("native", Fixture.CurrentPlatform, "Category=fast");
+                fixture.SetSupplements([supplement]);
+                var raw = CollectorOwnerReport();
+                raw.Descendants("class").First().Add(new System.Xml.Linq.XElement("methods",
+                    new System.Xml.Linq.XElement("method", new System.Xml.Linq.XAttribute("name", "Run"),
+                        new System.Xml.Linq.XAttribute("signature", "()"),
+                        new System.Xml.Linq.XElement("lines", new System.Xml.Linq.XElement("line",
+                            new System.Xml.Linq.XAttribute("number", 1), new System.Xml.Linq.XAttribute("hits", 0))))));
+                raw.Save(fixture.Report);
+                await fixture.CaptureSupplement(supplement, "captured");
+                fixture.ReleaseArtifactHome();
+            });
+
+        /// <summary>Builds only the missing stages of the selected history, in the baseline's own store.</summary>
+        /// <remarks>The process-state collection serializes these requests. A source-only test never
+        /// creates a capture. A later stage can reuse earlier outputs without touching a case's store.</remarks>
+        private async Task<Fixture> BaselineAsync(bool patch, Through stage = Through.Source)
+        {
+            if (!_baselines.TryGetValue(patch, out var current))
+            {
+                var source = patch
+                    ? await CoverageFanInFixture.PrepareAsync(await CreateFixtureAsync(isolateRepository: true),
+                        fixture => fixture.SelectPatch())
+                    : await Fixture.Create();
+                source.ReleaseArtifactHome();
+                current = (source, Through.Source);
+                _baselines.Add(patch, current);
+            }
+
+            var (baseline, completed) = current;
+            if (completed >= stage) return baseline;
+            // A partial generation must never be reused by the next case if setup fails.
+            _baselines.Remove(patch);
+            await CoverageFanInFixture.PrepareAsync(baseline, async source =>
+            {
+                using var home = new EnvironmentVariableScope("APPSURFACE_ARTIFACT_HOME", source.StoreHome);
+                if (completed < Through.Capture)
+                    Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(source.Capture())).Outcome);
+                if (completed < Through.Composition && stage >= Through.Composition)
+                    Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(source.Compose())).Outcome);
+                if (stage == Through.Acceptance)
+                    Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(source.Accept())).Outcome);
+            });
+            _baselines[patch] = (baseline, stage);
+            return baseline;
+        }
 
         /// <summary>
         /// Publishes the original payloads in a fresh store. Every case owns its directories, file
@@ -1021,18 +1084,21 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
         /// </summary>
         /// <param name="stage">Last prerequisite to publish before exercising the public operation.</param>
         /// <param name="patch">Use the two-commit patch policy instead of aggregate-only coverage.</param>
-        internal async Task<Fixture> CreateAsync(Through stage, bool patch = false)
+        /// <param name="includeProducer">Copy the original reports for a case that replaces its own generation.</param>
+        internal async Task<Fixture> CreateAsync(Through stage, bool patch = false, bool includeProducer = false)
         {
-            if (!_baselines.TryGetValue(patch, out var baseline))
-            {
-                baseline = await CreateBaselineAsync(patch);
-                _baselines.Add(patch, baseline);
-            }
-
+            var baseline = await BaselineAsync(patch, stage);
             return await CoverageFanInFixture.PrepareAsync(new Fixture(baseline), async row =>
             {
-                await row.PublishGenerationAsync(row.Policy, row.Captured, "capture",
-                    CoverageFanInFixture.ReadPayloads(baseline.Captured), replace: false);
+                if (includeProducer)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(row.Report)!);
+                    File.Copy(baseline.Report, row.Report);
+                    File.Copy(baseline.Timings, row.Timings);
+                }
+                if (stage >= Through.Capture)
+                    await row.PublishGenerationAsync(row.Policy, row.Captured, "capture",
+                        CoverageFanInFixture.ReadPayloads(baseline.Captured), replace: false);
                 if (stage >= Through.Composition)
                     await row.PublishGenerationAsync(row.Policy, row.Composed, "composition",
                         CoverageFanInFixture.ReadPayloads(baseline.Composed), replace: false);
@@ -1042,29 +1108,11 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
             });
         }
 
-        private static async Task<Fixture> CreateTemplateAsync()
-        {
-            var template = await Fixture.Create();
-            template.ReleaseArtifactHome();
-            return template;
-        }
-
-        private async Task<Fixture> CreateBaselineAsync(bool patch) =>
-            await CoverageFanInFixture.PrepareAsync(await CreateFixtureAsync(isolateRepository: patch), async baseline =>
-            {
-                if (patch) await baseline.SelectPatch();
-                Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.CaptureAsync(baseline.Capture())).Outcome);
-                Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.ComposeAsync(baseline.Compose())).Outcome);
-                Assert.Equal(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.AcceptAsync(baseline.Accept())).Outcome);
-                baseline.ReleaseArtifactHome();
-            });
-
         /// <inheritdoc />
         public void Dispose()
         {
-            foreach (var baseline in _baselines.Values) baseline.Dispose();
-            if (_template.IsValueCreated && _template.Value.IsCompletedSuccessfully)
-                _template.Value.Result.Dispose();
+            _portable?.Dispose();
+            foreach (var baseline in _baselines.Values) baseline.Fixture.Dispose();
         }
     }
 

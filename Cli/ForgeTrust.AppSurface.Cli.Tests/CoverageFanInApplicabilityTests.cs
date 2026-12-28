@@ -141,7 +141,7 @@ public sealed class CoverageFanInApplicabilityTests(
         Assert.Single(parsed[0].AddedRanges);
         Assert.Single(AddedLines(Encoding.UTF8.GetString(input.Patch)));
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([], Hash(input.Patch));
 
         AssertV3Accepted(result);
         var applicability = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
@@ -189,7 +189,7 @@ public sealed class CoverageFanInApplicabilityTests(
         var normalized = TestPathUtils.PathUnder(fixture.Composed, "primary-paths.cobertura.xml");
         Assert.Equal(File.ReadAllBytes(captured), File.ReadAllBytes(normalized));
         Assert.Equal("src/Aggregate.cs", XDocument.Load(normalized).Descendants("class").Single().Attribute("filename")!.Value);
-        var accepted = await fixture.AcceptV3Async([fixture.NativeCapture], await fixture.ReadV3DiffAsync());
+        var accepted = await fixture.AcceptV3Async([fixture.NativeCapture]);
         AssertV3Accepted(accepted);
         Assert.Equal(limit, accepted.Accounting!.LineRecords);
         await AssertV3ReadOnlyVerifyAsync(fixture, [fixture.NativeCapture], accepted);
@@ -200,11 +200,10 @@ public sealed class CoverageFanInApplicabilityTests(
     {
         using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
-        await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BothBranchesHit));
-        await fixture.ComposeAsync([]);
+        await fixture.PrepareRejectionAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BothBranchesHit));
         await fixture.ReplacePrimaryProjectionAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.Missed));
 
-        var result = await fixture.AcceptV3Async([], await fixture.ReadV3DiffAsync());
+        var result = await fixture.AcceptV3Async([]);
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.Equal("ASCOV302", Assert.Single(result.Diagnostics).Code);
@@ -224,7 +223,7 @@ public sealed class CoverageFanInApplicabilityTests(
         var input = await fixture.ReadV3DiffAsync();
         Assert.Single(CoverageFanInDiffParser.Parse(input).Single().AddedRanges);
 
-        var result = await fixture.AcceptV3Async([fixture.NativeCapture], input);
+        var result = await fixture.AcceptV3Async([fixture.NativeCapture], Hash(input.Patch));
 
         AssertV3Accepted(result);
         var applicability = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
@@ -246,14 +245,14 @@ public sealed class CoverageFanInApplicabilityTests(
         var comparison = compareToOlderBase ? fixture.BaseCommit : workerCommit;
         fixture.UseV3Contract(comparison);
         await fixture.ComposeWorkerAsync(nativeLine: ReportedLine.BothBranchesHit);
-        var input = await fixture.ReadV3DiffAsync();
-        Assert.Equal(comparison, input.RequestedBase);
-        Assert.Equal(comparison, input.MergeBase);
-        Assert.Equal(fixture.Policy.Source.Commit, input.Head);
 
-        var result = await fixture.AcceptV3Async([fixture.NativeCapture], input);
+        var result = await fixture.AcceptV3Async([fixture.NativeCapture]);
 
         AssertV3Accepted(result);
+        using var metadata = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Accepted, "diff-metadata.json")));
+        Assert.Equal(comparison, metadata.RootElement.GetProperty("requestedBaseCommit").GetString());
+        Assert.Equal(comparison, metadata.RootElement.GetProperty("mergeBaseCommit").GetString());
+        Assert.Equal(fixture.Policy.Source.Commit, metadata.RootElement.GetProperty("headCommit").GetString());
         var metrics = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
         if (compareToOlderBase)
         {
@@ -282,10 +281,9 @@ public sealed class CoverageFanInApplicabilityTests(
         fixture.UseV3Contract();
         // Measurable mode credits the partial line so only the branch threshold can reject the patch.
         fixture.UsePatchLineMode(mode);
-        await fixture.ComposeWorkerAsync(nativeLine: ReportedLine.OneBranchHit);
-        var input = await fixture.ReadV3DiffAsync();
+        await fixture.ComposeWorkerAsync(nativeLine: ReportedLine.OneBranchHit, prepareRejection: true);
 
-        var result = await fixture.AcceptV3Async([fixture.NativeCapture], input);
+        var result = await fixture.AcceptV3Async([fixture.NativeCapture]);
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.False(result.Accepted);
@@ -299,23 +297,38 @@ public sealed class CoverageFanInApplicabilityTests(
     }
 
     [Fact]
-    public async Task V3BranchlessChangedLineIsMeasuredWhileBranchesAreNotApplicable()
+    public async Task V3BranchlessChangedLineIsMeasuredAndReadOnlyVerifyRejectsForgedNonApplicability()
     {
         using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BranchlessHit));
         await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
 
-        var result = await fixture.AcceptV3Async([], input);
+        var accepted = await fixture.AcceptV3Async([]);
 
-        AssertV3Accepted(result);
-        var applicability = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
+        AssertV3Accepted(accepted);
+        var applicability = Assert.IsType<CoveragePatchApplicability>(accepted.PatchApplicability);
         AssertV3Measured(applicability.Primary.Line, changedLines: 1, measurable: 1, covered: 1, percent: 100m);
         AssertV3NotApplicable(applicability.Primary.Branch, changedLines: 1);
         AssertV3Measured(applicability.Composed.Line, changedLines: 1, measurable: 1, covered: 1, percent: 100m);
         AssertV3NotApplicable(applicability.Composed.Branch, changedLines: 1);
-        await AssertV3ReadOnlyVerifyAsync(fixture, [], result);
+        await AssertV3ReadOnlyVerifyAsync(fixture, [], accepted);
+
+        // Republish the verified generation with every dependent hash recomputed.
+        await fixture.ForgeComposedLineAsNotApplicableAndRepublishAsync();
+        var beforeVerify = Snapshot(fixture.Accepted);
+
+        var result = await CoverageFanIn.VerifyAsync(fixture.VerifyRequest([]));
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.False(result.Accepted);
+        Assert.False(result.Verified);
+        Assert.False(result.Effects.OutputCreated);
+        Assert.False(result.Effects.GenerationCommitted);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("ASCOV302", diagnostic.Code);
+        Assert.Equal("applicability-mismatch", diagnostic.Cause);
+        Assert.Equal(beforeVerify, Snapshot(fixture.Accepted));
     }
 
     [Fact]
@@ -323,11 +336,9 @@ public sealed class CoverageFanInApplicabilityTests(
     {
         using var fixture = await baseline.OpenAsync(Patch.Manifest);
         fixture.UseV3Contract();
-        await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.Missed));
-        await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
+        await fixture.PrepareRejectionAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.Missed));
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([]);
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.False(result.Accepted);
@@ -355,9 +366,8 @@ public sealed class CoverageFanInApplicabilityTests(
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: PassingAggregateClasses,
             changedLine: ReportedLine.OneBranchHit));
         await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([]);
 
         Assert.Equal(accepted, result.Accepted);
         Assert.Equal(accepted, result.Verified);
@@ -444,9 +454,8 @@ public sealed class CoverageFanInApplicabilityTests(
         }
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1));
         await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([]);
 
         AssertV3Accepted(result);
         var applicability = Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability);
@@ -472,42 +481,14 @@ public sealed class CoverageFanInApplicabilityTests(
     }
 
     [Fact]
-    public async Task V3ReadOnlyVerifyRejectsFullyRehashedForgedNotApplicableMetric()
-    {
-        using var fixture = await Fixture.CreateAsync(sourcePatch);
-        fixture.UseV3Contract();
-        await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BranchlessHit));
-        await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
-        var accepted = await fixture.AcceptV3Async([], input);
-        AssertV3Accepted(accepted);
-        await fixture.ForgeComposedLineAsNotApplicableAndRepublishAsync();
-        var beforeVerify = Snapshot(fixture.Accepted);
-
-        var result = await CoverageFanIn.VerifyAsync(fixture.VerifyRequest([]));
-
-        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
-        Assert.False(result.Accepted);
-        Assert.False(result.Verified);
-        Assert.False(result.Effects.OutputCreated);
-        Assert.False(result.Effects.GenerationCommitted);
-        var diagnostic = Assert.Single(result.Diagnostics);
-        Assert.Equal("ASCOV302", diagnostic.Code);
-        Assert.Equal("applicability-mismatch", diagnostic.Cause);
-        Assert.Equal(beforeVerify, Snapshot(fixture.Accepted));
-    }
-
-    [Fact]
     public async Task V3UncoveredReportedPointIsMeasuredAndRetainedAsNumericGateRejection()
     {
         using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
-        await fixture.CapturePrimaryAsync(Report(aggregateClasses: PassingAggregateClasses,
+        await fixture.PrepareRejectionAsync(Report(aggregateClasses: PassingAggregateClasses,
             changedLine: ReportedLine.Missed));
-        await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([]);
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.False(result.Accepted);
@@ -545,12 +526,14 @@ public sealed class CoverageFanInApplicabilityTests(
     }
 
     [Fact]
-    public async Task V3DetectedPathCaseAliasReturnsTypedUnverifiedAndPublishesSafeRejection()
+    public async Task V3DetectedPathCaseAliasPreservesForeignOutputAndPublishesOnlyToFreshOutput()
     {
         using var fixture = await Fixture.CreateAsync(sourcePatch);
-        var input = await fixture.PreparePathCaseAliasAsync();
+        fixture.UseV3Contract();
+        await fixture.PrepareRejectionAsync(Report(aggregateClasses: 1,
+            changedLine: ReportedLine.BothBranchesHit, changedSourceFile: "src/example.cs"));
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([]);
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.False(result.Accepted);
@@ -562,20 +545,20 @@ public sealed class CoverageFanInApplicabilityTests(
         Assert.Equal("report-invalid", diagnostic.Cause);
         Assert.True(result.Effects.GenerationCommitted);
         Assert.True(result.Effects.CleanupComplete);
-        Assert.True(File.Exists(Path.Join(fixture.Accepted, "generation.json")));
-        Assert.True(File.Exists(Path.Join(fixture.Accepted, "patch-applicability.json")));
-        Assert.True(File.Exists(Path.Join(fixture.Accepted, "rejection.json")));
-        Assert.False(File.Exists(Path.Join(fixture.Accepted, "acceptance.json")));
-        var primaryGatePath = Path.Join(fixture.Accepted, "primary-gate.json");
-        var composedGatePath = Path.Join(fixture.Accepted, "composed-gate.json");
+        Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "generation.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "patch-applicability.json")));
+        Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "rejection.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
+        var primaryGatePath = TestPathUtils.PathUnder(fixture.Accepted, "primary-gate.json");
+        var composedGatePath = TestPathUtils.PathUnder(fixture.Accepted, "composed-gate.json");
         Assert.True(File.Exists(primaryGatePath));
         Assert.True(File.Exists(composedGatePath));
-        using (var rejection = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Accepted, "rejection.json"))))
+        using (var rejection = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Accepted, "rejection.json"))))
         {
             Assert.Equal(Hash(File.ReadAllBytes(primaryGatePath)), rejection.RootElement.GetProperty("primaryGateSha256").GetString());
             Assert.Equal(Hash(File.ReadAllBytes(composedGatePath)), rejection.RootElement.GetProperty("composedGateSha256").GetString());
         }
-        using (var claim = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Accepted, "patch-applicability.json"))))
+        using (var claim = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Accepted, "patch-applicability.json"))))
             AssertUnverifiedClaim(claim.RootElement);
 
         var beforeVerify = Snapshot(fixture.Accepted);
@@ -585,30 +568,27 @@ public sealed class CoverageFanInApplicabilityTests(
         Assert.False(verify.Verified);
         Assert.Contains(verify.Diagnostics, item => item.Code == "ASCOV302");
         Assert.Equal(beforeVerify, Snapshot(fixture.Accepted));
-    }
 
-    [Fact]
-    public async Task V3DetectedPathCaseAliasWithForeignOutputReturnsTypedResultWithoutReplacingIt()
-    {
-        using var fixture = await Fixture.CreateAsync(sourcePatch);
-        var input = await fixture.PreparePathCaseAliasAsync();
-        Directory.CreateDirectory(fixture.Accepted);
-        var foreign = fixture.Temp.WriteFile("accepted/foreign.txt", "preserve caller-owned output\n");
-        var before = Snapshot(fixture.Accepted);
+        // The same immutable captures must leave a caller-owned destination untouched.
+        var destination = TestPathUtils.PathUnder(fixture.Temp.Path, "foreign");
+        Directory.CreateDirectory(destination);
+        var foreign = fixture.Temp.WriteFile(TestPathUtils.RelativePath("foreign", "foreign.txt"), "preserve caller-owned output\n");
+        var before = Snapshot(destination);
 
-        var result = await fixture.AcceptV3Async([], input);
+        var refused = await fixture.AcceptV3Async([], outputDirectory: destination);
 
-        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
-        Assert.False(result.Accepted);
-        Assert.False(result.Verified);
-        AssertV3Unverified(Assert.IsType<CoveragePatchApplicability>(result.PatchApplicability));
-        Assert.False(result.Effects.OutputCreated);
-        Assert.False(result.Effects.GenerationCommitted);
-        Assert.Equal(before, Snapshot(fixture.Accepted));
+        Assert.Equal(CoverageOperationOutcome.Rejected, refused.Outcome);
+        Assert.False(refused.Accepted);
+        Assert.False(refused.Verified);
+        AssertV3Unverified(Assert.IsType<CoveragePatchApplicability>(refused.PatchApplicability));
+        Assert.False(refused.Effects.OutputCreated);
+        Assert.False(refused.Effects.GenerationCommitted);
+        Assert.Equal(before, Snapshot(destination));
         Assert.Equal("preserve caller-owned output\n", File.ReadAllText(foreign));
-        Assert.False(File.Exists(Path.Join(fixture.Accepted, "generation.json")));
-        Assert.False(File.Exists(Path.Join(fixture.Accepted, "rejection.json")));
-        Assert.False(File.Exists(Path.Join(fixture.Accepted, "acceptance.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(destination, "generation.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(destination, "rejection.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(destination, "acceptance.json")));
+        Assert.Equal(beforeVerify, Snapshot(fixture.Accepted));
     }
 
     [Theory]
@@ -622,9 +602,8 @@ public sealed class CoverageFanInApplicabilityTests(
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, aggregateAddedLine: hasOtherReportedAddition));
         await fixture.ComposeAsync([]);
-        var input = await fixture.ReadV3DiffAsync();
 
-        var result = await fixture.AcceptV3Async([], input);
+        var result = await fixture.AcceptV3Async([]);
 
         AssertV3Accepted(result);
         Assert.Equal(3, fixture.Policy.ContractVersion);
@@ -658,13 +637,13 @@ public sealed class CoverageFanInApplicabilityTests(
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1, changedLine: ReportedLine.BothBranchesHit));
         await fixture.ComposeAsync([]);
         string? v2Diff = null;
-        CoverageFanInDiffInput? v3Input = null;
+        string? v3Hash = null;
         if (contractVersion == 2) v2Diff = await fixture.ReadDiffAsync();
-        else v3Input = await fixture.ReadV3DiffAsync();
+        else v3Hash = await fixture.ReadPatchHashAsync();
 
         var accepted = contractVersion == 2
             ? await fixture.AcceptAsync([], v2Diff!)
-            : await fixture.AcceptV3Async([], v3Input!);
+            : await fixture.AcceptV3Async([], v3Hash!);
         Assert.Equal(CoverageOperationOutcome.Succeeded, accepted.Outcome);
         Assert.True(accepted.Accepted);
         var beforeReplacement = Snapshot(fixture.Accepted);
@@ -674,7 +653,7 @@ public sealed class CoverageFanInApplicabilityTests(
         await fixture.ComposeAsync([], CoverageOutputMode.ReplaceOwned);
         var rejected = contractVersion == 2
             ? await fixture.AcceptAsync([], v2Diff!, CoverageOutputMode.ReplaceOwned)
-            : await fixture.AcceptV3Async([], v3Input!, CoverageOutputMode.ReplaceOwned);
+            : await fixture.AcceptV3Async([], v3Hash!, CoverageOutputMode.ReplaceOwned);
 
         Assert.Equal(CoverageOperationOutcome.Rejected, rejected.Outcome);
         Assert.False(rejected.Accepted);
@@ -912,17 +891,16 @@ public sealed class CoverageFanInApplicabilityTests(
     public sealed class SourcePatch() : CoverageFanInTestRepository(
         BaselineFiles, ("src/Example.cs", "public sealed class Example { public int Value => 1; }\n"))
     {
-        private Task<CoverageFanInDiffInput>? _defaultV3Diff;
+        private Task<string>? _patchHash;
 
-        /// <summary>Reads the default v3 diff once for this immutable history.</summary>
-        /// <remarks>Cases still parse and hash their own copy and run the public acceptance workflow.</remarks>
-        /// <param name="policy">The case policy whose pinned source and default strict diff identity must match this history.</param>
-        internal async Task<CoverageFanInDiffInput> ReadDefaultV3DiffAsync(CoverageFanInPolicy policy)
+        /// <summary>Computes the expected hash once for the fixed source edit in this history.</summary>
+        /// <remarks>Callers with another base or checkout must read their own patch.</remarks>
+        internal async Task<string> ReadPatchHashAsync(CoverageFanInPolicy policy)
         {
             Assert.Equal(await IdentityAsync(), policy.Source);
             Assert.Equal(BaseCommit, policy.Gate.DiffBase);
-            var diff = await (_defaultV3Diff ??= Fixture.ReadV3DiffFromRepositoryAsync(policy, Repository));
-            return diff with { Patch = diff.Patch.ToArray(), QualifiedPngPaths = diff.QualifiedPngPaths.ToHashSet(StringComparer.Ordinal) };
+            return await (_patchHash ??= CoverageFanInFixtureSource.ReadPatchHashAsync(
+                Repository, Assert.IsType<string>(BaseCommit), policy.Source.Commit));
         }
     }
 
@@ -1091,11 +1069,14 @@ public sealed class CoverageFanInApplicabilityTests(
             await CommitPatchAsync();
         }
 
-        internal Task ComposeWorkerAsync(ReportedLine nativeLine) =>
-            ComposeWithSyntheticNativeAsync(
-                primaryReport: Report(aggregateClasses: PassingAggregateClasses,
-                    changedLine: ReportedLine.OneBranchHit, changedSourceFile: WorkerPath),
-                nativeReport: Report(changedLine: nativeLine, changedSourceFile: WorkerPath));
+        /// <summary>Builds the mixed worker measurements, using public capture and composition for passing cases.</summary>
+        internal Task ComposeWorkerAsync(ReportedLine nativeLine, bool prepareRejection = false)
+        {
+            var primary = Report(aggregateClasses: PassingAggregateClasses,
+                changedLine: ReportedLine.OneBranchHit, changedSourceFile: WorkerPath);
+            var native = Report(changedLine: nativeLine, changedSourceFile: WorkerPath);
+            return prepareRejection ? PrepareRejectionAsync(primary, native) : ComposeWithSyntheticNativeAsync(primary, native);
+        }
 
         internal async Task ComposeWithSyntheticNativeAsync(string primaryReport, string nativeReport)
         {
@@ -1106,11 +1087,17 @@ public sealed class CoverageFanInApplicabilityTests(
         /// <summary>Captures both reports without assuming composition will succeed, so tests can assert rejection.</summary>
         internal async Task CaptureWithSyntheticNativeAsync(string primaryReport, string nativeReport)
         {
+            var supplement = SelectSyntheticSupplement();
+            await CapturePrimaryAsync(primaryReport);
+            await CaptureSupplementAsync(supplement, nativeReport);
+        }
+
+        private CoverageSupplement SelectSyntheticSupplement()
+        {
             // Synthetic reports exercise composition on this fixture's HEAD without claiming native execution.
             var supplement = new CoverageSupplement("native-synthetic", CurrentPlatform, "Category=applicability");
             Policy = Policy with { Supplements = [supplement] };
-            await CapturePrimaryAsync(primaryReport);
-            await CaptureSupplementAsync(supplement, nativeReport);
+            return supplement;
         }
 
         internal async Task SelectExcludedPatchAsync(bool addReportedPoint)
@@ -1121,15 +1108,6 @@ public sealed class CoverageFanInApplicabilityTests(
                 File.WriteAllText(Path.Join(Repository, "src/Aggregate.cs"),
                     "public sealed class Aggregate { }\npublic sealed class AggregateAdded { }\n");
             await CommitPatchAsync();
-        }
-
-        internal async Task<CoverageFanInDiffInput> PreparePathCaseAliasAsync()
-        {
-            UseV3Contract();
-            await CapturePrimaryAsync(Report(aggregateClasses: 1,
-                changedLine: ReportedLine.BothBranchesHit, changedSourceFile: "src/example.cs"));
-            await ComposeAsync([]);
-            return await ReadV3DiffAsync();
         }
 
         internal async Task SelectDeletePatchAsync()
@@ -1165,34 +1143,29 @@ public sealed class CoverageFanInApplicabilityTests(
             };
         }
 
+        /// <summary>Reads both Git views only for cases that also assert the parser's output.</summary>
         internal async Task<CoverageFanInDiffInput> ReadV3DiffAsync()
         {
-            // Other bases and private mutations need their own live Git diff.
-            if (_sourcePatch is not null && Policy is { ContractVersion: 3, DiffPolicyId: null, Limits: null }
-                && Policy.Gate.DiffBase == BaseCommit)
-                return await _sourcePatch.ReadDefaultV3DiffAsync(Policy);
-
-            return await ReadV3DiffFromRepositoryAsync(Policy, Repository);
-        }
-
-        /// <summary>Reads an independent expected diff using the supplied checkout and policy.</summary>
-        /// <param name="policy">The policy that pins the source and establishes the applicable diff bounds.</param>
-        /// <param name="repository">The checkout whose complete Git history supplies the expected diff.</param>
-        internal static async Task<CoverageFanInDiffInput> ReadV3DiffFromRepositoryAsync(
-            CoverageFanInPolicy policy, string repository)
-        {
-            var expected = CoveragePolicyEncoding.CreateExpected(policy);
+            var expected = CoveragePolicyEncoding.CreateExpected(Policy);
             var budget = new CoverageFanInBudget(expected.Bounds.TotalBytes);
-            var context = new CoverageFanInDiffContext(new(expected, repository), budget);
+            var context = new CoverageFanInDiffContext(new(expected, Repository), budget);
             await context.InitializeAsync(CancellationToken.None);
             return await context.ReadAsync(CancellationToken.None);
         }
 
-        internal async Task<CoverageFanInResult> AcceptV3Async(IReadOnlyList<string> supplements, CoverageFanInDiffInput input,
-            CoverageOutputMode outputMode = CoverageOutputMode.Fresh) =>
+        /// <summary>Independently pins a linear patch. Private histories and nondefault comparisons use fresh Git.</summary>
+        internal Task<string> ReadPatchHashAsync() =>
+            _sourcePatch is not null && Policy is { ContractVersion: 3, DiffPolicyId: null, Limits: null }
+                && Policy.Gate.DiffBase == BaseCommit
+                ? _sourcePatch.ReadPatchHashAsync(Policy)
+                : CoverageFanInFixtureSource.ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
+
+        /// <summary>Runs public acceptance against a caller-pinned hash or the independently read fixture patch.</summary>
+        internal async Task<CoverageFanInResult> AcceptV3Async(IReadOnlyList<string> supplements, string? patchHash = null,
+            CoverageOutputMode outputMode = CoverageOutputMode.Fresh, string? outputDirectory = null) =>
             await CoverageFanIn.AcceptAsync(new(Policy, Repository, PrimaryCapture, supplements,
-                Composed, Accepted, outputMode)
-            { ExpectedPatchSha256 = Hash(input.Patch) });
+                Composed, outputDirectory ?? Accepted, outputMode)
+            { ExpectedPatchSha256 = patchHash ?? await ReadPatchHashAsync() });
 
         internal async Task<CoverageFanInResult> AcceptAggregateOnlyV3Async() =>
             await CoverageFanIn.AcceptAsync(new(Policy, Repository, PrimaryCapture, [], Composed, Accepted));
@@ -1245,7 +1218,8 @@ public sealed class CoverageFanInApplicabilityTests(
             return CoverageFanInV3Encoding.Canonical(document.RootElement);
         }
 
-        internal async Task CapturePrimaryAsync(string report, CoverageOutputMode outputMode = CoverageOutputMode.Fresh)
+        /// <summary>Creates the primary report and timing inventory before capture in the case's private producer tree.</summary>
+        private void WritePrimaryInputs(string report)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(PrimaryReport)!);
             File.WriteAllText(PrimaryReport, report);
@@ -1266,6 +1240,24 @@ public sealed class CoverageFanInApplicabilityTests(
                     }
                 }
             }));
+        }
+
+        /// <summary>Prepares a fixed checkout for a public acceptance that should reject its evidence.</summary>
+        internal async Task PrepareRejectionAsync(string report, string? nativeReport = null)
+        {
+            WritePrimaryInputs(report);
+            var supplement = nativeReport is null ? null : SelectSyntheticSupplement();
+            var expected = CoveragePolicyEncoding.CreateExpected(Policy);
+            if (nativeReport is not null) File.WriteAllText(NativeReport, nativeReport);
+            CoverageFanInEngineRequest? native = supplement is null ? null : new(expected, Repository,
+                NativeCapture, supplement.Id, CoveragePath: NativeReport, RawCoveragePath: NativeReport);
+            await CoverageFanInFixtureQueries.PrepareRejectionAsync(new(expected, Repository,
+                PrimaryCapture, CoveragePath: PrimaryReport, TimingsPath: Timings), Composed, native);
+        }
+
+        internal async Task CapturePrimaryAsync(string report, CoverageOutputMode outputMode = CoverageOutputMode.Fresh)
+        {
+            WritePrimaryInputs(report);
             var result = await CoverageFanIn.CaptureAsync(new(Policy, Repository, PrimaryCapture,
                 "primary", PrimaryReport, Timings, OutputMode: outputMode));
             Assert.True(result.Outcome == CoverageOperationOutcome.Succeeded, JsonSerializer.Serialize(result));

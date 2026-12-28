@@ -113,6 +113,13 @@ listings first priority so that the database queue starts while other work is av
 `--dry-run --no-build` plan against current binaries before assuming a host can overlap a database
 command. Filtered native runs keep their own selection and two project slots.
 
+The [resource command tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageResourceCommandTests.cs)
+launch the scheduler and bounded producer in separate processes. For the two fallback baselines,
+run the [coverage gate](../Cli/ForgeTrust.AppSurface.Cli/CoverageGate.cs) as an external command
+to check both successful and failing exits. Run repeated gate comparisons with the same command
+descriptor, absolute paths and a private console. Keep the four-minute deadline, 100% line and
+branch thresholds and zero tolerance. Check the JSON result and the diagnostic on failure.
+
 ## When to add or change a host
 
 Check for repeated setup first. Use the [coverage run timings](../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts)
@@ -126,9 +133,19 @@ The [applicability tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInAp
 share the committed source, manifest and worker histories across read-only comparisons. Fork
 the worker checkout before adding a replay commit. That preserves the worker-only revision and
 lets both comparisons use the same replay head. Each case gets a fresh policy and artifact store.
-Cases using the same strict v3 source diff copy the expected patch bytes. Acceptance still reads
-the live repository. For a new edit, copy the baseline for the selected Git object format and
+When only the expected v3 patch hash is needed, use an [independent Git diff](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureSource.cs)
+between the known ancestor and head. Share that hash only for the fixed source edit. Keep both
+raw and patch views in parser tests. Check the requested base, merge base and head in the metadata
+published by acceptance. For a new edit, copy the baseline for the selected Git object format and
 read a fresh source identity after committing.
+
+The [workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInWorkflowTests.cs)
+prepare each history only through the last required stage. A source-only case can borrow the
+patch checkout without running capture, composition or acceptance. Publish prerequisite payloads
+in the case's own store before testing replacement. For transport faults, copy the original native
+capture before changing any bytes. Run the clean verification before the source-change probe
+on the same accepted generation and check its files after each read.
+
 The [platform parity tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInParityTests.cs)
 capture the primary and import all three supplements once for composition fault cases. Compose
 once for cases that need a valid report to modify. The receipt binds the policy and input manifest
@@ -158,8 +175,9 @@ deadline. Each case creates its own policy, reports and output store. For a diff
 then commit and verify a new Git identity. Stage new paths explicitly for additions and renames.
 Tracked replacements can use a single `git commit --all`.
 
-For a rejection case, finish all checkout edits before preparing the capture and composition.
-The [fixture query runner](../Cli/ForgeTrust.AppSurface.Cli.Tests/VisualBaselineQueries.cs)
+For screenshot and applicability rejection cases, finish all checkout edits before preparing
+the primary capture, optional synthetic supplement and composition.
+The [fixture query runner](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureQueries.cs)
 reuses successful Git and SDK identity responses within that setup. Its seven processes cover
 the Git version, configuration, repository metadata, HEAD, status, index and SDK version.
 Keep each case's reports and published files outside the checkout. Run public acceptance and
@@ -172,6 +190,11 @@ before any restore. Copying `obj` would carry absolute paths into other cases. E
 its own Git and SDK operations against the private tree when the scenario requires them.
 Submodule cases clone a common read-only remote. Keep the gitlink, replacement refs and index
 flags in each private checkout. Restore the pinned test project only after installing the submodule.
+Use the successful primary collection with a clean inactive submodule to supply the consumer
+binaries for the stale-build check. Commit a failing test in that checkout. Check that refusal
+of `--no-build` preserves the old assembly and that a forced rebuild replaces it, records the
+failed project and leaves the native capture unpublished.
+
 The [v3 diff tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInV3DiffTests.cs) create one
 Git history per object format. Check every spelling, rename and deletion against the same mixed
 patch, then use separate comparisons for the empty commit and the annotated tag. Build trees

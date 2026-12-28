@@ -540,7 +540,7 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
     internal sealed record History(string Root, string Base, string Head, string Tree, string OldPng, string NewPng)
     {
         /// <summary>Shares only successful Git text queries, before each reader injects its own faults.</summary>
-        internal VisualBaselineQueries Queries { get; } = new();
+        internal CoverageFanInFixtureQueries Queries { get; } = new();
     }
 
     private sealed class DiffFixture : IDisposable
@@ -603,7 +603,7 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
     }
 
     private sealed class VisualBaselineProcessRunner(
-        VisualBaselineQueries queries,
+        CoverageFanInFixtureQueries queries,
         IReadOnlyDictionary<string, byte[]> blobContents,
         BlobReadFailure? failure,
         bool missingBlobInventory,

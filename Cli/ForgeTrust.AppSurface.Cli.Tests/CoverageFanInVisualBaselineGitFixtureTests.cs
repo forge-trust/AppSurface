@@ -1,7 +1,4 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using CliWrap;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
@@ -65,7 +62,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             var parent = await CopyToAsync(repository);
             WriteReplacement(repository, changeSource);
             var source = await CommitTrackedChangesAsync(repository);
-            var hash = await Fixture.ReadPatchHashAsync(repository, parent.Commit, source.Commit);
+            var hash = await CoverageFanInFixtureSource.ReadPatchHashAsync(repository, parent.Commit, source.Commit);
             return new(repository, parent.Commit, source, hash);
         }
 
@@ -416,23 +413,8 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         {
             await File.WriteAllTextAsync(ReportPath, report);
             var expected = CoveragePolicyEncoding.CreateExpected(Policy);
-            var queries = new VisualBaselineQueries();
-            var writers = CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null);
-
-            await PublishAsync("capture", new(expected, Repository, Captured,
-                CoveragePath: ReportPath, TimingsPath: TimingsPath));
-            await PublishAsync("compose", new(expected, Repository, Composed,
-                PrimaryCaptureDirectory: Captured, SupplementaryCaptureDirectories: []));
-
-            async Task PublishAsync(string operation, CoverageFanInEngineRequest request)
-            {
-                var result = await CoverageFanInEngine.ExecuteAsync(operation, request with { IdentityRunner = queries },
-                    writers, CancellationToken.None);
-                Assert.Equal("Succeeded", result.Outcome);
-                Assert.True(result.Committed);
-                // Git version, configuration, metadata, HEAD, status, index and SDK version.
-                Assert.Equal(7, queries.Launches);
-            }
+            await CoverageFanInFixtureQueries.PrepareRejectionAsync(new(expected, Repository, Captured,
+                CoveragePath: ReportPath, TimingsPath: TimingsPath), Composed);
         }
 
         internal CoverageAcceptRequest AcceptRequest() => new(Policy, Repository, Captured, [], Composed, Accepted);
@@ -441,53 +423,6 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
 
         internal Task<string> ReadPatchHashAsync() => _preparedHash is { } hash
             ? Task.FromResult(hash)
-            : ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
-
-        /// <summary>Computes the expected patch hash with an independent Git invocation.</summary>
-        internal static async Task<string> ReadPatchHashAsync(string repository, string baseCommit, string head)
-        {
-            var nullDevice = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
-            var args = new List<string>
-            {
-                "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
-                "-c", "core.attributesFile=" + nullDevice, "-c", "diff.renames=true", "-c", "diff.renameLimit=1000",
-                "-c", "diff.orderFile=" + nullDevice, "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false",
-                "-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                "--no-relative", "--no-renames", "--find-renames=50%", "--no-rename-empty", "-l1000",
-                "--diff-algorithm=myers", "--no-indent-heuristic", "--ignore-submodules=none", "--submodule=short",
-                "--patch", "--unified=0", "--inter-hunk-context=0", "--full-index", "--src-prefix=a/",
-                "--dst-prefix=b/", "--output-indicator-new=+", "--output-indicator-old=-",
-                "--output-indicator-context= ", baseCommit, head, "--"
-            };
-            // The expected patch is an independent Git invocation against the committed attributes.
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var environment = Environment.GetEnvironmentVariables().Keys.Cast<string>()
-                .Where(name => name.StartsWith("GIT_", comparison))
-                .ToDictionary(name => name, _ => (string?)null, StringComparer.Ordinal);
-
-            environment["GIT_CONFIG_NOSYSTEM"] = "1";
-            environment["GIT_CONFIG_GLOBAL"] = nullDevice;
-            environment["GIT_CONFIG_SYSTEM"] = nullDevice;
-            environment["GIT_ATTR_NOSYSTEM"] = "1";
-            environment["GIT_ATTR_SOURCE"] = head;
-            environment["GIT_TERMINAL_PROMPT"] = "0";
-            environment["GIT_OPTIONAL_LOCKS"] = "0";
-            environment["GIT_NO_LAZY_FETCH"] = "1";
-            environment["LC_ALL"] = "C";
-            environment["LANG"] = "C";
-            using var output = new MemoryStream();
-            using var error = new MemoryStream();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var result = await CliWrap.Cli.Wrap("git")
-                .WithWorkingDirectory(repository)
-                .WithArguments(args)
-                .WithEnvironmentVariables(environment)
-                .WithStandardOutputPipe(PipeTarget.ToStream(output))
-                .WithStandardErrorPipe(PipeTarget.ToStream(error))
-                .WithValidation(CommandResultValidation.None)
-                .ExecuteAsync(timeout.Token);
-            Assert.True(result.ExitCode == 0, Encoding.UTF8.GetString(error.ToArray()));
-            return Convert.ToHexStringLower(SHA256.HashData(output.ToArray()));
-        }
+            : CoverageFanInFixtureSource.ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
     }
 }
