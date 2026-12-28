@@ -124,7 +124,7 @@ custody and account deletion. Neither case publishes a claim.
 Select one private image in [ObservationQualification.props](../../../ObservationQualification.props).
 The [supervisor](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxWorkerProcess.Shutdown.cs)
 records the original worker PID and start ticks, the two completed stops, the stopped unit,
-an empty process group and EOF on both output streams. [Readback](records-shutdown.py) compares
+an empty process group and EOF on both output streams. [Readback](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/records-shutdown.py) compares
 the record with the live worker sample, run and build identities, account IDs and terminal result.
 A generic failure, an incomplete observation or a result from another build fails the job.
 
