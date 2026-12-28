@@ -13,6 +13,9 @@ PRIVATE_CASES = {
     "N07": ("lifecycle", "quarantined"),
     "N08": ("lifecycle", "removed"),
     "N09": ("lifecycle", "removed"),
+    "N10": ("shutdown", "quarantined"),
+    "N11": ("shutdown", "quarantined"),
+    "N12": ("shutdown", "removed"),
 }
 SELECTORS = ("None", *PRIVATE_CASES)
 TEMPLATE = "procedures/slot/checkpoint-none.sh.in"
@@ -89,10 +92,61 @@ def _expand_fragments(template, fragments, read_pinned_source):
     return template
 
 
+def _descriptor(script, *, in_custody):
+    # The descriptor belongs to the worker group until ordinary root custody seals it.
+    script = _replace(script, b"@DESCRIPTOR_STAT@", b"%u:%g:%a:%h" if in_custody else b"%u:%a:%h")
+    return _replace(script, b"@DESCRIPTOR_OWNER@", b"0:0:400:1" if in_custody else b"0:440:1")
+
+
+def _verify_success(read_pinned_source, *, descendant):
+    verify = read_pinned_source("procedures/slot/verify-none.sh")
+    if not descendant:
+        return _replace(verify, b"@SUCCESS_STDERR@", b"! -s $log/n01.stderr")
+    verify = _replace(verify, b"@SUCCESS_STDERR@",
+                      b'-s $log/n01.stderr && $(bounded stat -c %s "$log/n01.stderr") -le 4097')
+    descriptor = read_pinned_source("procedures/slot/verify-descriptor.sh")
+    return verify + _replace(read_pinned_source("procedures/slot/verify-descendant.sh"),
+                             b"@CUSTODY_DESCRIPTOR@\n", _descriptor(descriptor, in_custody=True))
+
+
+def _quarantine(outcome, descriptor_template, read_pinned_source):
+    quarantine = read_pinned_source("procedures/slot/verify-collision.sh")
+    if descriptor_template is None:
+        descriptor = (b'descriptor=$workspace/worker/worker-control.json\n'
+                      b'[[ ! -e $descriptor && ! -L $descriptor ]] || fail pending-descriptor\n')
+        group = b""
+    else:
+        descriptor = _descriptor(descriptor_template, in_custody=False)
+        group = b' && $(bounded stat -c %g "$descriptor") == "${gids[0]}"'
+    quarantine = _replace(quarantine, b"@SLOT_DESCRIPTOR@\n", descriptor)
+    quarantine = _replace(quarantine, b"@SLOT_GROUP@", group)
+    return _replace(quarantine, b"@SLOT_OUTCOME@\n", outcome)
+
+
+def _verify_failure(case, family, disposition, read_pinned_source):
+    verify = read_pinned_source("procedures/slot/verify-outcome.sh")
+    descriptor_template = None if case == "N10" else read_pinned_source("procedures/slot/verify-descriptor.sh")
+    if disposition == "quarantined":
+        verify = _quarantine(verify, descriptor_template, read_pinned_source)
+    if family == "shutdown":
+        return verify + read_pinned_source("procedures/slot/verify-no-output.sh")
+    if family == "broker":
+        return verify + read_pinned_source("procedures/slot/verify-broker.sh")
+    if family == "lifecycle":
+        lifecycle = read_pinned_source("procedures/slot/verify-lifecycle.sh")
+        lifecycle = _replace(lifecycle, b"@LIFECYCLE_CASE@", case.encode("ascii"))
+        # Preserve the reviewed indentation and terminal LF of the existing lifecycle script.
+        descriptor = _descriptor(descriptor_template, in_custody=True)
+        indented = b"".join(b" " + line for line in descriptor.splitlines(keepends=True))
+        lifecycle = _replace(lifecycle, b"@CUSTODY_DESCRIPTOR@\n", indented)
+        return _replace(lifecycle, b"@SLOT_PRECHECKS@\n", verify)
+    return verify
+
+
 def _slot_fragments(case, read_pinned_source):
     if case == "None":
         return (read_pinned_source("procedures/slot/result-none.sh"),
-                read_pinned_source("procedures/slot/verify-none.sh"),
+                _verify_success(read_pinned_source, descendant=False),
                 "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES")
 
     family, disposition = PRIVATE_CASES[case]
@@ -101,16 +155,10 @@ def _slot_fragments(case, read_pinned_source):
     result = _replace(result, b"@SLOT_FAMILY@", family.encode("ascii"))
     result = _replace(result, b"@SLOT_ACCOUNT_DISPOSITION@", disposition.encode("ascii"))
 
-    verify = read_pinned_source("procedures/slot/verify-outcome.sh")
-    if disposition == "quarantined":
-        quarantine = read_pinned_source("procedures/slot/verify-collision.sh")
-        verify = _replace(quarantine, b"@SLOT_OUTCOME@\n", verify)
-    if family == "broker":
-        verify += read_pinned_source("procedures/slot/verify-broker.sh")
-    elif family == "lifecycle":
-        lifecycle = read_pinned_source("procedures/slot/verify-lifecycle.sh")
-        lifecycle = _replace(lifecycle, b"@LIFECYCLE_CASE@", case.encode("ascii"))
-        verify = _replace(lifecycle, b"@SLOT_PRECHECKS@\n", verify)
+    if case == "N12":
+        verify = _verify_success(read_pinned_source, descendant=True)
+    else:
+        verify = _verify_failure(case, family, disposition, read_pinned_source)
     return result, verify, f"{case}_SLOT_{family.upper()}_TERMINAL"
 
 
@@ -145,7 +193,7 @@ def materialize(case, read_pinned_source):
     template = _replace(template, b"@SLOT_SELECTOR@", case.encode("ascii"))
     template = _expand_fragments(template, FRAGMENTS_BEFORE_MANIFEST, read_pinned_source)
     template = _replace(template, b"@N04_OBSERVER@\n", _broker_observer(case, read_pinned_source))
-    template = _replace(template, b"@SLOT_EXIT@", b"0" if case == "None" else b"1")
+    template = _replace(template, b"@SLOT_EXIT@", b"0" if case in ("None", "N12") else b"1")
     cases = json.loads(read_pinned_source(MANIFEST).decode("utf-8"), object_pairs_hook=_unique)
     _need(type(cases) is dict and set(cases) == set(SELECTORS), "checkpoint-template-cases")
     data = cases[case]

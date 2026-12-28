@@ -13,6 +13,7 @@ SLOT = (
 )
 DISPATCHERS = {
     "None": SLOT, "N04": SLOT, "N05": SLOT, "N06": SLOT, "N07": SLOT, "N08": SLOT, "N09": SLOT,
+    "N10": SLOT, "N11": SLOT, "N12": SLOT,
 }
 
 

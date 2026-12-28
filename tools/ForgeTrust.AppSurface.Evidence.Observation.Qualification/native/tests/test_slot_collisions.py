@@ -18,7 +18,7 @@ from procedures.slot import bridge
 
 from . import REPOSITORY, ROOT, load_script
 from .fixture_test_support import CapturedProcedures, peer_members, retained_archive, write_command_receipts
-from .slot_test_support import slot_identity
+from .slot_test_support import SHUTDOWN, shutdown_members, slot_identity
 
 
 MARKER = b"ASEVDOBS:Allocate:Io\n"
@@ -106,12 +106,20 @@ def replace_frame(members, index, raw):
 LIFECYCLE_CONTROLS = r"""
 set -euo pipefail
 private=$1; log=$private; observed=0; launch_pid=; n01=1; defect=$2; fixture_case=$3
+if [[ $fixture_case == N12 ]]; then n01=0; fi
 worker_live_stdout=$log/observer.stdout; worker_live_stderr=$log/observer.stderr
 names=(worker subject results)
 fail() { echo "$1" >&2; exit 1; }
 absolute() { [[ ! -L $1 ]] || fail symlink; }
 remaining() { :; }
 absent_accounts() { :; }
+# The fixture expects GNU wc's unpadded single count.
+wc() { command wc "$@" | tr -d ' '; }
+pin_file() {
+ local digest
+ digest=$(sha256sum "$1")
+ [[ ${digest:0:64} == "$2" ]] || fail file-digest
+}
 try_bounded() {
  [[ $1 == getent ]] || fail operation
  if [[ $defect == reused && $3 == 65014 ]]; then return 0; fi
@@ -119,7 +127,7 @@ try_bounded() {
 }
 bounded() {
  case $1 in
-  jq|cmp) "$@" ;;
+  jq|cmp|sha256sum|cp|chmod) "$@" ;;
   getent)
    case "$2:$3" in
     group:worker|group:65011) echo worker:x:65011: ;;
@@ -130,7 +138,10 @@ bounded() {
     *) fail lookup ;;
    esac ;;
   dd) cp "$descriptor" "$private/negative-descriptor.json" ;;
-  find) if [[ $defect == occupied-* && $3 == "$workspace/${defect#occupied-}" ]]; then printf x; fi ;;
+  find)
+   if [[ $fixture_case == N12 && $3 == "$workspace/output/evidence" ]]; then
+    for _ in "$3"/*; do printf x; done
+   elif [[ $defect == occupied-* && $3 == "$workspace/${defect#occupied-}" ]]; then printf x; fi ;;
   stat)
    case $3 in
     %s) echo 512 ;;
@@ -138,7 +149,7 @@ bounded() {
     %u:%a:%h) echo 0:440:1 ;;
     %g) echo 65011 ;;
     %u:%g:%a)
-     if [[ $fixture_case != N07 && $fixture_case != N04 ]]; then echo 0:0:700
+     if [[ $fixture_case == N08 || $fixture_case == N09 ]]; then echo 0:0:700
      elif [[ $4 == "$workspace" ]]; then echo 0:65011:750
      else echo 65010:65011:700; fi ;;
     %u:%g:%f:%h:%i)
@@ -164,15 +175,34 @@ bounded() {
 """
 
 
+LIFECYCLE_FAILURES = {
+    "N04": {"substituted-control.sock": "n04-peer-identity", "substituted-n04.sock": "n04-peer-identity",
+            "occupied-output": "n04-publication", "occupied-raw-results": "n04-publication"},
+    "N07": {"substituted": "slot-identity", "occupied-output": "slot-nonempty"},
+    "N08": {"substituted": "slot-identity", "occupied-output": "slot-nonempty", "reused": "slot-lifecycle-nss"},
+    "N09": {"substituted": "slot-identity", "occupied-output": "slot-unexpected-output", "reused": "slot-lifecycle-nss"},
+    "N10": {"occupied-output": "shutdown-publication", "occupied-raw-results": "shutdown-publication",
+            "descriptor": "pending-descriptor"},
+    "N11": {"occupied-output": "shutdown-publication", "occupied-raw-results": "shutdown-publication"},
+    "N12": {"reused": "descendant-nss", "extra-file": "final-file-set",
+            "bad-summary": "N01-summary", "occupied-raw-results": "final-workspace"},
+}
+
+
 def prepare_lifecycle_workspace(root, case, members):
     for name in ("worker", "output", "raw-results", "output-original"):
         (root / name).mkdir()
-    if case == "N09":
+    if case in ("N09", "N12"):
         (root / "output/evidence").mkdir()
+    if case == "N12":
+        (root / "n01.stdout").write_bytes(members["logs/n01.stdout"])
+        for name in ("evidence-plan.json", "evidence-manifest.json", "evidence-summary.json"):
+            (root / "output/evidence" / name).write_bytes(members["raw-" + name])
     if case == "N04":
         for name in ("observer.stdout", "observer.stderr"):
             (root / name).write_bytes(members["logs/" + name])
-    (root / "worker/worker-control.json").write_bytes(members["negative-descriptor.json"])
+    if case != "N10":
+        (root / "worker/worker-control.json").write_bytes(members["negative-descriptor.json"])
     (root / "worker-live.json").write_bytes(members["worker-live.json"])
     (root / "n01.stderr").write_bytes(members["logs/n01.stderr"])
 
@@ -207,7 +237,7 @@ class SlotCollisionTests(CapturedProcedures):
 
     def members(self, case):
         script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
-        data = slot_identity(worker_stderr(case))
+        data = slot_identity() if case in SHUTDOWN else slot_identity(worker_stderr(case))
         descriptor = json.loads(data["descriptor_raw"])
         source = descriptor["subject_revision"]
         base = descriptor["base_revision"]
@@ -217,7 +247,7 @@ class SlotCollisionTests(CapturedProcedures):
         writer, _ = rendered_slot(rendered, "@SLOT_RESULT@\n").split(' >"$private/fixture-result.pending"')
         writer = 'try_bounded() { "$@"; }\n' + writer
         env = dict(G=gen, source_revision=source, base_revision=base, n03_helper_generation="9" * 32,
-                   n01="1", n02="1", n03_exit="0", policy_sha=data["policy_sha256"],
+                   n01="0" if case == "N12" else "1", n02="1", n03_exit="0", policy_sha=data["policy_sha256"],
                    n03_result_sha256=bridge.sha(peer["logs/n03/result.json"]),
                    owner=f"appsurface-evidence-owner-{gen}.service", worker=descriptor["unit"])
         result = subprocess.check_output(["bash", "-c", writer], env=env, timeout=5)
@@ -227,9 +257,13 @@ class SlotCollisionTests(CapturedProcedures):
         members = {**peer, "fixture-result.json": result, "worker-live.json": bridge.canonical(data["live"]),
                    "fixture-stdout.log": (terminal + "\n").encode(),
                    "request-policy.sha256": policy_record.encode(),
-                   "logs/n01.stdout": b"", "logs/n01.stderr": supervisor_stderr(case, data),
+                   "logs/n01.stdout": b"",
                    "negative-descriptor.json": data["descriptor_raw"],
                    "negative-account-ids.tsv": ("\t".join(map(str, data["account_ids"])) + "\n").encode()}
+        if case in SHUTDOWN:
+            shutdown_members(case, members, data, descriptor)
+        else:
+            members["logs/n01.stderr"] = supervisor_stderr(case, data)
         if case == "N04":
             members["logs/observer.stdout"] = bridge.canonical(dict(
                 schema="issue779-n04-peer-v1", generation=gen, broker_pid=OBSERVER_PID, broker_uid=0,
@@ -256,9 +290,14 @@ class SlotCollisionTests(CapturedProcedures):
                 for raw in (script, retainer, dispatch):
                     subprocess.run(["bash", "-n"], input=raw, check=True, timeout=5)
                 self.assertIn(b"--selector " + case.encode() + b" ", script)
-                self.assertIn(b"if ((n01 != 1)); then", script)
-                self.assertEqual(1, script.count(b"fail slot-worker-outcome"))
-                self.assertEqual(1, script.count(b"fail slot-streams"))
+                if case == "N12":
+                    self.assertIn(b"if ((n01 != 0)); then", script)
+                    self.assertIn(b"fail final-file-custody", script)
+                    self.assertIn(b"fail descendant-nss", script)
+                else:
+                    self.assertIn(b"if ((n01 != 1)); then", script)
+                    self.assertEqual(1, script.count(b"fail slot-worker-outcome"))
+                    self.assertEqual(1, script.count(b"fail slot-streams"))
                 records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
                 names = retainer.decode().split("\ninner=(", 1)[1].split(")", 1)[0].split()
                 self.assertEqual(records.ARCHIVE_NAMES, set(names) | {
@@ -293,7 +332,8 @@ class SlotCollisionTests(CapturedProcedures):
                 self.assertEqual(bridge.verify_packet(context, deadline=self.deadline), [
                     dict(case=case, passed=True, skipped=False, procedure_sha256=bridge.sha(script),
                          evidence_sha256=bridge.sha(bridge.canonical(packet)))])
-                (path / "retained/negative-descriptor.json").write_bytes(b"{}")
+                evidence = "worker-live.json" if case == "N10" else "negative-descriptor.json"
+                (path / "retained" / evidence).write_bytes(b"{}")
                 with self.assertRaisesRegex(ValueError, "packet-retained-bytes"):
                     bridge.verify_packet(context, deadline=self.deadline)
 
@@ -538,22 +578,19 @@ class SlotCollisionTests(CapturedProcedures):
                     records.validate({**members, "logs/n01.stderr": bad}, **identity)
 
     def test_lifecycle_shell_reaches_shared_peer_checks_only_after_terminal_verification(self):
-        for case in CHECKPOINTS:
+        for case in (*CHECKPOINTS, *SHUTDOWN):
             script, members, _ = self.members(case)
             verifier = lifecycle_verifier(script)
-            if case == "N04":
-                defects = {"none": None, "substituted-control.sock": "n04-peer-identity",
-                           "substituted-n04.sock": "n04-peer-identity", "occupied-output": "n04-publication",
-                           "occupied-raw-results": "n04-publication"}
-            else:
-                defects = {"none": None, "substituted": "slot-identity",
-                           "occupied-output": "slot-unexpected-output" if case == "N09" else "slot-nonempty"}
-                if case in CANCELLATIONS:
-                    defects["reused"] = "slot-lifecycle-nss"
-            for defect, expected in defects.items():
+            for defect, expected in (("none", None), *LIFECYCLE_FAILURES[case].items()):
                 with self.subTest(case=case, defect=defect), tempfile.TemporaryDirectory() as temp:
                     root = Path(temp)
                     prepare_lifecycle_workspace(root, case, members)
+                    if defect == "descriptor":
+                        (root / "worker/worker-control.json").touch()
+                    elif defect == "extra-file":
+                        (root / "output/evidence/extra").touch()
+                    elif defect == "bad-summary":
+                        (root / "n01.stdout").write_bytes(b"{}")
                     result = subprocess.run(["bash", "-c", verifier, "--", temp, defect, case],
                                             capture_output=True, text=True, timeout=5)
                     if expected is not None:
@@ -563,5 +600,64 @@ class SlotCollisionTests(CapturedProcedures):
                         continue
                     self.assertEqual(0, result.returncode, result.stderr)
                     self.assertEqual("peer-checks\n", result.stdout)
+                    if case == "N12":
+                        self.assertEqual(members["final-files.sha256"], (root / "final-files.sha256").read_bytes())
                     for name in ("negative-account-ids.tsv", "negative-descriptor.json"):
-                        self.assertEqual(members[name], (root / name).read_bytes())
+                        if name in members:
+                            self.assertEqual(members[name], (root / name).read_bytes())
+                        else:
+                            self.assertFalse((root / name).exists())
+
+    def test_shutdown_requires_original_join_terminal_observation_and_live_identity(self):
+        defects = {
+            "N10": dict(start_published=True, start_cancelled=False, late_job="/job/12"),
+            "N11": dict(callback="allocate", wait_committed=False, grace_seconds=0, ready_to_terminal_ms=4999,
+                        disposer_invoked=True),
+            "N12": dict(child_pid=123, child_ticks=987653, child_group="/system.slice/other.service",
+                        group_inode=0, populated_after_exit=False, output_joined_at_exit=True),
+        }
+        for case in SHUTDOWN:
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            frame = json.loads(members["logs/n01.stderr"].splitlines()[0])
+            invalid = dict(control="None", generation="0" * 32, source="f" * 40, base="a" * 40,
+                           workflow="other", entry_sha256="1" * 64, policy_sha256="0" * 64, accounts=[],
+                           descriptor_sha256="f" * 64, pid=777, ticks=9, unit="foreign", stopped="active",
+                           code=False, status=42, stops=1, group_empty=False, stdout_eof=False, stderr_eof=1,
+                           stderr_bytes=-1, stderr_sha256="invalid", native_authority=True, extra=True)
+            for field, value in (*invalid.items(), *defects[case].items()):
+                with self.subTest(case=case, field=field), self.assertRaises(ValueError):
+                    bad = dict(frame)
+                    if field in defects[case]:
+                        bad["observation"] = {**frame["observation"], field: value}
+                    else:
+                        bad[field] = value
+                    records.validate(replace_frame(members, 0, bridge.canonical(bad)), **identity)
+            for bad in (b"{}\n", b"{", b"x" * 4097 + b"\n",
+                        bridge.canonical(frame).replace(b"{", b'{"stops":2,', 1)):
+                with self.subTest(case=case, length=len(bad)), self.assertRaises(ValueError):
+                    records.validate(replace_frame(members, 0, bad), **identity)
+
+    def test_shutdown_cannot_substitute_generic_failures_or_partial_success(self):
+        for case in SHUTDOWN:
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            for name in ("logs/n01.stdout", "logs/n01.stderr", "worker-live.json",
+                         "negative-descriptor.json", "negative-account-ids.tsv", "final-files.sha256",
+                         "raw-evidence-plan.json", "raw-evidence-manifest.json", "raw-evidence-summary.json"):
+                with self.subTest(case=case, member=name), self.assertRaises(ValueError):
+                    records.validate({**members, name: b"{}\n"}, **identity)
+            if case != "N12":
+                with self.subTest(case=case), self.assertRaises(ValueError):
+                    records.validate(replace_frame(members, 1, b"{}\n"), **identity)
+                continue
+            # Even a consistently rehashed result must still be empty and informational.
+            name = "raw-evidence-manifest.json"
+            manifest = json.loads(members[name])
+            for field, value in (("Eligibility", "Trusted"), ("Metrics", {"CleanupCompleted": False}),
+                                 ("ResourceResults", [1]), ("ProducerResults", [1])):
+                raw = bridge.canonical({**manifest, field: value})
+                hashes = members["final-files.sha256"].replace(bridge.sha(members[name]).encode(),
+                                                              bridge.sha(raw).encode())
+                with self.subTest(field=field), self.assert_rejected("shutdown-manifest"):
+                    records.validate({**members, name: raw, "final-files.sha256": hashes}, **identity)

@@ -66,22 +66,22 @@
       "sha256": "fbfecba09c02bb864abc446d457eba9ecb12f3391cb4c0d80dbe21e446ebabdb"
     },
     {
-      "bytes": 725,
+      "bytes": 1034,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/checkpoint-fixtures.json",
-      "ported_sha256": "0393b4e0f1115d5b6aabfbbd97356a539ae639e863391489dd156a50ffc1d465",
-      "sha256": "0393b4e0f1115d5b6aabfbbd97356a539ae639e863391489dd156a50ffc1d465"
+      "ported_sha256": "879a0cbb270d38e56332f7c8087f9eb1e88b6ef44ce8231bb4e1955c68cac145",
+      "sha256": "879a0cbb270d38e56332f7c8087f9eb1e88b6ef44ce8231bb4e1955c68cac145"
     },
     {
-      "bytes": 8172,
+      "bytes": 10745,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fixture_source.py",
-      "ported_sha256": "48f63e7645860ec155ce83ebacebc93ebfa12d947a811337a0233444bbcac056",
-      "sha256": "48f63e7645860ec155ce83ebacebc93ebfa12d947a811337a0233444bbcac056"
+      "ported_sha256": "7185bac82729d2e68a378d0d3432cbaa25fe07637baa71b4220727a4758843f5",
+      "sha256": "7185bac82729d2e68a378d0d3432cbaa25fe07637baa71b4220727a4758843f5"
     },
     {
       "bytes": 2068,
@@ -183,13 +183,13 @@
       "sha256": "64fd34947b24121c7b571715b8610cc1bc1eed589adb7de0067ad00590aceca7"
     },
     {
-      "bytes": 3869,
+      "bytes": 3890,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/retainer_source.py",
-      "ported_sha256": "094a61b33f1e2f93377d3c45a05177adc6c3bff17017b1914a90ea11a0f4f71e",
-      "sha256": "094a61b33f1e2f93377d3c45a05177adc6c3bff17017b1914a90ea11a0f4f71e"
+      "ported_sha256": "703c2fa0ca5a8209ff4a5139efb8a7e6d85b84166fd39ebf47e5567563e965ec",
+      "sha256": "703c2fa0ca5a8209ff4a5139efb8a7e6d85b84166fd39ebf47e5567563e965ec"
     },
     {
       "bytes": 1774,
@@ -201,13 +201,13 @@
       "sha256": "c02ee176df3a0c7e4e03dbc4a46db60930f1a6c010b162d7dd12a95a4a910d5c"
     },
     {
-      "bytes": 1341,
+      "bytes": 1384,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/dispatcher_source.py",
-      "ported_sha256": "3768d6ea49a5a19ddbd495183508845e03264014dc2196dd23194e442327f6f6",
-      "sha256": "3768d6ea49a5a19ddbd495183508845e03264014dc2196dd23194e442327f6f6"
+      "ported_sha256": "b518c6fbf1076e247d3222b7942f4008a5d2799f11c4babe62acac794489b881",
+      "sha256": "b518c6fbf1076e247d3222b7942f4008a5d2799f11c4babe62acac794489b881"
     },
     {
       "bytes": 1874,
@@ -444,13 +444,13 @@
       "sha256": "99ae8313c21ec30bf034624c177497ab572ba91241614633254984ac3e81baed"
     },
     {
-      "bytes": 2041,
+      "bytes": 2037,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/verify-none.sh",
-      "ported_sha256": "8cc7b7a8842d091d308953a5d1f6b98a6add0843689b1844d32a032e976ea43b",
-      "sha256": "8cc7b7a8842d091d308953a5d1f6b98a6add0843689b1844d32a032e976ea43b"
+      "ported_sha256": "ad3ef9a45299ba7df68c82287632e5031c9451b68f1f4c605fd214facfe8eec4",
+      "sha256": "ad3ef9a45299ba7df68c82287632e5031c9451b68f1f4c605fd214facfe8eec4"
     },
     {
       "bytes": 815,
@@ -462,31 +462,31 @@
       "sha256": "3d39860822499e1b08c245e0fb3fd2118913b9bd285458a4b3615370dd3a6790"
     },
     {
-      "bytes": 1841,
+      "bytes": 1341,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/verify-collision.sh",
-      "ported_sha256": "140f1b676f9e5cde3c02a9c60a942404bc8e8bc5e51d756b06928904e3a3ae97",
-      "sha256": "140f1b676f9e5cde3c02a9c60a942404bc8e8bc5e51d756b06928904e3a3ae97"
+      "ported_sha256": "b4eb0e2843d8b0609086a9da72d7dd8da8af663a8b7615f7c96e050283b2e908",
+      "sha256": "b4eb0e2843d8b0609086a9da72d7dd8da8af663a8b7615f7c96e050283b2e908"
     },
     {
-      "bytes": 14194,
+      "bytes": 10803,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/records-collision.py",
-      "ported_sha256": "5f54d2e9b3a76575b4c00f78ee60787d0e9e6c6ed76f718817f7896dbca5fdde",
-      "sha256": "5f54d2e9b3a76575b4c00f78ee60787d0e9e6c6ed76f718817f7896dbca5fdde"
+      "ported_sha256": "c5dc3d943671b6f1099944b92afb5cfc723db117a2ecaf6beaa723a62c69fccd",
+      "sha256": "c5dc3d943671b6f1099944b92afb5cfc723db117a2ecaf6beaa723a62c69fccd"
     },
     {
-      "bytes": 14119,
+      "bytes": 14582,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/parsers/check_slot_identity.py",
-      "ported_sha256": "68b526a9e24face4af1f2b862b8d7248d56b46b1e4b74ea011b8797b3ecba849",
-      "sha256": "68b526a9e24face4af1f2b862b8d7248d56b46b1e4b74ea011b8797b3ecba849"
+      "ported_sha256": "82baf192140cac7d82ad08d655f4c632ca4cb5bfced03f944280d2f0e163ae2c",
+      "sha256": "82baf192140cac7d82ad08d655f4c632ca4cb5bfced03f944280d2f0e163ae2c"
     },
     {
       "bytes": 273,
@@ -498,13 +498,13 @@
       "sha256": "9c476636c8097edc9a2a04dd9b01a4cf46f0b6594681344d6dd5785cf25d0b75"
     },
     {
-      "bytes": 3426,
+      "bytes": 2961,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/verify-lifecycle.sh",
-      "ported_sha256": "5b365c8e29948bcb014e3959c0dfd33155eae60ee452b0a8504013a1024e4bb8",
-      "sha256": "5b365c8e29948bcb014e3959c0dfd33155eae60ee452b0a8504013a1024e4bb8"
+      "ported_sha256": "824d00dc4f0e7d1a51b31193390d0e075fa1a366c4cf38c6666dce53ca6ac2cc",
+      "sha256": "824d00dc4f0e7d1a51b31193390d0e075fa1a366c4cf38c6666dce53ca6ac2cc"
     },
     {
       "bytes": 104485,
@@ -559,6 +559,78 @@
       "port_status": "current-source-byte-exact-materialized-checkpoint",
       "ported_path": null,
       "sha256": "4db536d59f41f46b828777e6d55677bb52c8c6cef2c4fdd6308f7201a0de43b3"
+    },
+    {
+      "bytes": 495,
+      "historical_path": null,
+      "native_execution": false,
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
+      "ported_path": "procedures/slot/verify-descriptor.sh",
+      "ported_sha256": "8d820dd129e181b102ca30f8ae530688f4cbddeabb00a4957b3a8ce395c7dc9f",
+      "sha256": "8d820dd129e181b102ca30f8ae530688f4cbddeabb00a4957b3a8ce395c7dc9f"
+    },
+    {
+      "bytes": 811,
+      "historical_path": null,
+      "native_execution": false,
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
+      "ported_path": "procedures/slot/verify-descendant.sh",
+      "ported_sha256": "6d7aab1c974aaa10db7900b041cb98aa321ce871c9a506818403cf7b39d7844a",
+      "sha256": "6d7aab1c974aaa10db7900b041cb98aa321ce871c9a506818403cf7b39d7844a"
+    },
+    {
+      "bytes": 365,
+      "historical_path": null,
+      "native_execution": false,
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
+      "ported_path": "procedures/slot/verify-no-output.sh",
+      "ported_sha256": "37f5a3f579c3f2e73fe758a86cb09bca2d10778dd478fe4dc7a598aed9f01768",
+      "sha256": "37f5a3f579c3f2e73fe758a86cb09bca2d10778dd478fe4dc7a598aed9f01768"
+    },
+    {
+      "bytes": 4206,
+      "historical_path": null,
+      "native_execution": false,
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
+      "ported_path": "procedures/slot/records-private.py",
+      "ported_sha256": "c660c7a9b939020f04596ef9e7c5c44f97cd15064e96b74ea350231dce5e27e0",
+      "sha256": "c660c7a9b939020f04596ef9e7c5c44f97cd15064e96b74ea350231dce5e27e0"
+    },
+    {
+      "bytes": 6866,
+      "historical_path": null,
+      "native_execution": false,
+      "port_status": "current-source-adapter-parser-custody-or-provenance-data",
+      "ported_path": "procedures/slot/records-shutdown.py",
+      "ported_sha256": "b79c4114e2906cbf1806129938f884a15c3b9021a81081031e93f570d882b572",
+      "sha256": "b79c4114e2906cbf1806129938f884a15c3b9021a81081031e93f570d882b572"
+    },
+    {
+      "bytes": 101041,
+      "historical_path": null,
+      "materialized_path": "procedures/slot/checkpoint-n10.sh",
+      "materialized_sha256": "2a7e845f604ae6fbe0c7719d52db836c774f2435a53ccb886b53beae43427eeb",
+      "port_status": "current-source-byte-exact-materialized-checkpoint",
+      "ported_path": null,
+      "sha256": "2a7e845f604ae6fbe0c7719d52db836c774f2435a53ccb886b53beae43427eeb"
+    },
+    {
+      "bytes": 101452,
+      "historical_path": null,
+      "materialized_path": "procedures/slot/checkpoint-n11.sh",
+      "materialized_sha256": "44080359ca7f68776fab3269b4cd41ebef8ee312fc4d3b2feaffca9f243965f0",
+      "port_status": "current-source-byte-exact-materialized-checkpoint",
+      "ported_path": null,
+      "sha256": "44080359ca7f68776fab3269b4cd41ebef8ee312fc4d3b2feaffca9f243965f0"
+    },
+    {
+      "bytes": 102345,
+      "historical_path": null,
+      "materialized_path": "procedures/slot/checkpoint-n12.sh",
+      "materialized_sha256": "9ce8bdef59026a702bab9096d64f660172a86b825e0744d4bd0faa2d79c19904",
+      "port_status": "current-source-byte-exact-materialized-checkpoint",
+      "ported_path": null,
+      "sha256": "9ce8bdef59026a702bab9096d64f660172a86b825e0744d4bd0faa2d79c19904"
     }
   ],
   "historical_harness": "0c34f22388d4d35db94765d211213054a42f91e0",
@@ -615,11 +687,13 @@
         "procedures/parsers/inspect_retained_archive.py",
         "procedures/slot/result-allocation.sh",
         "procedures/slot/verify-collision.sh",
+        "procedures/slot/records-private.py",
         "procedures/slot/records-collision.py",
         "procedures/parsers/check_slot_identity.py",
         "procedures/slot/verify-outcome.sh",
         "procedures/slot/observe-broker.py",
-        "procedures/slot/verify-broker.sh"
+        "procedures/slot/verify-broker.sh",
+        "procedures/slot/verify-descriptor.sh"
       ]
     },
     "N05": {
@@ -672,9 +746,11 @@
         "procedures/parsers/inspect_retained_archive.py",
         "procedures/slot/result-allocation.sh",
         "procedures/slot/verify-collision.sh",
+        "procedures/slot/records-private.py",
         "procedures/slot/records-collision.py",
         "procedures/parsers/check_slot_identity.py",
-        "procedures/slot/verify-outcome.sh"
+        "procedures/slot/verify-outcome.sh",
+        "procedures/slot/verify-descriptor.sh"
       ]
     },
     "N06": {
@@ -727,9 +803,11 @@
         "procedures/parsers/inspect_retained_archive.py",
         "procedures/slot/result-allocation.sh",
         "procedures/slot/verify-collision.sh",
+        "procedures/slot/records-private.py",
         "procedures/slot/records-collision.py",
         "procedures/parsers/check_slot_identity.py",
-        "procedures/slot/verify-outcome.sh"
+        "procedures/slot/verify-outcome.sh",
+        "procedures/slot/verify-descriptor.sh"
       ]
     },
     "N07": {
@@ -782,10 +860,12 @@
         "procedures/parsers/inspect_retained_archive.py",
         "procedures/slot/result-allocation.sh",
         "procedures/slot/verify-collision.sh",
+        "procedures/slot/records-private.py",
         "procedures/slot/records-collision.py",
         "procedures/parsers/check_slot_identity.py",
         "procedures/slot/verify-outcome.sh",
-        "procedures/slot/verify-lifecycle.sh"
+        "procedures/slot/verify-lifecycle.sh",
+        "procedures/slot/verify-descriptor.sh"
       ]
     },
     "N08": {
@@ -837,10 +917,12 @@
         "procedures/fragments/observation-policy-staging.sh",
         "procedures/parsers/inspect_retained_archive.py",
         "procedures/slot/result-allocation.sh",
+        "procedures/slot/records-private.py",
         "procedures/slot/records-collision.py",
         "procedures/parsers/check_slot_identity.py",
         "procedures/slot/verify-outcome.sh",
-        "procedures/slot/verify-lifecycle.sh"
+        "procedures/slot/verify-lifecycle.sh",
+        "procedures/slot/verify-descriptor.sh"
       ]
     },
     "N09": {
@@ -892,10 +974,184 @@
         "procedures/fragments/observation-policy-staging.sh",
         "procedures/parsers/inspect_retained_archive.py",
         "procedures/slot/result-allocation.sh",
+        "procedures/slot/records-private.py",
         "procedures/slot/records-collision.py",
         "procedures/parsers/check_slot_identity.py",
         "procedures/slot/verify-outcome.sh",
-        "procedures/slot/verify-lifecycle.sh"
+        "procedures/slot/verify-lifecycle.sh",
+        "procedures/slot/verify-descriptor.sh"
+      ]
+    },
+    "N10": {
+      "cases": [
+        "N10"
+      ],
+      "native_ready": true,
+      "procedures": [
+        "procedures/slot/adapter.py",
+        "procedures/staging.py",
+        "procedures/slot/checkpoint-none.sh.in",
+        "procedures/fixture_source.py",
+        "procedures/checkpoint-fixtures.json",
+        "procedures/fragments/verify-tree-unbatched.sh",
+        "procedures/fragments/verify-tree.sh",
+        "procedures/fragments/validate-node-inventory.sh",
+        "procedures/fragments/batch-parse-snapshot.sh",
+        "procedures/fragments/ordinary-os-batch-full-pass.sh",
+        "procedures/fragments/owned-process-groups.sh",
+        "procedures/retainer_source.py",
+        "procedures/slot/retain-none.sh.in",
+        "procedures/fragments/retainer-prefix.sh",
+        "procedures/dispatcher_source.py",
+        "procedures/slot/dispatch.sh.in",
+        "procedures/fragments/dispatcher-prefix.sh",
+        "procedures/fragments/retainer-suffix.sh",
+        "procedures/fragments/retainer-setup.sh",
+        "procedures/fragments/retainer-exit.sh",
+        "procedures/command_receipts.py",
+        "procedures/parsers/check_n03_result.py",
+        "procedures/fragments/n03-run-body.sh.in",
+        "procedures/fragments/n03-n01-run.sh",
+        "procedures/fragments/worker-live-observer-start.sh",
+        "procedures/fragments/ordinary-os-audit-definitions.sh",
+        "procedures/fragments/ordinary-os-audit-input.sh",
+        "procedures/fragments/normal-exit-preflight.sh.in",
+        "procedures/fragments/normal-exit-staging.sh",
+        "procedures/fragments/os-audit-schema.sh",
+        "procedures/fragments/runtime-elf-closure.sh",
+        "procedures/fragments/observation-request-preparation.sh",
+        "procedures/fragments/n02-observation.sh",
+        "procedures/fragments/fixture-root-preflight.sh",
+        "procedures/fragments/fixture-workspace-layout.sh",
+        "procedures/fragments/batch-scratch-snapshot.sh",
+        "procedures/fragments/ordinary-os-batch-lookups.sh",
+        "procedures/fragments/ordinary-os-batch-parse-snapshot.sh",
+        "procedures/fragments/stage-copy-tree.sh",
+        "procedures/fragments/bounded-failure-reporting.sh.in",
+        "procedures/fragments/observation-policy-staging.sh",
+        "procedures/parsers/inspect_retained_archive.py",
+        "procedures/slot/result-allocation.sh",
+        "procedures/slot/records-private.py",
+        "procedures/parsers/check_slot_identity.py",
+        "procedures/slot/verify-outcome.sh",
+        "procedures/slot/records-shutdown.py",
+        "procedures/slot/verify-collision.sh",
+        "procedures/slot/verify-no-output.sh"
+      ]
+    },
+    "N11": {
+      "cases": [
+        "N11"
+      ],
+      "native_ready": true,
+      "procedures": [
+        "procedures/slot/adapter.py",
+        "procedures/staging.py",
+        "procedures/slot/checkpoint-none.sh.in",
+        "procedures/fixture_source.py",
+        "procedures/checkpoint-fixtures.json",
+        "procedures/fragments/verify-tree-unbatched.sh",
+        "procedures/fragments/verify-tree.sh",
+        "procedures/fragments/validate-node-inventory.sh",
+        "procedures/fragments/batch-parse-snapshot.sh",
+        "procedures/fragments/ordinary-os-batch-full-pass.sh",
+        "procedures/fragments/owned-process-groups.sh",
+        "procedures/retainer_source.py",
+        "procedures/slot/retain-none.sh.in",
+        "procedures/fragments/retainer-prefix.sh",
+        "procedures/dispatcher_source.py",
+        "procedures/slot/dispatch.sh.in",
+        "procedures/fragments/dispatcher-prefix.sh",
+        "procedures/fragments/retainer-suffix.sh",
+        "procedures/fragments/retainer-setup.sh",
+        "procedures/fragments/retainer-exit.sh",
+        "procedures/command_receipts.py",
+        "procedures/parsers/check_n03_result.py",
+        "procedures/fragments/n03-run-body.sh.in",
+        "procedures/fragments/n03-n01-run.sh",
+        "procedures/fragments/worker-live-observer-start.sh",
+        "procedures/fragments/ordinary-os-audit-definitions.sh",
+        "procedures/fragments/ordinary-os-audit-input.sh",
+        "procedures/fragments/normal-exit-preflight.sh.in",
+        "procedures/fragments/normal-exit-staging.sh",
+        "procedures/fragments/os-audit-schema.sh",
+        "procedures/fragments/runtime-elf-closure.sh",
+        "procedures/fragments/observation-request-preparation.sh",
+        "procedures/fragments/n02-observation.sh",
+        "procedures/fragments/fixture-root-preflight.sh",
+        "procedures/fragments/fixture-workspace-layout.sh",
+        "procedures/fragments/batch-scratch-snapshot.sh",
+        "procedures/fragments/ordinary-os-batch-lookups.sh",
+        "procedures/fragments/ordinary-os-batch-parse-snapshot.sh",
+        "procedures/fragments/stage-copy-tree.sh",
+        "procedures/fragments/bounded-failure-reporting.sh.in",
+        "procedures/fragments/observation-policy-staging.sh",
+        "procedures/parsers/inspect_retained_archive.py",
+        "procedures/slot/result-allocation.sh",
+        "procedures/slot/records-private.py",
+        "procedures/parsers/check_slot_identity.py",
+        "procedures/slot/verify-outcome.sh",
+        "procedures/slot/records-shutdown.py",
+        "procedures/slot/verify-collision.sh",
+        "procedures/slot/verify-no-output.sh",
+        "procedures/slot/verify-descriptor.sh"
+      ]
+    },
+    "N12": {
+      "cases": [
+        "N12"
+      ],
+      "native_ready": true,
+      "procedures": [
+        "procedures/slot/adapter.py",
+        "procedures/staging.py",
+        "procedures/slot/checkpoint-none.sh.in",
+        "procedures/fixture_source.py",
+        "procedures/checkpoint-fixtures.json",
+        "procedures/fragments/verify-tree-unbatched.sh",
+        "procedures/fragments/verify-tree.sh",
+        "procedures/fragments/validate-node-inventory.sh",
+        "procedures/fragments/batch-parse-snapshot.sh",
+        "procedures/fragments/ordinary-os-batch-full-pass.sh",
+        "procedures/fragments/owned-process-groups.sh",
+        "procedures/retainer_source.py",
+        "procedures/slot/retain-none.sh.in",
+        "procedures/fragments/retainer-prefix.sh",
+        "procedures/dispatcher_source.py",
+        "procedures/slot/dispatch.sh.in",
+        "procedures/fragments/dispatcher-prefix.sh",
+        "procedures/fragments/retainer-suffix.sh",
+        "procedures/fragments/retainer-setup.sh",
+        "procedures/fragments/retainer-exit.sh",
+        "procedures/command_receipts.py",
+        "procedures/parsers/check_n03_result.py",
+        "procedures/fragments/n03-run-body.sh.in",
+        "procedures/fragments/n03-n01-run.sh",
+        "procedures/fragments/worker-live-observer-start.sh",
+        "procedures/fragments/ordinary-os-audit-definitions.sh",
+        "procedures/fragments/ordinary-os-audit-input.sh",
+        "procedures/fragments/normal-exit-preflight.sh.in",
+        "procedures/fragments/normal-exit-staging.sh",
+        "procedures/fragments/os-audit-schema.sh",
+        "procedures/fragments/runtime-elf-closure.sh",
+        "procedures/fragments/observation-request-preparation.sh",
+        "procedures/fragments/n02-observation.sh",
+        "procedures/fragments/fixture-root-preflight.sh",
+        "procedures/fragments/fixture-workspace-layout.sh",
+        "procedures/fragments/batch-scratch-snapshot.sh",
+        "procedures/fragments/ordinary-os-batch-lookups.sh",
+        "procedures/fragments/ordinary-os-batch-parse-snapshot.sh",
+        "procedures/fragments/stage-copy-tree.sh",
+        "procedures/fragments/bounded-failure-reporting.sh.in",
+        "procedures/fragments/observation-policy-staging.sh",
+        "procedures/parsers/inspect_retained_archive.py",
+        "procedures/slot/result-allocation.sh",
+        "procedures/slot/records-private.py",
+        "procedures/parsers/check_slot_identity.py",
+        "procedures/slot/records-shutdown.py",
+        "procedures/slot/verify-none.sh",
+        "procedures/slot/verify-descendant.sh",
+        "procedures/slot/verify-descriptor.sh"
       ]
     },
     "None": {
@@ -961,6 +1217,9 @@
     "N06",
     "N07",
     "N08",
-    "N09"
+    "N09",
+    "N10",
+    "N11",
+    "N12"
   ]
 }

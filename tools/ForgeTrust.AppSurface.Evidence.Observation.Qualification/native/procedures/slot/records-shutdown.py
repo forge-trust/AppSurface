@@ -1,0 +1,125 @@
+"""Read back the original protected shutdown observations. No record grants authority."""
+
+import hashlib
+import json
+import re
+
+from baseline_records import decode, require
+from check_slot_identity import require_live_worker, require_worker_descriptor
+from private_records import ARCHIVE_NAMES, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
+
+
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _exact(actual, expected, category):
+    # Python equality alone treats True, 1 and 1.0 as the same value.
+    require(json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True), category)
+
+
+def _positive(value, limit):
+    require(type(value) is int and 0 < value <= limit, "shutdown-number")
+    return value
+
+
+def _publication(members):
+    summary = dict(ClaimKind="ObservationOnly", CleanupCompleted=True, Eligibility="Informational",
+                   ExecutionVerdict="Passed", Mode="Observation")
+    raw = members["logs/n01.stdout"]
+    require(0 < len(raw) <= 4096, "shutdown-summary")
+    _exact(decode(raw), summary, "shutdown-summary")
+    hashes = b""
+    for name in ("evidence-plan.json", "evidence-manifest.json", "evidence-summary.json"):
+        raw = members["raw-" + name]
+        require(0 < len(raw) <= 20971520, "shutdown-file")
+        value = decode(raw)
+        require(type(value) is dict, "shutdown-object")
+        hashes += f"{_digest(raw)}  {name}\n".encode()
+        if name == "evidence-manifest.json":
+            require(value["Metrics"]["CleanupCompleted"] is True and value["ResourceResults"] == []
+                    and value["ProducerResults"] == []
+                    and all(value[key] == summary[key] for key in summary if key != "CleanupCompleted"),
+                    "shutdown-manifest")
+    require(hashes == members["final-files.sha256"], "shutdown-files")
+
+
+def _root(members, case):
+    raw = members["logs/n01.stderr"]
+    frame, lf, tail = raw.partition(b"\n")
+    require(len(raw) <= 6144 and 0 < len(frame) <= 4096 and lf and b"\r" not in raw, "shutdown-frame")
+    if case == "N12":
+        require(not tail, "shutdown-success")
+        _publication(members)
+    else:
+        failure, lf, error = tail.partition(b"\n")
+        expected = ROOT_FAILURE if case == "N11" else dict(
+            ROOT_FAILURE, phase="WorkerStart", error_kind="Cancelled", diagnostic_code=None, control_failure=None)
+        require(lf and error == ROOT_ERROR, "shutdown-error")
+        _exact(decode(failure), expected, "shutdown-reason")
+    return decode(frame)
+
+
+def _observation(case, frame, group):
+    observation = frame["observation"]
+    code, status = frame["code"], frame["status"]
+    length, digest = frame["stderr_bytes"], frame["stderr_sha256"]
+    require(type(code) is int and type(status) is int and type(length) is int and 0 <= length <= 1024**2
+            and re.fullmatch("[0-9a-f]{64}", digest) and (length == 0) == (digest == _digest(b"")),
+            "shutdown-terminal")
+    if case == "N10":
+        job = observation["late_job"]
+        require(re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]{0,9}", job)
+                and (code, status) in ((2, 15), (2, 9), (1, 143)), "shutdown-pending")
+        return dict(late_job=job, start_published=False, start_cancelled=True)
+    if case == "N11":
+        elapsed = observation["ready_to_terminal_ms"]
+        minimum = len(b"ASEVDOBS-ENTERED:N11\nOwned Evidence callback or write remained active after its bounded grace.")
+        require(code in (2, 3) and status == 6 and length >= minimum
+                and type(elapsed) is int and elapsed >= 5000, "shutdown-stall")
+        return dict(callback="resolve", grace_seconds=5, ready_to_terminal_ms=elapsed,
+                    wait_committed=True, disposer_invoked=False)
+    child = _positive(observation["child_pid"], 2**31 - 1)
+    ticks = _positive(observation["child_ticks"], 2**64 - 1)
+    inode = _positive(observation["group_inode"], 2**64 - 1)
+    error = f"ASEVDOBS-CHILD:{child}\n".encode()
+    require((code, status) == (1, 0) and child != frame["pid"] and ticks >= frame["ticks"]
+            and length == len(error) and digest == _digest(error), "shutdown-descendant")
+    return dict(child_pid=child, child_ticks=ticks, child_group=group, group_inode=inode,
+                populated_after_exit=True, output_joined_at_exit=False)
+
+
+def validate(members, *, source, base, generation, case, workflow, entry_sha256):
+    """Bind shutdown, worker identity, account disposition and the case-specific terminal result."""
+    try:
+        require(case in ("N10", "N11", "N12"), "shutdown-case")
+        run, policy, ids = require_fixture_result(members, source=source, base=base, generation=generation, case=case)
+        require(run != "0" * 32, "shutdown-generation")
+        frame = _root(members, case)
+        unit = f"appsurface-evidence-worker-{run}.service"
+        group = "/system.slice/" + unit
+        pid = _positive(frame["pid"], 2**31 - 1)
+        ticks = _positive(frame["ticks"], 2**64 - 1)
+        live = members["worker-live.json"]
+        require(0 < len(live) <= 4096, "shutdown-live-size")
+        require_live_worker(decode(live), pid=pid, ticks=ticks, group=group, worker_uid=ids[0], worker_gid=ids[1])
+        descriptor_hash = None
+        if case == "N10":
+            require("negative-descriptor.json" not in members, "shutdown-unpublished")
+        else:
+            raw = members["negative-descriptor.json"]
+            descriptor = require_worker_descriptor(raw, run, policy, ids)
+            require(descriptor["worker_pid"] == pid and descriptor["subject_revision"] == source
+                    and descriptor["base_revision"] == base and descriptor["entry_sha256"] == entry_sha256
+                    and descriptor["workflow_identity"] == workflow, "shutdown-descriptor")
+            descriptor_hash = _digest(raw)
+        require(frame["stopped"] in ("inactive", "failed"), "shutdown-stopped")
+        _exact(frame, dict(schema="issue779-shutdown-v1", control=case, generation=run, source=source, base=base,
+                           workflow=workflow, entry_sha256=entry_sha256, policy_sha256=policy,
+                           descriptor_sha256=descriptor_hash, accounts=list(ids), pid=pid, ticks=ticks, unit=unit,
+                           status=frame["status"], code=frame["code"], stopped=frame["stopped"], stops=2,
+                           group_empty=True, stdout_eof=True, stderr_eof=True, stderr_bytes=frame["stderr_bytes"],
+                           stderr_sha256=frame["stderr_sha256"], observation=_observation(case, frame, group),
+                           native_authority=False), "shutdown-record")
+    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, json.JSONDecodeError, UnicodeError):
+        raise ValueError("shutdown-invalid-record") from None

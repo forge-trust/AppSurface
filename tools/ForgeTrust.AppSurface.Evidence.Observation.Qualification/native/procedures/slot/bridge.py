@@ -27,6 +27,9 @@ CASE_SETS = {
     "N07": ("N07",),
     "N08": ("N08",),
     "N09": ("N09",),
+    "N10": ("N10",),
+    "N11": ("N11",),
+    "N12": ("N12",),
 }
 QUALIFICATION_ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
 N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
@@ -139,11 +142,12 @@ def load_records(case, capture, source_root, *, deadline):
     need(case in CASE_SETS, "slot-case-selector")
     paths = {"check_n03_result": N03_RESULT_PARSER,
              "baseline_records": HERE / "records-none.py"}
-    if case != "None":
-        paths["check_slot_identity"] = C1 / "procedures/parsers/check_slot_identity.py"
-        paths["collision_records"] = HERE / "records-collision.py"
-    modules = load_modules(paths, capture, source_root, deadline=deadline)
-    return modules["baseline_records" if case == "None" else "collision_records"]
+    if case == "None":
+        return load_modules(paths, capture, source_root, deadline=deadline)["baseline_records"]
+    paths["check_slot_identity"] = C1 / "procedures/parsers/check_slot_identity.py"
+    paths["private_records"] = HERE / "records-private.py"
+    paths["case_records"] = HERE / ("records-shutdown.py" if case in ("N10", "N11", "N12") else "records-collision.py")
+    return load_modules(paths, capture, source_root, deadline=deadline)["case_records"]
 
 
 def save_archive(path, raw, *, deadline):

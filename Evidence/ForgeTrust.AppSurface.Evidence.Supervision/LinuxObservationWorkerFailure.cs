@@ -1,4 +1,5 @@
 using System.Text;
+using ForgeTrust.AppSurface.Evidence.Contracts;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision;
 
@@ -20,6 +21,9 @@ internal enum EvidenceAllocationPhase { None, BeforeAllocation, Allocation, Befo
 /// <summary>Transfers only closed diagnostics from the original joined stderr pump.</summary>
 internal static class LinuxObservationWorkerFailure
 {
+    internal const string CallbackEntered = "ASEVDOBS-ENTERED:N11";
+    internal const string DisposerInvoked = "ASEVDOBS-DISPOSED:N11";
+
     private const string Prefix = "ASEVDOBS:";
     private static readonly string[] Markers =
         (from phase in Enum.GetValues<LinuxObservationWorkerPhase>()
@@ -28,6 +32,12 @@ internal static class LinuxObservationWorkerFailure
 
     internal static string Mark(LinuxObservationWorkerPhase phase, EvidenceNativeObservationErrorKind error) =>
         $"{Prefix}{phase}:{error}";
+
+    /// <summary>Checks the N11 markers in the full joined stderr, independent of the terminal signal and elapsed time.</summary>
+    internal static bool HasStalledCallbackDiagnostic(ReadOnlySpan<byte> stderr) =>
+        stderr.StartsWith(Encoding.UTF8.GetBytes(CallbackEntered + "\n"))
+        && stderr.IndexOf(Encoding.UTF8.GetBytes(EvidenceWorkerExecution.CallbackGraceExpired)) >= 0
+        && stderr.IndexOf(Encoding.UTF8.GetBytes(DisposerInvoked)) < 0;
 
     internal static string? Read(SupervisionOutputReceipt? output)
     {
