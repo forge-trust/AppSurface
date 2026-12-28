@@ -141,12 +141,13 @@ internal sealed class RepositoryGitChanges
     internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken)
     {
         var paths = ParseFields(await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"));
-        // TestResults always gets a file-level query below. Checking whether its collapsed directory
-        // is itself ignored cannot affect that inventory and often costs an entire check-ignore process.
+        // Handle TestResults separately. Whether its collapsed directory matches check-ignore
+        // cannot tell us which files are inputs.
         var resultsDirectory = RepositoryEvidenceOutputLayout.TestResultsDirectory;
         var comparison = RepositoryPackageProjectPaths.PathComparison;
         var resultsPrefix = resultsDirectory + "/";
-        var inspectResults = paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison)) > 0;
+        var collapsedResults = paths.Contains(resultsPrefix, StringComparer.Ordinal);
+        var resultEntries = paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison));
         var directories = paths.Where(path => path.EndsWith('/')).ToArray();
         if (directories.Length > 0)
         {
@@ -160,7 +161,7 @@ internal sealed class RepositoryGitChanges
             paths.RemoveAll(path => path.EndsWith('/') && !ignored.Contains(path));
         }
 
-        if (!inspectResults)
+        if (resultEntries == 0 || (resultEntries == 1 && collapsedResults && ContainsOnlyManagedOutputs(root, cancellationToken)))
             return paths;
 
         // Package discovery can read ignored projects elsewhere in TestResults. Exclude the large
@@ -176,6 +177,41 @@ internal sealed class RepositoryGitChanges
             .ToHashSet(StringComparer.FromComparison(comparison));
         paths.AddRange(ParseFields(testResults).Where(path => !retainedArchives.Contains(path)));
         return paths;
+    }
+
+    /// <summary>Checks the exact managed layout afresh without descending into scratch or following links.</summary>
+    /// <remarks>Any other entry or an inconclusive read requires the file-level Git inventory.</remarks>
+    private static bool ContainsOnlyManagedOutputs(string root, CancellationToken token)
+    {
+        try
+        {
+            var parts = RepositoryEvidenceOutputLayout.LocalManagedDirectory.Split('/');
+            var directory = new DirectoryInfo(PathUtils.PathUnder(root, parts[0]));
+            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+            foreach (var part in parts.Skip(1))
+            {
+                token.ThrowIfCancellationRequested();
+                if (directory.EnumerateFileSystemInfos().Take(2).ToArray() is not [DirectoryInfo child] ||
+                    child.Name != part || child.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    return false;
+                directory = child;
+            }
+
+            foreach (var entry in directory.EnumerateFileSystemInfos())
+            {
+                token.ThrowIfCancellationRequested();
+                if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+                if (entry is DirectoryInfo
+                    ? entry.Name != RepositoryPackageProjectPaths.LocalEvidenceScratchName
+                    : !LocalEvidenceArchive.RetainedArchiveFileNames.Contains(entry.Name, StringComparer.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Resolves a workflow event's committed range and verifies that its head matches the checkout.</summary>

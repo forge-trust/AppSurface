@@ -324,8 +324,11 @@ When a package manager links to a source workspace, its Git-ignored build direct
 Installed dependency files, including executables, still count as inputs. On Unix,
 an execute-permission change also invalidates a retained pass. In the managed output directory, the
 reuse scan excludes the validator's retained archives and `.scratch/` tree and includes other
-ignored files. The [Git reader](./RepositoryGitChanges.cs) lists ignored files under `TestResults/`
-individually, even when Git reports the whole directory. It uses `git check-ignore` for other
+ignored files. When Git reports a single collapsed `TestResults/` directory, the
+[Git reader](./RepositoryGitChanges.cs) checks the directory entries down to the managed
+output directory on each scan. It skips a second Git query only if it finds just the expected
+directories and retained archive files. Any sibling, link, unreadable listing or directory
+named after an archive requires the file-level Git query. The reader uses `git check-ignore` for other
 directory entries because Git can also report a visible parent of an ignored file.
 If an ignored or inherited input is a named pipe or another non-regular file, an
 ignored directory falls outside the supported inventory, or the scan reaches its limits, the

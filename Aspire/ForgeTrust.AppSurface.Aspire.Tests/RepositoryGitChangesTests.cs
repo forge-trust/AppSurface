@@ -216,6 +216,8 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         foreach (var archive in retainedArchives)
             Write($"{localEvidence}/{archive}", "archive\n");
         Write($"{localEvidence}/.scratch/generated.csproj", "scratch\n");
+        Assert.Empty(await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None));
+
         Write($"{localEvidence}/custom/generated.csproj", "custom\n");
 
         var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
@@ -224,6 +226,24 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         foreach (var archive in retainedArchives)
             Assert.DoesNotContain($"{localEvidence}/{archive}", paths);
         Assert.Contains($"{localEvidence}/custom/generated.csproj", paths);
+    }
+
+    [Theory]
+    [InlineData("TestResults/.inputs")]
+    [InlineData("TestResults/repository-evidence/.inputs")]
+    [InlineData("TestResults/repository-evidence/local/.inputs")]
+    [InlineData("TestResults/repository-evidence/local/latest.zip/project.csproj")]
+    [InlineData("TestResults/repository-evidence/local/.scratch-copy/project.csproj")]
+    public async Task ListIgnoredPathsAsync_KeepsInputsOutsideTheExactManagedLayout(string input)
+    {
+        Initialize();
+        Write(".gitignore", "TestResults/\n");
+        Write("TestResults/repository-evidence/local/latest-plan.zip", "archive\n");
+        Write(input, "input\n");
+
+        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+
+        Assert.Equal([input], paths);
     }
 
     [Fact]
