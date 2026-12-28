@@ -156,8 +156,17 @@ share two read-only replacement histories, one with a measured source edit and o
 An independent Git process computes the expected patch hash once per history with a 30-second
 deadline. Each case creates its own policy, reports and output store. For a different edit, copy the committed tree, including its index and objects,
 then commit and verify a new Git identity. Stage new paths explicitly for additions and renames.
-Tracked replacements can use a single `git commit --all`. The
-[native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
+Tracked replacements can use a single `git commit --all`.
+
+For a rejection case, finish all checkout edits before preparing the capture and composition.
+The [fixture query runner](../Cli/ForgeTrust.AppSurface.Cli.Tests/VisualBaselineQueries.cs)
+reuses successful Git and SDK identity responses within that setup. Its seven processes cover
+the Git version, configuration, repository metadata, HEAD, status, index and SDK version.
+Keep each case's reports and published files outside the checkout. Run public acceptance and
+verification with live processes, and exercise the full public workflow in the success cases.
+Always use live processes for tests of checkout, environment or SDK changes.
+
+The [native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
 commit their two revisions once and [copy the repository](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#run-git-in-repository-fixtures)
 before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
 its own Git and SDK operations against the private tree when the scenario requires them.
@@ -209,8 +218,10 @@ The [social card tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/SocialCardRendere
 Chrome on the first render in the class. Each renderer owns its handler and cache, and each capture
 uses a new browser context. Keep tests of startup, cancellation and cross-origin cache behavior
 independent. The [PNG diff tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselinePngTests.cs)
-share read-only Git histories for screenshot, source-only and empty changes. Give each reader its
-own byte budget and fault injection so one failed read cannot affect another case.
+share read-only Git histories for screenshot, source-only and empty changes. An identical text
+query can reuse its result within one history. Charge the bytes to the current reader's budget,
+honor its cancellation token and inject failures after looking up the clean response. Keep blob
+requests, attribute overrides and deadlines private to each reader.
 
 In [Aspire compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs),
 consumers of the same source-built packages can share a compiler workspace. Verify each owner's
@@ -224,6 +235,16 @@ Exercise directory and project response files on separate owners alongside a pai
 projects. Give the two response files distinct symbols and check that neither reaches the batch.
 For nested builds, use independent parent globs so the children can share a batch. Check which
 parent sees the symbol and verify that neither child inherits it.
+An explicit reference and one created by a build target can share this setup. Keep the case
+where restore first reveals the target separate so the initial traversal must stop and replan.
+Check the two-framework ordering restore once with no response files. A separate graph
+can exercise the caller that needs its own restore alongside the other isolated callers.
+For transitive dependencies, route both clients through the same bridge and check which
+assembly supplied the nested type. Verify the ordering decision for unselected nested projects
+directly against the [capture plan](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyCapturePlan.cs).
+Keep co-located selected projects in a different directory from co-located dependencies.
+For custom imports, give each condition its own library, then include a consumer of both
+libraries. Only the two ordinary peers should enter the batch.
 When several owners corrupt their compiler output, check each actual capture separately.
 The public load stops on the first invalid owner, which can hide later failures.
 For changes to the compiler input list, batch a directly selected project with an initially empty

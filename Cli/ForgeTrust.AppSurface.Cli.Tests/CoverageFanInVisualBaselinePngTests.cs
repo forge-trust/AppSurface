@@ -230,7 +230,8 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
     [Fact]
     public async Task FreshReadQualifiesOnlyPinnedSamePathPngBlobs()
     {
-        using var fixture = await DiffFixture.CreateAsync(await histories.Replacement);
+        var history = await histories.Replacement;
+        using var fixture = await DiffFixture.CreateAsync(history);
 
         var input = await fixture.ReadAsync();
         var change = Assert.Single(CoverageFanInDiffParser.Parse(input));
@@ -242,6 +243,18 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
         Assert.Contains(BinaryMarker, Encoding.UTF8.GetString(input.Patch), StringComparison.Ordinal);
         Assert.Empty(change.AddedRanges);
         Assert.Single(fixture.Runner.ValidAttributePaths);
+
+        // A new reader must account for the full input and request both blobs even when the
+        // immutable text responses were already obtained by another case.
+        var launches = history.Queries.Launches;
+        Assert.True(launches > 0);
+        using var replay = await DiffFixture.CreateAsync(history);
+        var replayed = await replay.ReadAsync();
+        Assert.Equal(input.Raw, replayed.Raw);
+        Assert.Equal(input.Patch, replayed.Patch);
+        Assert.Equal(2, replay.Runner.BlobRequests.Count);
+        Assert.Equal(fixture.UsedBytes, replay.UsedBytes);
+        Assert.Equal(launches, history.Queries.Launches);
     }
 
     [Theory]
@@ -523,17 +536,24 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
         public void Dispose() => _temp.Dispose();
     }
 
-    /// <summary>Root and Git object names pinned by a two-commit fixture, with no mutable reader state.</summary>
-    internal sealed record History(string Root, string Base, string Head, string Tree, string OldPng, string NewPng);
+    /// <summary>Root and Git object names pinned by a two-commit fixture. Cases never edit the checkout.</summary>
+    internal sealed record History(string Root, string Base, string Head, string Tree, string OldPng, string NewPng)
+    {
+        /// <summary>Shares only successful Git text queries, before each reader injects its own faults.</summary>
+        internal VisualBaselineQueries Queries { get; } = new();
+    }
 
     private sealed class DiffFixture : IDisposable
     {
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(60));
         private readonly CoverageFanInDiffContext _context;
+        private readonly CoverageFanInBudget _budget;
 
-        private DiffFixture(CoverageFanInDiffContext context, VisualBaselineProcessRunner runner, History history)
+        private DiffFixture(CoverageFanInDiffContext context, VisualBaselineProcessRunner runner, History history,
+            CoverageFanInBudget budget)
         {
             _context = context;
+            _budget = budget;
             Runner = runner;
             OldPngObject = history.OldPng;
             NewPngObject = history.NewPng;
@@ -542,6 +562,7 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
         internal VisualBaselineProcessRunner Runner { get; }
         internal string OldPngObject { get; }
         internal string NewPngObject { get; }
+        internal long UsedBytes => _budget.Snapshot().UsedBytes;
 
         internal static async Task<DiffFixture> CreateAsync(History history, BlobReadFailure? failure = null,
             bool missingBlobInventory = false, string diffPolicyId = VisualPolicyId, string? attributeResponse = null)
@@ -563,17 +584,17 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
                 [oldPngObject] = BuildPng(2, 64)
             };
             if (newPngObject != oldPngObject) blobContents.Add(newPngObject, BuildPng(2, 65));
-            var runner = new VisualBaselineProcessRunner(blobContents, failure, missingBlobInventory,
+            var runner = new VisualBaselineProcessRunner(history.Queries, blobContents, failure, missingBlobInventory,
                 attributeResponse, failure switch
                 {
                     BlobReadFailure.InvalidOldPng => oldPngObject,
                     BlobReadFailure.InvalidNewPng => newPngObject,
                     _ => null
                 }, oldPngObject, newPngObject);
-            var context = new CoverageFanInDiffContext(new(expected, root)
-            { IdentityRunner = runner }, new CoverageFanInBudget(1L << 32));
+            var budget = new CoverageFanInBudget(1L << 32);
+            var context = new CoverageFanInDiffContext(new(expected, root) { IdentityRunner = runner }, budget);
             await context.InitializeAsync(CancellationToken.None);
-            return new(context, runner, history);
+            return new(context, runner, history, budget);
         }
 
         internal Task<CoverageFanInDiffInput> ReadAsync() => _context.ReadAsync(_deadline.Token);
@@ -582,6 +603,7 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
     }
 
     private sealed class VisualBaselineProcessRunner(
+        VisualBaselineQueries queries,
         IReadOnlyDictionary<string, byte[]> blobContents,
         BlobReadFailure? failure,
         bool missingBlobInventory,
@@ -590,7 +612,6 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
         string oldPngObject,
         string newPngObject) : ICoverageRunProcessRunner
     {
-        private readonly CliWrapCoverageRunProcessRunner _inner = new();
         internal Dictionary<string, byte[]> BlobContents { get; } = new(blobContents, StringComparer.Ordinal);
         internal List<CoverageRunProcessRequest> BlobRequests { get; } = [];
         internal List<string> ValidAttributePaths { get; } = [];
@@ -640,7 +661,7 @@ public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBasel
                 };
             }
 
-            var result = await _inner.RunAsync(request, cancellationToken);
+            var result = await queries.RunAsync(request, cancellationToken);
             if (missingBlobInventory && request.Arguments.Contains("--raw", StringComparer.Ordinal)
                 && request.Arguments.Contains("--find-renames=50%", StringComparer.Ordinal))
             {

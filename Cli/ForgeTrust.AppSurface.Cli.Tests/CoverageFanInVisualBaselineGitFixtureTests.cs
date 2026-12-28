@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using CliWrap;
 using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -171,8 +172,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     {
         using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: true);
         fixture.UseVisualBaselinePolicy(minPatchLine: 95, minPatchBranch: 85);
-        await fixture.CaptureAsync(Report(sourceLine: 2, hits: 0, aggregateLineCovered: 0, aggregateBranchCovered: 0));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 2, hits: 0, aggregateLineCovered: 0, aggregateBranchCovered: 0));
         var patchHash = await fixture.ReadPatchHashAsync();
 
         var rejected = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
@@ -194,8 +194,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     {
         using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseStrictV3Policy();
-        await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 1, hits: 1));
         var patchHash = await fixture.ReadPatchHashAsync();
 
         var rejected = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
@@ -228,12 +227,14 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         }
         await fixture.CommitStructuralChangeAsync();
         fixture.UseVisualBaselinePolicy();
-        await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 1, hits: 1));
 
         var result = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
         { ExpectedPatchSha256 = await fixture.ReadPatchHashAsync() });
 
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.False(result.Accepted);
+        Assert.False(result.Verified);
         Assert.Equal("unsupported-diff", Assert.Single(result.Diagnostics).Cause);
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
     }
@@ -247,12 +248,14 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         fixture.Temp.WriteFile("repo/.gitattributes", $"*.cs {attribute}\n");
         await fixture.CommitReplacementAsync(changeSource: true);
         fixture.UseVisualBaselinePolicy();
-        await fixture.CaptureAsync(Report(sourceLine: 2, hits: 1));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 2, hits: 1));
 
         var result = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
         { ExpectedPatchSha256 = await fixture.ReadPatchHashAsync() });
 
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.False(result.Accepted);
+        Assert.False(result.Verified);
         Assert.Equal("unsupported-diff", Assert.Single(result.Diagnostics).Cause);
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
     }
@@ -263,8 +266,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseVisualBaselinePolicy();
         var report = Report(sourceLine: 1, hits: 1).Replace("src/Example.cs", ScreenshotPath, StringComparison.Ordinal);
-        await fixture.CaptureAsync(report);
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(report);
 
         var rejected = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
         { ExpectedPatchSha256 = await fixture.ReadPatchHashAsync() });
@@ -405,6 +407,32 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         {
             var result = await CoverageFanIn.ComposeAsync(new(Policy, Repository, Captured, [], Composed));
             Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
+        }
+
+        /// <summary>Produces real capture and composition inputs for a public acceptance rejection.</summary>
+        /// <remarks>Only the identity probes during setup can share answers. The checkout is fixed,
+        /// all artifacts live outside it and acceptance starts with a fresh, live runner.</remarks>
+        internal async Task PrepareRejectionAsync(string report)
+        {
+            await File.WriteAllTextAsync(ReportPath, report);
+            var expected = CoveragePolicyEncoding.CreateExpected(Policy);
+            var queries = new VisualBaselineQueries();
+            var writers = CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null);
+
+            await PublishAsync("capture", new(expected, Repository, Captured,
+                CoveragePath: ReportPath, TimingsPath: TimingsPath));
+            await PublishAsync("compose", new(expected, Repository, Composed,
+                PrimaryCaptureDirectory: Captured, SupplementaryCaptureDirectories: []));
+
+            async Task PublishAsync(string operation, CoverageFanInEngineRequest request)
+            {
+                var result = await CoverageFanInEngine.ExecuteAsync(operation, request with { IdentityRunner = queries },
+                    writers, CancellationToken.None);
+                Assert.Equal("Succeeded", result.Outcome);
+                Assert.True(result.Committed);
+                // Git version, configuration, metadata, HEAD, status, index and SDK version.
+                Assert.Equal(7, queries.Launches);
+            }
         }
 
         internal CoverageAcceptRequest AcceptRequest() => new(Policy, Repository, Captured, [], Composed, Accepted);

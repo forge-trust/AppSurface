@@ -18,6 +18,11 @@ public sealed class PathPolicyCompilerContextTests
           <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
         </Project>
         """;
+    private const string NetStandardProject = """
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
+        </Project>
+        """;
     private const string CentralPackageManagementProps = """
         <Project>
           <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
@@ -997,6 +1002,33 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
+    public void CapturePlan_RestoresSeparateBatchesEvenWhenTheNestedProjectsAreUnselected()
+    {
+        var root = NewRootPath();
+        ProjectCaptureKey Owner(string directory) =>
+            new(TestPathUtils.PathUnder(root, directory, "Owner.csproj"), "net10.0");
+        ProjectCaptureKey[] libraries = [Owner("First"), Owner("Second")];
+        ProjectCaptureKey[] clients = [Owner("FirstClient"), Owner("SecondClient")];
+        ProjectCaptureKey[] pending = [.. libraries, .. clients];
+        var bridge = Owner("Bridge").ProjectPath;
+        var graph = new PathPolicyProjectGraph([
+            .. libraries.Select(key => new ProjectInventory(key.ProjectPath, true, [new("net10.0", [], [])])),
+            new(bridge, true, [new("net10.0", [], [.. libraries.Select(key => key.ProjectPath)])]),
+            .. clients.Select(key => new ProjectInventory(key.ProjectPath, true, [new("net10.0", [], [bridge])])),
+            new(TestPathUtils.PathUnder(root, "src", "Parent.csproj"), true, [new("net10.0", [], [])]),
+            new(TestPathUtils.PathUnder(root, "src", "nested", "Child.csproj"), true, [new("net10.0", [], [])])
+        ]);
+
+        var plan = PathPolicyCapturePlan.Create(root, "Release", graph, pending, pending.ToHashSet(), CancellationToken.None);
+
+        Assert.Empty(plan.IndividualFirst);
+        Assert.Collection(plan.Batches,
+            batch => Assert.Equal(clients, batch.Projects),
+            batch => Assert.Equal(libraries, batch.Projects));
+        Assert.True(plan.RequiresOrderingRestore);
+    }
+
+    [Fact]
     public void ProjectGraph_TraversesBothDirectionsAcrossFrameworksAndCycles()
     {
         var root = NewRootPath();
@@ -1483,17 +1515,45 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Contains("MSBuild item evaluation failed for 'Library/Library.csproj'", error.Message, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_IsolatesCoLocatedProjectsAndTheirConsumers(bool throughReferences)
+    [Fact]
+    public async Task LoadAsync_IsolatesCoLocatedProjectsAndTheirConsumers()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
         var requested = new List<string>();
         foreach (var name in new[] { "First", "Second" })
         {
-            WriteFile(snapshot, $"Shared/{name}.csproj", $"""
+            // Keep the two collisions independent. Neither referenced library is selected directly.
+            WriteCoLocatedProject("Direct", name);
+            requested.Add($"Direct/{name}.cs");
+            WriteCoLocatedProject("Libraries", name);
+            WriteFile(snapshot, $"{name}/Caller.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../Libraries/{name}.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name}Caller : {name}Library {{ }}");
+            requested.Add($"{name}/Source.cs");
+
+            WriteFile(snapshot, $"Other{name}/Other.csproj", MinimalSdkProject);
+            WriteFile(snapshot, $"Other{name}/Source.cs", $"public class Other{name} {{ }}");
+            requested.Add($"Other{name}/Source.cs");
+        }
+
+        var contexts = await scratch.LoadAsync(requested);
+
+        Assert.Equal(requested.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
+        Assert.Equal(["First", "Second", "FirstCaller", "OtherFirst", "OtherSecond", "SecondCaller"],
+            contexts.Select(GetDeclaredTypeName));
+        AssertTypeFromAssembly(contexts[2], "FirstLibrary", "First");
+        AssertTypeFromAssembly(contexts[5], "SecondLibrary", "Second");
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 4, ForcedCaptures: 0),
+            scratch.Stages);
+
+        void WriteCoLocatedProject(string directory, string name)
+        {
+            WriteFile(snapshot, $"{directory}/{name}.csproj", $"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
                     <TargetFramework>net10.0</TargetFramework>
@@ -1502,31 +1562,9 @@ public sealed class PathPolicyCompilerContextTests
                   <ItemGroup><Compile Include="{name}.cs" /></ItemGroup>
                 </Project>
                 """);
-            WriteFile(snapshot, $"Shared/{name}.cs", $"public class {name} {{ }}");
-            if (throughReferences)
-            {
-                WriteFile(snapshot, $"{name}/Caller.csproj", $"""
-                    <Project Sdk="Microsoft.NET.Sdk">
-                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-                      <ItemGroup><ProjectReference Include="../Shared/{name}.csproj" /></ItemGroup>
-                    </Project>
-                    """);
-                WriteFile(snapshot, $"{name}/Source.cs", $"public class Caller : {name} {{ }}");
-                requested.Add($"{name}/Source.cs");
-            }
-            else
-                requested.Add($"Shared/{name}.cs");
-
-            WriteFile(snapshot, $"Other{name}/Other.csproj", MinimalSdkProject);
-            WriteFile(snapshot, $"Other{name}/Source.cs", "public class Other { }");
-            requested.Add($"Other{name}/Source.cs");
+            var type = directory == "Direct" ? name : $"{name}Library";
+            WriteFile(snapshot, $"{directory}/{name}.cs", $"public class {type} {{ }}");
         }
-
-        var contexts = await scratch.LoadAsync(requested);
-
-        Assert.Equal(requested.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 2, ForcedCaptures: 0),
-            scratch.Stages);
     }
 
     [Fact]
@@ -1560,11 +1598,7 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "Library/Library.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
-            </Project>
-            """);
+        WriteFile(snapshot, "Library/Library.csproj", NetStandardProject);
         WriteFile(snapshot, "Library/Source.cs", """
             #if !NETSTANDARD2_1
             #error A referencing project's framework must not override the library's framework.
@@ -1843,18 +1877,30 @@ public sealed class PathPolicyCompilerContextTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task LoadAsync_SeparatesTransitiveOwnersAndCapturesEachBatchWithoutIndividualRetries(bool orderingRestore)
+    public async Task LoadAsync_SeparatesTransitiveOwnersAndCapturesEachBatchWithoutIndividualRetries(bool nestedDependency)
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        if (orderingRestore)
+        var requested = new List<string>
+        {
+            "First/Library.cs", "FirstClient/Client.cs", "Second/Library.cs", "SecondClient/Client.cs"
+        };
+        if (nestedDependency)
+        {
+            // The parent must finish before either client builds the unselected child through Bridge.
             WriteNestedProjects(snapshot);
-        WriteFile(snapshot, "Bridge/Bridge.csproj", """
+            WriteFile(snapshot, "src/MSBuild.rsp", "-p:DefineConstants=PARENT");
+            requested.Add("src/Parent.cs");
+        }
+        var reference = nestedDependency ? """<ProjectReference Include="../src/nested/Child.csproj" />""" : "";
+        var child = nestedDependency ? "public Child Nested => new Child();" : "";
+        WriteFile(snapshot, "Bridge/Bridge.csproj", $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
               <ItemGroup>
                 <ProjectReference Include="../First/First.csproj" />
                 <ProjectReference Include="../Second/Second.csproj" />
+                {reference}
               </ItemGroup>
             </Project>
             """);
@@ -1869,17 +1915,26 @@ public sealed class PathPolicyCompilerContextTests
                   <ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>
                 </Project>
                 """);
-            WriteFile(snapshot, $"{name}Client/Client.cs", $"public class {name}Client : Bridge {{ }}");
+            WriteFile(snapshot, $"{name}Client/Client.cs", $"public class {name}Client : Bridge {{ {child} }}");
         }
 
-        var contexts = await scratch.LoadAsync(
-            ["First/Library.cs", "FirstClient/Client.cs", "Second/Library.cs", "SecondClient/Client.cs"]);
+        var contexts = await scratch.LoadAsync(requested);
 
-        Assert.Equal(["First", "FirstClient", "Second", "SecondClient"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(requested, contexts.Select(context => context.Path));
+        Assert.Equal(["First", "FirstClient", "Second", "SecondClient"], contexts.Take(4).Select(GetDeclaredTypeName));
+        if (nestedDependency)
+        {
+            Assert.Equal("Parent", GetDeclaredTypeName(contexts[4]));
+            AssertTypeFromAssembly(contexts[1], "Child", "Child");
+            AssertTypeFromAssembly(contexts[3], "Child", "Child");
+        }
         Assert.All(contexts, context => Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
-        Assert.Equal(new PathPolicyStageSummary(Inventory: orderingRestore ? 2 : 1, Batches: 2, Individual: 0,
-            ForcedCaptures: 0, Restores: orderingRestore ? 1 : 0), scratch.Stages);
+        // Both transitive batches share one ordering restore. Only the response-file parent gets its own.
+        Assert.Equal(nestedDependency
+            ? new PathPolicyStageSummary(Inventory: 6, Batches: 2, Individual: 1, ForcedCaptures: 0,
+                Restores: 2, ResponseFileQueries: 4)
+            : new PathPolicyStageSummary(Inventory: 1, Batches: 2, Individual: 0, ForcedCaptures: 0), scratch.Stages);
     }
 
     [Fact]
@@ -1920,57 +1975,45 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_CapturesParentBeforeABatchBuildsAnUnselectedNestedDependency()
+    public async Task LoadAsync_BuildsUnselectedParentDependenciesBeforeTheirNestedProjects()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteNestedProjects(snapshot);
-        WriteFile(snapshot, "src/MSBuild.rsp", "-p:DefineConstants=PARENT");
-        WriteFile(snapshot, "Bridge/Bridge.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><ProjectReference Include="../src/nested/Child.csproj" /></ItemGroup>
-            </Project>
-            """);
-        foreach (var name in new[] { "First", "Second" })
-        {
-            WriteFile(snapshot, $"{name}/{name}.csproj", """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-                  <ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>
-                </Project>
-                """);
-            WriteFile(snapshot, $"{name}/Client.cs", $"public class {name} : Child {{ }}");
-        }
-
-        var contexts = await scratch.LoadAsync(["src/Parent.cs", "First/Client.cs", "Second/Client.cs"]);
-
-        Assert.Equal(["First", "Second", "Parent"], contexts.Select(GetDeclaredTypeName));
-        Assert.Equal(1, scratch.Stages.Batches);
-    }
-
-    [Fact]
-    public async Task LoadAsync_BuildsAnUnselectedParentDependencyBeforeItsNestedProject()
-    {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        WriteNestedProjects(snapshot);
+        // Each child has a separate parent glob. The declared and target-created references
+        // are visible immediately. The last caller only exposes its parent after its own restore.
+        WriteTargetCreatedParentReference(snapshot, restoredImport: false, childProject: NetStandardProject);
+        WriteRestoreDependentCaller(snapshot);
+        WriteFile(snapshot, "zLater/MSBuild.rsp", "-p:DefineConstants=INDIVIDUAL");
+        WriteFile(snapshot, "Declared/Library.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Declared/Library.cs", "public class Library { }");
+        WriteFile(snapshot, "Declared/nested/Nested.csproj", NetStandardProject);
+        WriteFile(snapshot, "Declared/nested/Nested.cs", "public class Nested { }");
         WriteFile(snapshot, "Consumer/Consumer.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><ProjectReference Include="../src/Parent.csproj" /></ItemGroup>
+              <ItemGroup><ProjectReference Include="../Declared/Library.csproj" /></ItemGroup>
             </Project>
             """);
-        WriteFile(snapshot, "Consumer/Consumer.cs", "public class Consumer : Parent { }");
+        WriteFile(snapshot, "Consumer/Consumer.cs", """
+            #if CONSUMER
+            public class Consumer : Library { }
+            #endif
+            """);
         WriteFile(snapshot, "Consumer/MSBuild.rsp", "-p:DefineConstants=CONSUMER");
-        WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "Other/Other.cs", "public class Other { }");
 
-        var contexts = await scratch.LoadAsync(["Consumer/Consumer.cs", "Other/Other.cs"],
-            expandOwners: ["src/nested/Child.csproj"]);
+        var contexts = await scratch.LoadAsync(["Consumer/Consumer.cs", "zCaller/Source.cs", "zLater/Source.cs"],
+            expandOwners: ["Declared/nested/Nested.csproj", "src/nested/Child.csproj", "Later/nested/Child.csproj"]);
 
-        Assert.Equal(["Consumer", "Other", "Child"], contexts.Select(GetDeclaredTypeName));
-        Assert.Equal(1, scratch.Stages.Batches);
+        Assert.Equal(["Consumer", "Nested", "LaterChild", "Child", "Caller", "IndividualCaller"],
+            contexts.Select(GetDeclaredTypeName));
+        AssertTypeFromAssembly(contexts[0], "Library", "Library");
+        AssertTypeFromAssembly(contexts[4], "Parent", "Parent");
+        AssertTypeFromAssembly(contexts[5], "LaterParent", "LaterParent");
+        Assert.Equal(["net10.0", "netstandard2.1", "netstandard2.1", "netstandard2.1", "net10.0", "net10.0"],
+            contexts.Select(context => context.Owner.TargetFramework));
+        // Each caller restores individually. The children share one restore and one compiler batch.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 10, Batches: 1, Individual: 3,
+            ForcedCaptures: 0, Restores: 4, ResponseFileQueries: 8), scratch.Stages);
     }
 
     [Fact]
@@ -2016,16 +2059,30 @@ public sealed class PathPolicyCompilerContextTests
             scratch.Stages);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_BuildsTargetCreatedParentReferencesBeforeNestedProjects(bool restoredImport)
+    [Fact]
+    public async Task LoadAsync_ReplansWhenRestoreRevealsATargetCreatedParentReference()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteNestedProjects(snapshot);
+        // Keep this traversal free of response files. The initial batch must discover the new
+        // reference during its own restore and stop before it writes the child's generated sources.
+        WriteTargetCreatedParentReference(snapshot, restoredImport: true);
         WriteFile(snapshot, "Other/Other.csproj", MinimalSdkProject);
         WriteFile(snapshot, "Other/Source.cs", "public class Other { }");
+
+        var contexts = await scratch.LoadAsync(["zCaller/Source.cs", "Other/Source.cs"],
+            expandOwners: ["src/nested/Child.csproj"]);
+
+        Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
+        AssertTypeFromAssembly(contexts[2], "Parent", "Parent");
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0),
+            scratch.Stages);
+    }
+
+    private static void WriteTargetCreatedParentReference(string snapshot, bool restoredImport,
+        string childProject = MinimalSdkProject)
+    {
+        WriteNestedProjects(snapshot, childProject);
         WriteFile(snapshot, "zCaller/Reference.targets", """
             <Project>
               <Target Name="AddParent" BeforeTargets="_GenerateRestoreProjectPathItemsPerFramework;_GenerateRestoreProjectSpec;PrepareForBuild">
@@ -2041,59 +2098,52 @@ public sealed class PathPolicyCompilerContextTests
             </Project>
             """);
         WriteFile(snapshot, "zCaller/Source.cs", "public class Caller : Parent { }");
-
-        var contexts = await scratch.LoadAsync(["zCaller/Source.cs", "Other/Source.cs"],
-            expandOwners: ["src/nested/Child.csproj"]);
-
-        Assert.Equal(["Other", "Child", "Caller"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(BoundModel(contexts[^1]).Compilation.GetTypeByMetadataName("Parent"));
-        var stages = scratch.Stages;
-        Assert.Equal(1, stages.Individual);
-        Assert.Equal(restoredImport ? 2 : 1, stages.Batches);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_RestoresLaterOwnersBeforeBuildingANestedFrameworkGroup(bool individualCaller)
+    [Fact]
+    public async Task LoadAsync_RestoresLaterOwnersBeforeBuildingANestedFrameworkGroup()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        const string library = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
-            </Project>
-            """;
-        WriteFile(snapshot, "First/First.csproj", library);
+        // Without any response files the two framework groups must share one ordering restore.
+        WriteRestoreDependentCaller(snapshot);
+        WriteFile(snapshot, "First/First.csproj", NetStandardProject);
         WriteFile(snapshot, "First/Source.cs", "public class First { }");
-        WriteNestedProjects(snapshot, childProject: library);
-        WriteFile(snapshot, "zCaller/Caller.csproj", """
+        WriteFile(snapshot, "zPeer/Peer.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "zPeer/Source.cs", "public class Peer { }");
+
+        var contexts = await scratch.LoadAsync(["First/Source.cs", "zLater/Source.cs", "zPeer/Source.cs"],
+            expandOwners: ["Later/nested/Child.csproj"]);
+
+        Assert.Equal(["First", "LaterChild", "BatchCaller", "Peer"], contexts.Select(GetDeclaredTypeName));
+        AssertTypeFromAssembly(contexts[2], "LaterParent", "LaterParent");
+        Assert.Equal(["netstandard2.1", "netstandard2.1", "net10.0", "net10.0"],
+            contexts.Select(context => context.Owner.TargetFramework));
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 1, Individual: 2,
+            ForcedCaptures: 0, Restores: 1), scratch.Stages);
+    }
+
+    private static void WriteRestoreDependentCaller(string snapshot)
+    {
+        WriteFile(snapshot, "Later/LaterParent.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "Later/Parent.cs", "public class LaterParent { }");
+        WriteFile(snapshot, "Later/nested/Child.csproj", NetStandardProject);
+        WriteFile(snapshot, "Later/nested/Child.cs", "public class LaterChild { }");
+        WriteFile(snapshot, "zLater/Caller.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
               <ItemGroup Condition="Exists('$(BaseIntermediateOutputPath)project.assets.json')">
-                <ProjectReference Include="../src/Parent.csproj" />
+                <ProjectReference Include="../Later/LaterParent.csproj" />
               </ItemGroup>
             </Project>
             """);
-        WriteFile(snapshot, "zCaller/Source.cs", "public class Caller : Parent { }");
-        WriteFile(snapshot, "zPeer/Peer.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "zPeer/Source.cs", "public class Peer { }");
-        if (individualCaller)
-            WriteFile(snapshot, "zCaller/MSBuild.rsp", "-p:DefineConstants=INDIVIDUAL");
-
-        // Restoring the net10.0 caller exposes Parent. Child's generated attributes would enter its glob.
-        var contexts = await scratch.LoadAsync(["First/Source.cs", "zCaller/Source.cs", "zPeer/Source.cs"],
-            expandOwners: ["src/nested/Child.csproj"]);
-
-        Assert.Equal(["First", "Child", "Caller", "Peer"], contexts.Select(GetDeclaredTypeName));
-        Assert.NotNull(BoundModel(contexts[2]).Compilation.GetTypeByMetadataName("Parent"));
-        var stages = scratch.Stages;
-        // Both frameworks share a traversal unless the caller's response file requires individual builds.
-        Assert.Equal(individualCaller ? 3 : 1, stages.Restores);
-        Assert.Equal(["netstandard2.1", "netstandard2.1", "net10.0", "net10.0"],
-            contexts.Select(context => context.Owner.TargetFramework));
-        Assert.Equal(1, stages.Batches);
-        Assert.Equal(2, stages.Individual);
+        WriteFile(snapshot, "zLater/Source.cs", """
+            #if INDIVIDUAL
+            public class IndividualCaller : LaterParent { }
+            #else
+            public class BatchCaller : LaterParent { }
+            #endif
+            """);
     }
 
     [Fact]
@@ -2101,11 +2151,7 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "Library/Library.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
-            </Project>
-            """);
+        WriteFile(snapshot, "Library/Library.csproj", NetStandardProject);
         WriteFile(snapshot, "Library/Source.cs", "public class Library { }");
         WriteFile(snapshot, "Library/packages.lock.json", """
             { "version": 1, "dependencies": { ".NETStandard,Version=v2.1": {} } }
@@ -2301,53 +2347,26 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(contexts.Select(GetDeclaredTypeName), warm.Select(GetDeclaredTypeName));
     }
 
-    [Theory]
-    [InlineData("true")]
-    [InlineData("'$(TargetFramework)' == ''")]
-    public async Task LoadAsync_PreservesCustomImportsOnUnselectedDependencies(string condition)
-    {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "Library/Library.csproj", $"""
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup Condition="{condition}">
-                <CustomAfterMicrosoftCommonTargets>$(MSBuildProjectDirectory)/Library.targets</CustomAfterMicrosoftCommonTargets>
-              </PropertyGroup>
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-            </Project>
-            """);
-        WriteFile(snapshot, "Library/Library.targets", """
-            <Project>
-              <PropertyGroup><DefineConstants>$(DefineConstants);LIBRARY_IMPORT</DefineConstants></PropertyGroup>
-            </Project>
-            """);
-        WriteFile(snapshot, "Library/Library.cs", """
-            #if !LIBRARY_IMPORT
-            #error The dependency's own import must run
-            #endif
-            public class Library { }
-            """);
-        foreach (var name in new[] { "First", "Second" })
-        {
-            WriteFile(snapshot, $"{name}/Owner.csproj", """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-                  <ItemGroup><ProjectReference Include="../Library/Library.csproj" /></ItemGroup>
-                </Project>
-                """);
-            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} : Library {{ }}");
-        }
-
-        var contexts = await scratch.LoadAsync(["First/Source.cs", "Second/Source.cs"]);
-
-        Assert.Equal(["First", "Second"], contexts.Select(GetDeclaredTypeName));
-    }
-
     [Fact]
-    public async Task LoadAsync_SeparatesOwnersThatReplaceTheCaptureImportWithAMissingFile()
+    public async Task LoadAsync_PreservesCustomImportsOnOwnersAndSharedDependencies()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
+        WriteConsumer("Always", "true");
+        WriteConsumer("Discovery", "'$(TargetFramework)' == ''");
+        // Each library must keep its import for a second caller too. The single-library
+        // consumers above prevent either condition from hiding a failure of the other.
+        WriteFile(snapshot, "Both/Owner.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <ProjectReference Include="../AlwaysLibrary/AlwaysLibrary.csproj" />
+                <ProjectReference Include="../DiscoveryLibrary/DiscoveryLibrary.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile(snapshot, "Both/Source.cs", "public class Both : AlwaysLibrary { public DiscoveryLibrary Value => new(); }");
+        // A direct override also requires isolation even if its optional import is absent.
         WriteFile(snapshot, "Custom/Owner.csproj", """
             <Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="CustomAfterMicrosoftCommonTargets">
               <PropertyGroup>
@@ -2363,11 +2382,47 @@ public sealed class PathPolicyCompilerContextTests
             WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} {{ }}");
         }
 
-        var contexts = await scratch.LoadAsync(["Custom/Source.cs", "First/Source.cs", "Second/Source.cs"]);
+        var contexts = await scratch.LoadAsync(["Always/Source.cs", "Both/Source.cs", "Custom/Source.cs",
+            "Discovery/Source.cs", "First/Source.cs", "Second/Source.cs"]);
 
-        Assert.Equal(["Custom", "First", "Second"], contexts.Select(GetDeclaredTypeName));
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 1, ForcedCaptures: 0),
+        Assert.Equal(["Always", "Both", "Custom", "Discovery", "First", "Second"], contexts.Select(GetDeclaredTypeName));
+        AssertTypeFromAssembly(contexts[0], "AlwaysLibrary", "AlwaysLibrary");
+        AssertTypeFromAssembly(contexts[1], "AlwaysLibrary", "AlwaysLibrary");
+        AssertTypeFromAssembly(contexts[1], "DiscoveryLibrary", "DiscoveryLibrary");
+        AssertTypeFromAssembly(contexts[3], "DiscoveryLibrary", "DiscoveryLibrary");
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 4, ForcedCaptures: 0),
             scratch.Stages);
+
+        void WriteConsumer(string name, string condition)
+        {
+            var library = $"{name}Library";
+            WriteFile(snapshot, $"{library}/{library}.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup Condition="{condition}">
+                    <CustomAfterMicrosoftCommonTargets>$(MSBuildProjectDirectory)/Library.targets</CustomAfterMicrosoftCommonTargets>
+                  </PropertyGroup>
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{library}/Library.targets", """
+                <Project>
+                  <PropertyGroup><DefineConstants>$(DefineConstants);LIBRARY_IMPORT</DefineConstants></PropertyGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{library}/Library.cs", $$"""
+                #if !LIBRARY_IMPORT
+                #error The dependency's own import must run
+                #endif
+                public class {{library}} { }
+                """);
+            WriteFile(snapshot, $"{name}/Owner.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../{library}/{library}.csproj" /></ItemGroup>
+                </Project>
+                """);
+            WriteFile(snapshot, $"{name}/Source.cs", $"public class {name} : {library} {{ }}");
+        }
     }
 
     [Fact]
