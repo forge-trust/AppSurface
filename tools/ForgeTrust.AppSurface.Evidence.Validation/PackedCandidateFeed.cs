@@ -33,6 +33,15 @@ internal static class PackedCandidateFeed
         /// <remarks>Only the hosted solution journey supplies this. Every package output must carry the same revision.</remarks>
         internal string? BuiltReleaseCommit { get; init; }
 
+        /// <summary>Groups consecutive no-build packs that can share one sequential SDK invocation.</summary>
+        /// <param name="projects">Selected catalog entries in admission order.</param>
+        /// <returns>Ordered groups of pack steps. Run only after preflight has verified any supplied build.</returns>
+        /// <remarks>The CLI can join its libraries only with a verified Release build. A source build
+        /// or a project with automatic response files always gets its own invocation.</remarks>
+        internal IEnumerable<IReadOnlyList<(Package Project, bool NoBuild)>> PackGroups(IReadOnlyList<Package> projects) =>
+            PackageProjectBatch.Group(Repository, PackSteps(projects),
+                step => step.NoBuild ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit);
+
         /// <summary>Orders the projects for a fresh source-built reuse feed, with each build before its dependency packs.</summary>
         /// <param name="projects">The selected catalog entries. Bundled libraries keep their relative order.</param>
         /// <returns>Pack steps that reuse a verified solution build or the outputs of an earlier step.</returns>
@@ -126,9 +135,7 @@ internal static class PackedCandidateFeed
             File.Copy(suppliedArchive, PathUtils.PathUnder(feed, Tool.ArchiveName(request.Version)));
         var logs = request.LogDirectory ?? PathUtils.PathUnder(feed, "pack-logs");
         Directory.CreateDirectory(logs);
-        var steps = request.PackSteps(plan.ProjectsToPack);
-        foreach (var group in PackageProjectBatch.Group(request.Repository, steps,
-            step => step.NoBuild && step.Project != Tool ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit))
+        foreach (var group in request.PackGroups(plan.ProjectsToPack))
         {
             await PackAsync(group, request, feed, logs, cancellationToken).ConfigureAwait(false);
         }
@@ -170,7 +177,7 @@ internal static class PackedCandidateFeed
         }
     }
 
-    /// <summary>Runs a single project or a sequential group of already built libraries, then checks every archive.</summary>
+    /// <summary>Runs a single project or a sequential group of already built projects, then checks every archive.</summary>
     private static async Task PackAsync(IReadOnlyList<(Package Project, bool NoBuild)> group, Request request,
         string feed, string logs, CancellationToken cancellationToken)
     {

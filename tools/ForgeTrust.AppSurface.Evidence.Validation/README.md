@@ -1349,8 +1349,9 @@ receives `APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT` for the completed Release solu
 It sets `PackedCandidateFeed.Request.BuiltReleaseCommit` only for a fresh `Reuse` feed with
 `NoRestore` and no supplied tool. Before writing the feed, preparation compares the commit to HEAD
 and checks the informational version of every project DLL in `bin/Release/net10.0`. Missing or
-stale outputs fail. The tool packs separately, followed by the compatible library batch. Both
-use `--no-build`. An ordinary restore never opts into this path. Prepared native feeds keep their
+stale outputs fail. The tool and eight libraries then pack sequentially in a single
+`--no-build` invocation unless an automatic response file requires a separate command.
+An ordinary restore never opts into this path. Prepared native feeds keep their
 existing admission checks.
 
 Feed preparation checks the complete mode-specific archive inventory before writing. A missing neutral prerequisite or an existing reuse archive reports the affected package ID. Newly built packages are stamped with the supplied full commit. A pack command failure reports the stage and exit code and includes the redacted output retained under `pack-logs`.

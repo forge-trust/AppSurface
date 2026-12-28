@@ -229,8 +229,11 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         };
         PackedCandidatePackages.Package[] projects =
             [PackedCandidatePackages.Tool, .. PackedCandidatePackages.NeutralLibraries, .. PackedCandidatePackages.ReuseLibraries];
-        Assert.Equal(projects, request.PackSteps(projects).Select(step => step.Project));
-        Assert.All(request.PackSteps(projects), step => Assert.True(step.NoBuild));
+        var verified = Assert.Single(request.PackGroups(projects));
+        Assert.Equal(projects, verified.Select(step => step.Project));
+        Assert.All(verified, step => Assert.True(step.NoBuild));
+        var source = request with { BuiltReleaseCommit = null };
+        Assert.Equal((PackedCandidatePackages.Tool, false), Assert.Single(source.PackGroups(projects).First()));
         Assert.Throws<ValidationUsageException>((request with { BuiltReleaseCommit = new string('b', 40) }).Validate);
         Assert.Throws<ValidationUsageException>((request with { NoRestore = false }).Validate);
         Assert.Throws<ValidationUsageException>((request with { ToolArchive = "cli.nupkg" }).Validate);
@@ -239,7 +242,13 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
             PackedCandidateFeed.PrepareAsync(request, CancellationToken.None));
         var project = TestPathUtils.PathUnder(_root, PackedCandidatePackages.Tool.ProjectPath);
-        var output = TestPathUtils.PathUnder(Path.GetDirectoryName(project)!, "bin", "Release", "net10.0");
+        var toolDirectory = Path.GetDirectoryName(project)!;
+        Directory.CreateDirectory(toolDirectory);
+        await File.WriteAllTextAsync(TestPathUtils.PathUnder(toolDirectory, "MSBuild.rsp"), "-p:ToolOnly=true");
+        Assert.Collection(request.PackGroups(projects),
+            tool => Assert.Equal((PackedCandidatePackages.Tool, true), Assert.Single(tool)),
+            libraries => Assert.Equal(projects[1..], libraries.Select(step => step.Project)));
+        var output = TestPathUtils.PathUnder(toolDirectory, "bin", "Release", "net10.0");
         Directory.CreateDirectory(output);
         File.Copy(typeof(EvidenceValidationCommandTests).Assembly.Location,
             TestPathUtils.PathUnder(output, PackedCandidatePackages.ToolId + ".dll"));
