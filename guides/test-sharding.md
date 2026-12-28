@@ -331,7 +331,7 @@ The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTr
 collections on the two existing xUnit threads. The `native-consumer` host runs
 [local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
 that need exclusive access to process state. These fixtures can share a successful `dotnet --info`
-identity only when their local [SDK pin](../global.json), launcher, environment and command options
+identity only when their local [SDK pin](https://github.com/forge-trust/AppSurface/blob/main/global.json), launcher, environment and command options
 match. Changes to the pin or SDK search paths require live queries. Recheck binary hashes, Git
 state and configuration on every capture.
 
