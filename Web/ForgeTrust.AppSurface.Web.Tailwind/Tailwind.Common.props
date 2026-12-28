@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <TailwindVersion>4.1.18</TailwindVersion>
+    <TailwindVersion>4.3.5</TailwindVersion>
     <TailwindBaseUrl>https://github.com/tailwindlabs/tailwindcss/releases/download/v$(TailwindVersion)</TailwindBaseUrl>
     <TailwindSumsUrl>$(TailwindBaseUrl)/sha256sums.txt</TailwindSumsUrl>
   </PropertyGroup>

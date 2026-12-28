@@ -106,7 +106,7 @@ notices:
   - id: tailwind-linux-arm64-native-runtime
     package_id: ForgeTrust.AppSurface.Web.Tailwind.Runtime.linux-arm64
     component: Tailwind CSS standalone CLI
-    version: 4.1.18
+    version: 4.3.5
     license: MIT
     source_url: https://github.com/tailwindlabs/tailwindcss
     payload_patterns:
@@ -115,17 +115,17 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - Tailwind CSS
-      - 4.1.18
+      - 4.3.5
       - MIT
     source_paths:
       - Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
       - Web/ForgeTrust.AppSurface.Web.Tailwind/runtimes/Tailwind.Runtime.Common.targets
     version_source_path: Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
-    version_source_contains: <TailwindVersion>4.1.18</TailwindVersion>
+    version_source_contains: <TailwindVersion>4.3.5</TailwindVersion>
   - id: tailwind-linux-x64-native-runtime
     package_id: ForgeTrust.AppSurface.Web.Tailwind.Runtime.linux-x64
     component: Tailwind CSS standalone CLI
-    version: 4.1.18
+    version: 4.3.5
     license: MIT
     source_url: https://github.com/tailwindlabs/tailwindcss
     payload_patterns:
@@ -134,17 +134,17 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - Tailwind CSS
-      - 4.1.18
+      - 4.3.5
       - MIT
     source_paths:
       - Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
       - Web/ForgeTrust.AppSurface.Web.Tailwind/runtimes/Tailwind.Runtime.Common.targets
     version_source_path: Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
-    version_source_contains: <TailwindVersion>4.1.18</TailwindVersion>
+    version_source_contains: <TailwindVersion>4.3.5</TailwindVersion>
   - id: tailwind-osx-arm64-native-runtime
     package_id: ForgeTrust.AppSurface.Web.Tailwind.Runtime.osx-arm64
     component: Tailwind CSS standalone CLI
-    version: 4.1.18
+    version: 4.3.5
     license: MIT
     source_url: https://github.com/tailwindlabs/tailwindcss
     payload_patterns:
@@ -153,17 +153,17 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - Tailwind CSS
-      - 4.1.18
+      - 4.3.5
       - MIT
     source_paths:
       - Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
       - Web/ForgeTrust.AppSurface.Web.Tailwind/runtimes/Tailwind.Runtime.Common.targets
     version_source_path: Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
-    version_source_contains: <TailwindVersion>4.1.18</TailwindVersion>
+    version_source_contains: <TailwindVersion>4.3.5</TailwindVersion>
   - id: tailwind-osx-x64-native-runtime
     package_id: ForgeTrust.AppSurface.Web.Tailwind.Runtime.osx-x64
     component: Tailwind CSS standalone CLI
-    version: 4.1.18
+    version: 4.3.5
     license: MIT
     source_url: https://github.com/tailwindlabs/tailwindcss
     payload_patterns:
@@ -172,17 +172,17 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - Tailwind CSS
-      - 4.1.18
+      - 4.3.5
       - MIT
     source_paths:
       - Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
       - Web/ForgeTrust.AppSurface.Web.Tailwind/runtimes/Tailwind.Runtime.Common.targets
     version_source_path: Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
-    version_source_contains: <TailwindVersion>4.1.18</TailwindVersion>
+    version_source_contains: <TailwindVersion>4.3.5</TailwindVersion>
   - id: tailwind-win-x64-native-runtime
     package_id: ForgeTrust.AppSurface.Web.Tailwind.Runtime.win-x64
     component: Tailwind CSS standalone CLI
-    version: 4.1.18
+    version: 4.3.5
     license: MIT
     source_url: https://github.com/tailwindlabs/tailwindcss
     payload_patterns:
@@ -191,13 +191,13 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - Tailwind CSS
-      - 4.1.18
+      - 4.3.5
       - MIT
     source_paths:
       - Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
       - Web/ForgeTrust.AppSurface.Web.Tailwind/runtimes/Tailwind.Runtime.Common.targets
     version_source_path: Web/ForgeTrust.AppSurface.Web.Tailwind/Tailwind.Common.props
-    version_source_contains: <TailwindVersion>4.1.18</TailwindVersion>
+    version_source_contains: <TailwindVersion>4.3.5</TailwindVersion>
 audits:
   - id: cli-dotnet-tool-dependency-closure
     package_id: ForgeTrust.AppSurface.Cli

@@ -5,7 +5,7 @@ ForgeTrust.AppSurface.Web.Tailwind and its retained direct companion packages in
 ## Tailwind CSS Standalone CLI
 
 - Component: Tailwind CSS standalone CLI
-- Version: `4.1.18`
+- Version: `4.3.5`
 - License: MIT
 - Project: https://github.com/tailwindlabs/tailwindcss
 - Main package release metadata: `build/tailwind.release.json`

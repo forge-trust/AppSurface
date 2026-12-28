@@ -38,10 +38,10 @@ public sealed class TailwindCliManagerTests : IDisposable
     {
         var manifest = TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath());
 
-        Assert.Equal("4.1.18", manifest.Version);
+        Assert.Equal("4.3.5", manifest.Version);
         Assert.Equal("https", manifest.BaseUri.Scheme);
         Assert.Equal(
-            "/tailwindlabs/tailwindcss/releases/download/v4.1.18/tailwindcss-linux-x64",
+            "/tailwindlabs/tailwindcss/releases/download/v4.3.5/tailwindcss-linux-x64",
             new Uri(manifest.BaseUri, "tailwindcss-linux-x64").AbsolutePath);
         foreach (var rid in SupportedRids)
         {
@@ -76,7 +76,7 @@ public sealed class TailwindCliManagerTests : IDisposable
         var embeddedText = reader.ReadToEnd();
 
         Assert.Equal(File.ReadAllText(GetRepositoryManifestPath()), embeddedText);
-        Assert.Equal("4.1.18", TailwindReleaseManifest.LoadEmbedded(assembly).Version);
+        Assert.Equal("4.3.5", TailwindReleaseManifest.LoadEmbedded(assembly).Version);
     }
 
     [Fact]
@@ -334,7 +334,7 @@ public sealed class TailwindCliManagerTests : IDisposable
         var resolver = new TailwindCliResolver(TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath()));
 
         var cacheException = await Assert.ThrowsAsync<TailwindCliResolutionException>(() => resolver.ResolveAsync(
-            new TailwindCliResolverOptions(null, _tempRoot, "\0", "4.1.18", "linux-x64"),
+            new TailwindCliResolverOptions(null, _tempRoot, "\0", "4.3.5", "linux-x64"),
             CancellationToken.None));
         var pathException = Assert.Throws<TailwindCliResolutionException>(() =>
             TailwindCliResolver.ResolveExplicitPath("\0", _tempRoot));
@@ -489,7 +489,7 @@ public sealed class TailwindCliManagerTests : IDisposable
         var resolver = new TailwindCliResolver(TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath()));
 
         var exception = await Assert.ThrowsAsync<TailwindCliResolutionException>(() => resolver.ResolveAsync(
-            new TailwindCliResolverOptions(null, _tempRoot, Path.Join(_tempRoot, "cache"), "4.1.18", "unknown"),
+            new TailwindCliResolverOptions(null, _tempRoot, TestPathUtils.PathUnder(_tempRoot, "cache"), "4.3.5", "unknown"),
             CancellationToken.None));
 
         Assert.Equal(TailwindCliResolutionFailure.UnsupportedRid, exception.Failure);
@@ -497,8 +497,8 @@ public sealed class TailwindCliManagerTests : IDisposable
 
     [Theory]
     [InlineData(null, (int)TailwindCliResolutionFailure.MissingVersion)]
-    [InlineData("4.1.18-preview", (int)TailwindCliResolutionFailure.InvalidVersion)]
-    [InlineData("4.1.19", (int)TailwindCliResolutionFailure.InvalidVersion)]
+    [InlineData("4.3.5-preview", (int)TailwindCliResolutionFailure.InvalidVersion)]
+    [InlineData("4.1.18", (int)TailwindCliResolutionFailure.InvalidVersion)]
     public async Task Resolver_RejectsMissingInvalidOrManifestMismatchedVersions(string? version, int expectedFailure)
     {
         var resolver = new TailwindCliResolver(TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath()));
@@ -524,7 +524,7 @@ public sealed class TailwindCliManagerTests : IDisposable
             _ => null);
 
         var exception = await Assert.ThrowsAsync<TailwindCliResolutionException>(() => resolver.ResolveAsync(
-            new TailwindCliResolverOptions(null, _tempRoot, null, "4.1.18", "linux-x64"),
+            new TailwindCliResolverOptions(null, _tempRoot, null, "4.3.5", "linux-x64"),
             CancellationToken.None));
 
         Assert.Equal(TailwindCliResolutionFailure.NoCacheRoot, exception.Failure);

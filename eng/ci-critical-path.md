@@ -129,7 +129,7 @@ the CLI: it describes the application target, not the build host.
 
 For a durable CI cache, restore the Tailwind cache before `dotnet build` and key it by
 the manifest version and actual native host, for example
-`appsurface-tailwind-4.1.18-linux-x64`. A fresh offline cache must fail before process
+`appsurface-tailwind-4.3.5-linux-x64`. A fresh offline cache must fail before process
 start; a prewarmed verified entry succeeds without network access. An explicit
 `TailwindCliPath` is the documented alternative for air-gapped or custom-tool jobs.
 
