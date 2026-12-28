@@ -447,7 +447,7 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         var task = CreateTask(projectDirectory, buildEngine, configure: task =>
         {
             task.TailwindReleaseManifestPath = GetReleaseManifestPath();
-            task.TailwindVersion = "4.1.18";
+            task.TailwindVersion = "4.3.5";
             task.TailwindTargetRid = "unknown";
         });
 
@@ -484,7 +484,7 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         var task = CreateTask(projectDirectory, buildEngine, configure: task =>
         {
             task.TailwindReleaseManifestPath = GetReleaseManifestPath();
-            task.TailwindVersion = "4.1.18-preview";
+            task.TailwindVersion = "4.3.5-preview";
             task.TailwindTargetRid = "linux-x64";
         });
 
@@ -627,7 +627,7 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         var task = CreateTask(projectDirectory, buildEngine, configure: task =>
         {
             task.TailwindReleaseManifestPath = GetReleaseManifestPath();
-            task.TailwindVersion = "4.1.18";
+            task.TailwindVersion = "4.3.5";
             task.TailwindTargetRid = "linux-x64";
             task.TailwindDownloadCacheRoot = "\0";
         });
@@ -638,7 +638,7 @@ public sealed class TailwindBuildTargetsTests : IDisposable
         Assert.Contains(buildEngine.Errors, error =>
             error.Message?.Contains("ASTW012", StringComparison.Ordinal) is true
             && error.Message.Contains("Classification: invalid-cache.", StringComparison.Ordinal)
-            && error.Message.Contains("Safe cache identity: tailwind-4.1.18/linux-x64.", StringComparison.Ordinal));
+            && error.Message.Contains("Safe cache identity: tailwind-4.3.5/linux-x64.", StringComparison.Ordinal));
     }
 
     [Theory]

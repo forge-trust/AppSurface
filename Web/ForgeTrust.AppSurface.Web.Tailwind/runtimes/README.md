@@ -12,7 +12,7 @@ ForgeTrust.AppSurface.Web.Tailwind's normal installation path.
 - ForgeTrust.AppSurface.Web.Tailwind.Runtime.linux-x64
 - ForgeTrust.AppSurface.Web.Tailwind.Runtime.linux-arm64
 
-Windows Arm64 uses the win-x64 binary under Windows x64 emulation. Tailwind 4.1.18 does
+Windows Arm64 uses the win-x64 binary under Windows x64 emulation. Tailwind 4.3.5 does
 not publish a native Windows Arm64 standalone executable.
 
 ## When to use one
