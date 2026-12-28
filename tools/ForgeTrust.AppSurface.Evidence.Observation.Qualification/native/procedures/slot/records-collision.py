@@ -9,6 +9,8 @@ from baseline_records import decode, require
 from check_slot_identity import require_slot_identity
 from private_records import ARCHIVE_NAMES, FIX, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
 
+__all__ = ("ARCHIVE_NAMES", "validate")
+
 SENTINEL = b"issue779-owned-slot-sentinel\n"
 SENTINEL_HASH = hashlib.sha256(SENTINEL).hexdigest()
 MARKER = b"ASEVDOBS:Allocate:Io\n"

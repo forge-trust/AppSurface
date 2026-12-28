@@ -471,13 +471,13 @@
       "sha256": "b4eb0e2843d8b0609086a9da72d7dd8da8af663a8b7615f7c96e050283b2e908"
     },
     {
-      "bytes": 10803,
+      "bytes": 10844,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/records-collision.py",
-      "ported_sha256": "c5dc3d943671b6f1099944b92afb5cfc723db117a2ecaf6beaa723a62c69fccd",
-      "sha256": "c5dc3d943671b6f1099944b92afb5cfc723db117a2ecaf6beaa723a62c69fccd"
+      "ported_sha256": "b132a331a2a5f0654cb9195519c4ea7583136f187069d8a372d65247bc281e97",
+      "sha256": "b132a331a2a5f0654cb9195519c4ea7583136f187069d8a372d65247bc281e97"
     },
     {
       "bytes": 14582,
@@ -597,13 +597,13 @@
       "sha256": "c660c7a9b939020f04596ef9e7c5c44f97cd15064e96b74ea350231dce5e27e0"
     },
     {
-      "bytes": 7029,
+      "bytes": 7070,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/records-shutdown.py",
-      "ported_sha256": "7e9293e86f44b9fae5c53dda012d3151e2b5df440fd0cd8079a88ddacaf0819b",
-      "sha256": "7e9293e86f44b9fae5c53dda012d3151e2b5df440fd0cd8079a88ddacaf0819b"
+      "ported_sha256": "342a7b879acc25ed31b7c6f87382f01e95e6e6c414ff207507ee1b07f3ddb473",
+      "sha256": "342a7b879acc25ed31b7c6f87382f01e95e6e6c414ff207507ee1b07f3ddb473"
     },
     {
       "bytes": 101041,

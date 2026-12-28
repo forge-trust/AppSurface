@@ -9,6 +9,8 @@ from check_slot_identity import (FIXTURE_SECONDS, MAX_PID, MAX_STREAM_BYTES, UIN
                                  require_live_worker, require_worker_descriptor)
 from private_records import ARCHIVE_NAMES, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
 
+__all__ = ("ARCHIVE_NAMES", "validate")
+
 
 def _digest(raw):
     return hashlib.sha256(raw).hexdigest()
