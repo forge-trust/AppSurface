@@ -33,6 +33,64 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
     }
 
     [Fact]
+    public async Task ExitMonitorWaitsForDispatchAndChecksIdentityBeforePublishingTheOriginalSample()
+    {
+        var state = new LinuxWorkerSettlement(new SupervisionWorkerLifetime(), () => Assert.Fail("Unexpected quarantine"));
+        var dispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource();
+        var terminal = Terminal(1, 0);
+        var calls = new List<string>();
+
+        state.Monitor = state.MonitorExitAsync(dispatch.Task, token =>
+        {
+            Assert.Equal(deadline.Token, token);
+            calls.Add("observe");
+            return Task.FromResult(terminal);
+        }, token =>
+        {
+            Assert.Equal(deadline.Token, token);
+            Assert.Null(state.NaturalTerminal);
+            calls.Add("identity");
+        }, deadline.Token);
+
+        Assert.Empty(calls);
+        Assert.False(state.Monitor.IsCompleted);
+        dispatch.SetResult();
+        Assert.Same(terminal, await state.Monitor.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(["observe", "identity"], calls);
+        Assert.Same(terminal, state.NaturalTerminal);
+        Assert.False(state.PhysicallySettled);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExitMonitorQuarantinesAndRejectsWithoutPublishingOnReadOrIdentityFailure(bool readFails)
+    {
+        var calls = new List<string>();
+        var state = new LinuxWorkerSettlement(new SupervisionWorkerLifetime(), () => calls.Add("quarantine"));
+        var fault = new IOException("private monitor failure");
+        state.Monitor = state.MonitorExitAsync(Task.CompletedTask, _ =>
+        {
+            calls.Add("observe");
+            return readFails ? Task.FromException<LinuxUnitProperties>(fault) : Task.FromResult(Terminal(1, 0));
+        }, _ =>
+        {
+            calls.Add("identity");
+            throw fault;
+        }, default);
+
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => state.Monitor);
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain(fault.Message, error.Message);
+        Assert.Equal(readFails ? ["observe", "quarantine"] : ["observe", "identity", "quarantine"], calls);
+        Assert.Null(state.NaturalTerminal);
+        Assert.False(state.PhysicallySettled);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireActive);
+    }
+
+    [Fact]
     public async Task OnlyZeroNaturalExitWithSuccessfulJoinedStreamsPasses()
     {
         using var stdout = new MemoryStream([1, 2, 3]);

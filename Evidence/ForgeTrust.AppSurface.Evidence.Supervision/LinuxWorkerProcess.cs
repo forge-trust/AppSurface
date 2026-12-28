@@ -346,38 +346,22 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
                 if (_lifetime.IsClosed) throw LinuxSystemdBackend.InvalidControl();
                 // The entire startup remains reserved until this original async task is retained.
                 // There is no separate result TCS that could publish before the monitor really joins.
-                _settlement.Monitor = MonitorExitAsync(dispatch.Task, _jobDeadline.Token);
+                _settlement.Monitor = _settlement.MonitorExitAsync(dispatch.Task, ObserveNaturalExitAsync,
+                    _owner.RequireControlIdentity, _jobDeadline.Token);
             }
             dispatch.TrySetResult(); // Native monitor work dispatches only outside the ownership lock.
         }
         catch { _settlement.Fail(); throw; }
     }
 
-    private async Task<LinuxUnitProperties> MonitorExitAsync(Task dispatch, CancellationToken token)
-    {
-        await dispatch.ConfigureAwait(false);
-        try
+    private Task<LinuxUnitProperties> ObserveNaturalExitAsync(CancellationToken token) =>
+        WaitForNaturalTerminalAsync(_recipe!, _worker!.Pid, ct =>
         {
-            var facts = await WaitForNaturalTerminalAsync(_recipe!, _worker!.Pid, ct =>
-            {
-                // The worker may exit naturally: owner/input remain live, proc liveness is not demanded here.
-                _owner.RequireCleanupLaunchInput(_input, ct);
-                RequireOutputNotFailed();
-                return _observations!.ReadUnitAsync(Unit, ct);
-            }, token).ConfigureAwait(false);
-            _owner.RequireControlIdentity(token);
-            _settlement.NaturalTerminal = facts;
-            return facts;
-        }
-        catch
-        {
-#if EVIDENCE_PRIVATE_N11
-            _monitorEndedAt = TimeProvider.System.GetTimestamp();
-#endif
-            _settlement.Fail();
-            throw LinuxSystemdBackend.InvalidControl();
-        }
-    }
+            // The worker may exit naturally: owner/input remain live, proc liveness is not demanded here.
+            _owner.RequireCleanupLaunchInput(_input, ct);
+            RequireOutputNotFailed();
+            return _observations!.ReadUnitAsync(Unit, ct);
+        }, token);
 
     /// <summary>Waits for a matching running unit and rejects a terminal result before worker capture.</summary>
     /// <param name="recipe">The selected worker's expected unit policy.</param>

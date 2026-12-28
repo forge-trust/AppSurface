@@ -78,13 +78,11 @@ internal sealed partial class LinuxWorkerProcess
         return new("N10", leader, null, new { late_job = _lateReply, start_published = false, start_cancelled = true });
     }
 #elif EVIDENCE_PRIVATE_N11
-    private long? _monitorEndedAt;
-
     private ShutdownObservation RequireStalledCallback(LinuxEmptyObservationControlServer server, bool failed,
         LinuxUnitProperties unit, ReadOnlySpan<byte> stderr, LinuxProcessSample leader, string digest)
     {
         if (!failed || _settlement.Monitor?.IsFaulted != true || !server.StallWaitCommitted
-            || server.ReadyStartedAt is not { } ready || _monitorEndedAt is not { } ended
+            || server.ReadyStartedAt is not { } ready || _settlement.MonitorFailedAt is not { } ended
             || unit.ExecMainCode is not (2 or 3) || unit.ExecMainStatus != 6
             || !LinuxObservationWorkerFailure.HasStalledCallbackDiagnostic(stderr))
             throw LinuxSystemdBackend.InvalidControl();

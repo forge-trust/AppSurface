@@ -18,6 +18,11 @@ internal sealed class LinuxWorkerSettlement(SupervisionWorkerLifetime lifetime, 
     /// <summary>Gets or sets the natural terminal observation made before the monitor returns.</summary>
     internal LinuxUnitProperties? NaturalTerminal { get; set; }
 
+#if EVIDENCE_PRIVATE_N11
+    /// <summary>Gets the monotonic time the original exit monitor failed, before quarantine.</summary>
+    internal long? MonitorFailedAt { get; private set; }
+#endif
+
     /// <summary>Gets whether final native joins and closes completed.</summary>
     internal bool PhysicallySettled => Volatile.Read(ref _physicallySettled) != 0;
 
@@ -28,6 +33,35 @@ internal sealed class LinuxWorkerSettlement(SupervisionWorkerLifetime lifetime, 
         {
             if (!lifetime.StopJoined || !PhysicallySettled) throw LinuxSystemdBackend.InvalidControl();
             return _output;
+        }
+    }
+
+    /// <summary>Records natural exit only after the original owner confirms its control identity.</summary>
+    /// <param name="dispatch">Released outside the ownership lock after retaining this monitor.</param>
+    /// <param name="observeExit">Waits for the selected worker under the native input and output checks.</param>
+    /// <param name="requireIdentity">Rechecks the retained owner before publication.</param>
+    /// <param name="token">The worker's original job deadline.</param>
+    /// <returns>The observed terminal properties. They do not establish physical settlement or custody.</returns>
+    /// <exception cref="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceAdmissionException">Observation or identity failed and the workspace was quarantined.</exception>
+    internal async Task<LinuxUnitProperties> MonitorExitAsync(Task dispatch,
+        Func<CancellationToken, Task<LinuxUnitProperties>> observeExit,
+        Action<CancellationToken> requireIdentity, CancellationToken token)
+    {
+        await dispatch.ConfigureAwait(false);
+        try
+        {
+            var facts = await observeExit(token).ConfigureAwait(false);
+            requireIdentity(token);
+            NaturalTerminal = facts;
+            return facts;
+        }
+        catch
+        {
+#if EVIDENCE_PRIVATE_N11
+            MonitorFailedAt = TimeProvider.System.GetTimestamp();
+#endif
+            Fail();
+            throw LinuxSystemdBackend.InvalidControl();
         }
     }
 
