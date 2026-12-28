@@ -462,7 +462,7 @@ public sealed class TailwindTaskResolverTests : IDisposable
         var resolver = new TaskInternal.TailwindCliResolver(TaskInternal.TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath()));
 
         var exception = await Assert.ThrowsAsync<TaskInternal.TailwindCliResolutionException>(() => resolver.ResolveAsync(
-            new TaskInternal.TailwindCliResolverOptions(null, _tempRoot, Path.Join(_tempRoot, "cache"), "4.3.5", "unknown"),
+            new TaskInternal.TailwindCliResolverOptions(null, _tempRoot, TestPathUtils.PathUnder(_tempRoot, "cache"), "4.3.5", "unknown"),
             CancellationToken.None));
 
         Assert.Equal(TaskInternal.TailwindCliResolutionFailure.UnsupportedRid, exception.Failure);
