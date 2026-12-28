@@ -309,9 +309,12 @@ internal sealed class RepositoryGitChanges
         GitBytes(repository, ct, "--no-replace-objects", "cat-file", "blob", Commit(commit) + ":" + ValidatePath(path));
 
     /// <summary>Reads a committed text blob as UTF-8 or a BOM-marked Unicode encoding.</summary>
-    internal static async Task<string> ReadPathPolicyBlobAsync(string repository, string commit, string path, CancellationToken ct)
+    internal static async Task<string> ReadPathPolicyBlobAsync(string repository, string commit, string path, CancellationToken ct) =>
+        DecodePathPolicyBlob(await ReadPathPolicyBlobBytesAsync(repository, commit, path, ct));
+
+    /// <summary>Decodes committed bytes with the same strict encoding checks for batch and individual reads.</summary>
+    internal static string DecodePathPolicyBlob(byte[] bytes)
     {
-        var bytes = await ReadPathPolicyBlobBytesAsync(repository, commit, path, ct);
         var (encoding, offset) = bytes switch
         {
             [0xff, 0xfe, 0, 0, ..] => (new UTF32Encoding(false, true, true), 4),
@@ -392,20 +395,67 @@ internal sealed class RepositoryGitChanges
     /// <param name="IsExecutable">Whether the materialized file should receive executable permissions.</param>
     internal readonly record struct PathPolicyBlob(string Path, string ObjectId, bool IsExecutable);
 
+    /// <summary>Reads distinct pinned blobs for one comparison in a single verified Git batch.</summary>
+    /// <param name="repository">Checkout containing both pinned trees.</param>
+    /// <param name="objectIds">Full blob identities from the tree inventories, in request order.</param>
+    /// <param name="ct">Cancels the entire batch, including pipe cleanup.</param>
+    /// <param name="combinedLimit">Maximum retained bytes, normally 16 MiB. Tests may lower the limit.</param>
+    /// <returns>Bytes keyed by lowercase identity, or an empty map when individual reads are required.</returns>
+    /// <remarks>Only aggregate size triggers fallback. Malformed responses and Git failures abort the scan.</remarks>
+    internal static async Task<IReadOnlyDictionary<string, byte[]>> ReadPathPolicyInputBatchAsync(
+        string repository, IEnumerable<string> objectIds, CancellationToken ct, int combinedLimit = MaximumOutputBytes)
+    {
+        ct.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(combinedLimit);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(combinedLimit, MaximumOutputBytes);
+        var blobs = objectIds.Select(Commit).Distinct(StringComparer.Ordinal)
+            .Select(id => new PathPolicyBlob(id, id, false)).ToArray();
+        var contents = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        if (blobs.Length == 0 || blobs.Sum(blob => (long)blob.ObjectId.Length + 1) > MaximumOutputBytes)
+            return contents;
+
+        var remaining = combinedLimit;
+        try
+        {
+            await RunPathPolicyBatchAsync(repository, blobs,
+                (stream, token) => ReadCatFileObjectsAsync(stream, blobs, OpenBuffer, null, token), ct);
+        }
+        catch (BatchBudgetExceededException)
+        {
+            contents.Clear();
+        }
+        return contents;
+
+        Stream OpenBuffer(PathPolicyBlob blob, long length)
+        {
+            if (length > remaining) throw new BatchBudgetExceededException();
+            var bytes = new byte[(int)length];
+            remaining -= bytes.Length;
+            contents.Add(blob.ObjectId, bytes);
+            return new MemoryStream(bytes, writable: true);
+        }
+    }
+
+    private sealed class BatchBudgetExceededException : Exception;
+
     private static Task MaterializePathPolicyBlobsAsync(string repository, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationToken ct) =>
+        RunPathPolicyBatchAsync(repository, blobs, (stream, token) => ReadCatFileObjectsAsync(stream, blobs, staging, token), ct);
+
+    private static Task RunPathPolicyBatchAsync(string repository, IReadOnlyList<PathPolicyBlob> blobs,
+        Func<Stream, CancellationToken, Task> readObjects, CancellationToken ct) =>
         RunGitAsync(repository, ["--no-replace-objects", "cat-file", "--batch"], ct,
-            (stream, command, captureToken) => CaptureBatchOutputAsync(stream, blobs, staging, command, captureToken),
+            (stream, command, captureToken) => CaptureBatchOutputAsync(stream, readObjects, command, captureToken),
             (process, cancellationToken) => WriteCatFileRequestsAsync(process, blobs, cancellationToken));
 
-    private static async Task<GitOutput> CaptureBatchOutputAsync(Stream stream, IReadOnlyList<PathPolicyBlob> blobs,
-        string staging, CancellationTokenSource command, CancellationToken captureToken)
+    private static async Task<GitOutput> CaptureBatchOutputAsync(Stream stream, Func<Stream, CancellationToken, Task> readObjects,
+        CancellationTokenSource command, CancellationToken captureToken)
     {
         using var buffered = new BufferedStream(stream, 32768);
         ExceptionDispatchInfo? parseFailure = null;
         try
         {
-            await ReadCatFileObjectsAsync(buffered, blobs, staging, command.Token);
+            await readObjects(buffered, command.Token);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
         {
@@ -452,8 +502,30 @@ internal sealed class RepositoryGitChanges
     /// <remarks>
     /// The response is bounded. Headers and terminators are checked, and each blob hash is verified before success.
     /// </remarks>
-    internal static async Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
+    internal static Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
         string staging, CancellationToken cancellationToken)
+    {
+        return ReadCatFileObjectsAsync(output, blobs, OpenFile, SetPermissions, cancellationToken);
+
+        Stream OpenFile(PathPolicyBlob blob, long length)
+        {
+            var fullPath = PathUtils.PathUnder(staging, blob.Path);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            return new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                32768, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+
+        void SetPermissions(PathPolicyBlob blob)
+        {
+            if (!blob.IsExecutable || OperatingSystem.IsWindows()) return;
+            var fullPath = PathUtils.PathUnder(staging, blob.Path);
+            var mode = File.GetUnixFileMode(fullPath);
+            File.SetUnixFileMode(fullPath, mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+        }
+    }
+
+    private static async Task ReadCatFileObjectsAsync(Stream output, IReadOnlyList<PathPolicyBlob> blobs,
+        Func<PathPolicyBlob, long, Stream> open, Action<PathPolicyBlob>? verified, CancellationToken cancellationToken)
     {
         var header = new char[MaximumCatFileHeaderBytes];
         var singleByte = new byte[1];
@@ -474,12 +546,9 @@ internal sealed class RepositoryGitChanges
                     throw new InvalidOperationException("Path policy Git object output exceeded its size limit.");
                 totalOutputBytes += recordOverhead + blobLength;
 
-                var fullPath = PathUtils.PathUnder(staging, blob.Path);
-                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
                 using var hash = IncrementalHash.CreateHash(blob.ObjectId.Length == 40 ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
                 hash.AppendData(Encoding.ASCII.GetBytes(FormattableString.Invariant($"blob {blobLength}\0")));
-                await using (var destination = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                    32768, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                await using (var destination = open(blob, blobLength))
                 {
                     var remaining = blobLength;
                     while (remaining > 0)
@@ -499,11 +568,7 @@ internal sealed class RepositoryGitChanges
                 if (await output.ReadAsync(singleByte, cancellationToken) != 1 || singleByte[0] != (byte)'\n')
                     throw new InvalidDataException($"Git object response is truncated after '{blob.Path}'.");
 
-                if (blob.IsExecutable && !OperatingSystem.IsWindows())
-                {
-                    var mode = File.GetUnixFileMode(fullPath);
-                    File.SetUnixFileMode(fullPath, mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
-                }
+                verified?.Invoke(blob);
             }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }

@@ -74,7 +74,13 @@ For a committed comparison, Git resolves both revisions when finding the unique 
 The local comparison pins the checked-out commit before reading the range. The pull-request
 comparison checks the event head against the checkout after reading the changed paths.
 The [verifier](./PathPolicyVerifier.cs) checks the checkout again before returning a verdict.
-Within that comparison, `PathPolicySourceReader` keeps up to 4,194,304 UTF-16 code units
+For each comparison, `PathPolicySourceReader` batches up to 1,024 inputs from the pinned trees.
+These include the exception list, automatic response files that might include other inputs,
+and changed sources needed for declaration analysis. Git returns each distinct blob once.
+The reader verifies identity and length before decoding. It uses individual reads for a lone
+input, paths beyond the batch, or a batch exceeding 16 MiB. Invalid responses fail the check.
+
+As each input is consumed, the reader releases its raw bytes. It keeps up to 4,194,304 UTF-16 code units
 of decoded source and keys for declaration analysis and line matching. Keys include the exact
 commit and case-sensitive Git path. Larger inputs go through the same bounded Git reader on demand.
 Never substitute files from a compiled snapshot or retain source across comparisons.
@@ -191,9 +197,11 @@ For each shared project and target framework, the [capture import](./PathPolicyA
 
 [Explicit staging](./PathPolicyStagedPrograms.cs) binds copied examples and intentional negative fixtures against their designated project references. Keep these mappings up to date when moving a fixture. The package proofs still verify the packaged consumer builds. The full check rejects any tracked C# file without a compiler context, even when the file contains no path calls.
 
-Only head findings with a Git predecessor need a baseline. The [verifier](./PathPolicyVerifier.cs) uses the exact merge-base tree and Release compiler inputs. For the baseline alone, the [capture step](./PathPolicyAnalyzerCapture.cs) writes an SDK solution filter (`.slnf`) that selects the owners of those predecessor files in the original solution. The locked build follows their project references. When no selected owner belongs to the solution, the verifier skips that build. Supplemental capture still handles every required owner missing from the build.
+The [verifier](./PathPolicyVerifier.cs) checks the [exception list](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/path-policy-allowlist.yml) against head findings first. A stale, ambiguous or duplicate approval fails the check before the baseline build.
 
-The verifier compares occurrences by source, owner, binding and location, accounting for renames. Additions and copies cannot inherit existing findings. A missing baseline owner cannot supply an exemption. The verifier also checks every entry in the [exception list](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/path-policy-allowlist.yml).
+Only head findings with a Git predecessor need a baseline. The verifier uses the exact merge-base tree and Release compiler inputs. For the baseline alone, the [capture step](./PathPolicyAnalyzerCapture.cs) writes an SDK solution filter (`.slnf`) that selects the owners of those predecessor files in the original solution. The locked build follows their project references. When no selected owner belongs to the solution, the verifier skips that build. Supplemental capture still handles every required owner missing from the build.
+
+The verifier compares occurrences by source, owner, binding and location, accounting for renames. Additions and copies cannot inherit existing findings. A missing baseline owner cannot supply an exemption.
 
 On success the step exports the built commit. When coverage is selected, [`collect-coverage`](./Commands/CollectionCommands.cs) accepts `--built-release-commit <full lowercase SHA-1>` only with the installed `--coverage-cli` and a matching clean checkout. Use this option only in the same job and workspace immediately after the verified build. The commit identifies the source and cannot certify copied binaries. The [collector](./SolutionCoverageProducer.cs) then passes `--no-build` to the candidate CLI and retains test inventory, source, symbol, receipt and threshold checks. Omit the option to let the collector build normally. The required path-policy job checks the successful step result and head commit after the collection job finishes.
 

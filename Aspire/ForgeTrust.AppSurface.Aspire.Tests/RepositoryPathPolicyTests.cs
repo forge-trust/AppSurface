@@ -1123,47 +1123,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_AnExceptionDoesNotFollowACallToAnotherBranch()
-    {
-        const string path = "src/BranchApproval.cs";
-        var source = """
-            using System.IO;
-            internal static class BranchApproval
-            {
-                internal static string Read(bool flag, string root, string child)
-                {
-                    if (flag) { return Path.Join(root, child); }
-                    else { return child; }
-                }
-            }
-            """.ReplaceLineEndings("\n");
-        var call = Assert.Single(CSharpSyntaxTree.ParseText(source).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>());
-        var key = PathPolicyExceptions.Key("Path.Join", path, call);
-        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
-        {
-            [path] = source,
-            [PathPolicyExceptions.RepositoryPath] = $"""
-                entries:
-                  - key: {key}
-                    category: Path.Join
-                    path: {path}
-                    reason: Approved only in the original branch.
-                """
-        });
-
-        await repository.CreateBranchAsync("same-site", new Dictionary<string, string> { [path] = "// Shifted\n" + source });
-        AssertExitCode(await repository.RunPullRequestAsync(), 0);
-
-        var moved = source.Replace("if (flag) { return Path.Join(root, child); }\n        else { return child; }",
-            "if (flag) { return child; }\n        else { return Path.Join(root, child); }", StringComparison.Ordinal);
-        Assert.NotEqual(source, moved);
-        await repository.CreateBranchAsync("different-site", new Dictionary<string, string> { [path] = moved });
-        var result = await repository.RunPullRequestAsync();
-        AssertExitCode(result, 2);
-        Assert.Contains("is stale", result.StandardError, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task Operation_RejectsAnAmbiguousSplitOfALegacyOccurrence()
     {
         await using var repository = await PathPolicyRepository.CreateAsync();
@@ -1203,11 +1162,37 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_AnExceptionNamesTheBoundFilesystemUse()
+    public async Task Operation_ExceptionsSurviveLineShiftsButRejectBranchAndFilesystemBindingChanges()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync();
-        const string path = "src/PlatformPath.cs";
-        const string source = """
+        const string branchPath = "src/BranchApproval.cs";
+        var branchSource = """
+            using System.IO;
+            internal static class BranchApproval
+            {
+                internal static string Read(bool flag, string root, string child)
+                {
+                    if (flag) { return Path.Join(root, child); }
+                    else { return child; }
+                }
+            }
+            """.ReplaceLineEndings("\n");
+        var call = Assert.Single(CSharpSyntaxTree.ParseText(branchSource).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>());
+        var branchKey = PathPolicyExceptions.Key("Path.Join", branchPath, call);
+        var branchApproval = $"""
+            entries:
+              - key: {branchKey}
+                category: Path.Join
+                path: {branchPath}
+                reason: Approved only in the original branch.
+            """;
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            [branchPath] = branchSource,
+            [PathPolicyExceptions.RepositoryPath] = branchApproval,
+        });
+
+        const string sinkPath = "src/PlatformPath.cs";
+        const string sinkSource = """
             using System.IO;
 
             internal static class PlatformPath
@@ -1221,43 +1206,55 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             """;
         await repository.CreateBranchAsync("sink-reports-exception-key", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [path] = source,
+            [sinkPath] = sinkSource,
         });
         var reported = await repository.RunLocalAsync("main");
         AssertExitCode(reported, 1);
         var message = Assert.Single(reported.StandardError.Split('\n'), line =>
             line.Contains("use key path-policy-v1:", StringComparison.Ordinal));
-        var key = message.Split(' ', StringSplitOptions.RemoveEmptyEntries).Single(word =>
+        var sinkKey = message.Split(' ', StringSplitOptions.RemoveEmptyEntries).Single(word =>
             word.StartsWith("path-policy-v1:", StringComparison.Ordinal));
-        var allowlist = $$"""
-            entries:
-              - key: {{key}}
+        var approvals = $$"""
+            {{branchApproval}}
+              - key: {{sinkKey}}
                 category: HandBuiltPath.Interpolation
-                path: {{path}}
+                path: {{sinkPath}}
                 reason: Platform-specific input for the reviewed file lookup
             """;
-        await repository.CreateBranchAsync("sink-approval", new Dictionary<string, string>(StringComparer.Ordinal)
+        // Prove both keys survive a harmless edit together, then invalidate one at a time.
+        await repository.CreateBranchAsync("shifted-approvals", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [path] = "// Harmless line shift\n" + source,
-            [PathPolicyExceptions.RepositoryPath] = allowlist,
+            [branchPath] = "// Shifted\n" + branchSource,
+            [sinkPath] = "// Shifted\n" + sinkSource,
+            [PathPolicyExceptions.RepositoryPath] = approvals,
         });
-        AssertExitCode(await repository.RunLocalAsync("main"), 0);
+        AssertExitCode(await repository.RunPullRequestAsync(), 0);
+
+        var moved = branchSource.Replace("if (flag) { return Path.Join(root, child); }\n        else { return child; }",
+            "if (flag) { return child; }\n        else { return Path.Join(root, child); }", StringComparison.Ordinal);
+        Assert.NotEqual(branchSource, moved);
+        await repository.CreateBranchAsync("different-site", new Dictionary<string, string> { [branchPath] = moved });
+        var differentSite = await repository.RunPullRequestAsync();
+        AssertExitCode(differentSite, 2);
+        Assert.Contains($"exception '{branchKey}' is stale", differentSite.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("materializing base snapshot", differentSite.StandardOutput, StringComparison.Ordinal);
 
         await repository.CreateBranchAsync("sink-changed", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [path] = source.Replace("File.Exists", "Directory.Exists", StringComparison.Ordinal),
-            [PathPolicyExceptions.RepositoryPath] = allowlist,
+            [sinkPath] = sinkSource.Replace("File.Exists", "Directory.Exists", StringComparison.Ordinal),
+            [PathPolicyExceptions.RepositoryPath] = approvals,
         });
         var changed = await repository.RunLocalAsync("main");
-
         AssertExitCode(changed, 2);
-        Assert.Contains($"exception '{key}' is stale", changed.StandardError, StringComparison.Ordinal);
+        Assert.Contains($"exception '{sinkKey}' is stale", changed.StandardError, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task Operation_AnExceptionApprovesOnlyItsBindingAcrossLinkedContexts()
+    public async Task Operation_ReportsGuidanceAndApprovesOnlyTheReviewedBindingAcrossLinkedOwners()
     {
-        const string path = "shared/BoundSink.cs";
+        const string shared = "shared/Same.cs";
+        const string distinct = "shared/Different.cs";
+        const string assigned = "shared/BoundSink.cs";
         const string source = """
             #if USE_DIRECTORY
             using Filesystem = System.IO.Directory;
@@ -1274,57 +1271,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 }
             }
             """;
-        const string project = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><Compile Include="../shared/BoundSink.cs" /></ItemGroup>
-            </Project>
-            """;
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["file-owner/FileOwner.csproj"] = project,
-                ["directory-owner/DirectoryOwner.csproj"] = project.Replace(
-                    "</PropertyGroup>", "<DefineConstants>USE_DIRECTORY</DefineConstants></PropertyGroup>", StringComparison.Ordinal),
-            });
-        await repository.CreateBranchAsync("linked-sink-diagnostics", new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [path] = source,
-        });
-        var reported = await repository.RunLocalAsync("main");
-        AssertExitCode(reported, 1);
-        Assert.DoesNotContain("materializing base snapshot", reported.StandardOutput, StringComparison.Ordinal);
-        var diagnosticLines = reported.StandardError.Split('\n');
-        var fileOwner = Array.FindIndex(diagnosticLines, line => line.Contains("Owner: file-owner/FileOwner.csproj", StringComparison.Ordinal));
-        Assert.True(fileOwner >= 0, reported.StandardError);
-        var key = diagnosticLines[fileOwner + 1].Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Single(word => word.StartsWith("path-policy-v1:", StringComparison.Ordinal));
-        var allowlist = $$"""
-            entries:
-              - key: {{key}}
-                category: HandBuiltPath.Interpolation
-                path: {{path}}
-                reason: Fixture approves the file lookup binding.
-            """;
-        await repository.CreateBranchAsync("linked-sink-file-approval", new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [path] = source,
-            [PathPolicyExceptions.RepositoryPath] = allowlist,
-        });
-
-        var result = await repository.RunLocalAsync("main");
-
-        AssertExitCode(result, 1);
-        Assert.Contains("Owner: directory-owner/DirectoryOwner.csproj", result.StandardError, StringComparison.Ordinal);
-        Assert.DoesNotContain("Owner: file-owner/FileOwner.csproj", result.StandardError, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Operation_SelectsGuidanceForProductionAndTestOwnersOfALinkedSource()
-    {
-        const string shared = "shared/Same.cs";
-        const string distinct = "shared/Different.cs";
-        string[] links = ["../" + shared, "../" + distinct];
+        string[] links = ["../" + shared, "../" + distinct, "../" + assigned];
         var project = PathPolicyRepository.ClassLibraryProject(linkedSources: links);
         var tests = PathPolicyRepository.ClassLibraryProject(isTestProject: true, linkedSources: links)
             .Replace("</PropertyGroup>", "<DefineConstants>USE_DIRECTORY</DefineConstants></PropertyGroup>",
@@ -1335,19 +1282,21 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 ["z-production/Linked.Production.csproj"] = project,
                 ["a-test/Linked.Tests.csproj"] = tests,
             });
-        // Both owners bind the first call to File. Only the test owner binds the second to Directory.
-        await repository.CreateBranchAsync("linked-helper-guidance", new Dictionary<string, string>(StringComparer.Ordinal)
+        // Both projects bind Same to File. The other two sources bind to Directory only
+        // under the test owner, once at a direct call and once through a local variable.
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [shared] = Caller("Same", "false"),
             [distinct] = Caller("Different", "USE_DIRECTORY"),
-        });
+            [assigned] = source,
+        };
+        await repository.CreateBranchAsync("linked-helper-guidance", files);
+        var reported = await repository.RunLocalAsync("main");
 
-        var result = await repository.RunLocalAsync("main");
-
-        AssertExitCode(result, 1);
-        Assert.DoesNotContain("materializing base snapshot", result.StandardOutput, StringComparison.Ordinal);
-        var diagnostics = result.StandardError.Split("Path policy: ", StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(3, diagnostics.Length);
+        AssertExitCode(reported, 1);
+        Assert.DoesNotContain("materializing base snapshot", reported.StandardOutput, StringComparison.Ordinal);
+        var diagnostics = reported.StandardError.Split("Path policy: ", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(5, diagnostics.Length);
         var common = Assert.Single(diagnostics, entry => entry.StartsWith(shared + ":", StringComparison.Ordinal));
         var separate = diagnostics.Where(entry => entry.StartsWith(distinct + ":", StringComparison.Ordinal)).ToArray();
         Assert.Equal(2, separate.Length);
@@ -1355,6 +1304,36 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             line.StartsWith("  For an intentional platform exception, use key path-policy-v1:", StringComparison.Ordinal)));
         AssertGuidance(common);
         AssertGuidance(string.Join("\n", separate));
+
+        // Read the public diagnostics' keys. A File approval should cover both owners when
+        // they agree and leave exactly the two Directory findings when their bindings differ.
+        var approvals = files.Keys.Select(path =>
+        {
+            var file = Assert.Single(diagnostics, entry => entry.StartsWith(path + ":", StringComparison.Ordinal)
+                && entry.Contains("Owner: z-production/Linked.Production.csproj|", StringComparison.Ordinal));
+            var key = file.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+                .Single(word => word.StartsWith("path-policy-v1:", StringComparison.Ordinal));
+            return $"""
+                  - key: {key}
+                    category: HandBuiltPath.Interpolation
+                    path: {path}
+                    reason: Fixture approves the file lookup binding.
+                """;
+        });
+        files[PathPolicyExceptions.RepositoryPath] = "entries:\n" + string.Join("\n", approvals);
+        await repository.CreateBranchAsync("linked-file-approvals", files);
+
+        var remaining = await repository.RunLocalAsync("main");
+
+        AssertExitCode(remaining, 1);
+        var unapproved = remaining.StandardError.Split("Path policy: ", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, unapproved.Length);
+        foreach (var path in new[] { distinct, assigned })
+        {
+            var diagnostic = Assert.Single(unapproved, entry => entry.StartsWith(path + ":", StringComparison.Ordinal));
+            Assert.Contains("Owner: a-test/Linked.Tests.csproj|", diagnostic, StringComparison.Ordinal);
+            Assert.DoesNotContain("Owner: z-production/Linked.Production.csproj|", diagnostic, StringComparison.Ordinal);
+        }
 
         static void AssertGuidance(string text)
         {
@@ -1388,26 +1367,31 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_RetainsOccurrenceOwnershipAcrossASourceRename()
+    public async Task Operation_RetainsOccurrenceOwnershipAcrossIndependentSourceAndProjectRenames()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync();
+        // Each legacy call changes exactly one part of its identity. Changing both in the
+        // same project could let one rename mapping conceal a missing mapping for the other.
+        await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles: new Dictionary<string, string>
+        {
+            ["tests/Tests.csproj"] = PathPolicyRepository.ClassLibraryProject(isTestProject: true),
+            ["tests/ExistingTests.cs"] = PathPolicyRepository.LegacyTestSource,
+        });
+        await repository.CreateBranchAsync("independent-renames", new Dictionary<string, string>
+        {
+            ["src/RenamedPaths.cs"] = PathPolicyRepository.LegacyProductionSource,
+            ["tests/RenamedTests.csproj"] = PathPolicyRepository.ClassLibraryProject(isTestProject: true),
+        }, removed: ["src/ExistingPaths.cs", "tests/Tests.csproj"]);
 
-        await repository.RenameFileBranchAsync("renamed-owned-source", "src/ExistingPaths.cs", "src/RenamedPaths.cs");
         var result = await repository.RunPullRequestAsync();
 
         AssertExitCode(result, 0);
-        Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Operation_RetainsOccurrenceOwnershipAcrossAProjectRename()
-    {
-        await using var repository = await PathPolicyRepository.CreateAsync();
-        await repository.RenameFileBranchAsync("renamed-project", "src/ForgeTrust.Production.csproj", "src/RenamedProduction.csproj");
-
-        var result = await repository.RunPullRequestAsync();
-
-        AssertExitCode(result, 0);
+        foreach (var snapshot in new[] { "base", "head" })
+        {
+            Assert.Contains($"{snapshot} Release: scanning 2 compiler contexts, 2 distinct files",
+                result.StandardOutput, StringComparison.Ordinal);
+            Assert.Contains($"{snapshot} Release: scheduling 2 project contexts: 0 ordered individually, 1 batches",
+                result.StandardOutput, StringComparison.Ordinal);
+        }
         Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
     }
 
@@ -1516,13 +1500,13 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData("owner/Directory.Build.props", false)]
-    [InlineData("owner/Directory.Build.targets", false)]
-    [InlineData("owner/Directory.Build.props", true)]
-    public async Task Operation_DirectoryBuildInputChangeReportsANewViolationInALinkedSource(string buildInput, bool fileBased)
+    [InlineData("Directory.Build.props")]
+    [InlineData("Directory.Build.targets")]
+    public async Task Operation_DirectoryBuildInputChangeRescansLinkedSourcesAndExternalImports(string input)
     {
-        const string path = "shared/LinkedBuildInput.cs";
-        const string source = """
+        // Both input kinds can trigger repository-wide scans. Change just one per comparison,
+        // and require findings from its own subtree and an explicit import outside that subtree.
+        const string linked = """
             using System.IO;
 
             internal static class LinkedBuildInput
@@ -1533,25 +1517,34 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             #endif
             }
             """;
-        var owner = fileBased ? "owner/nested/Entry.cs" : "owner/nested/LinkedOwner.csproj";
-        var ownerSource = fileBased ? """
-            #:property TargetFramework=net10.0
-            #:include ../../shared/LinkedBuildInput.cs
-            System.Console.WriteLine("fixture");
-            """ : """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><Compile Include="../../shared/LinkedBuildInput.cs" /></ItemGroup>
-            </Project>
-            """;
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                [path] = source,
-                [owner] = ownerSource,
-                [buildInput] = "<Project />",
-            });
-        await repository.CreateBranchAsync("scoped-build-input-enables-linked-call", new Dictionary<string, string>(StringComparer.Ordinal)
+        var buildInput = $"owner/{input}";
+        var files = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [buildInput] = "<Project />",
+            ["owner/nested/LinkedOwner.csproj"] = PathPolicyRepository.ClassLibraryProject(
+                linkedSources: ["../../shared/Linked.cs"]),
+            ["shared/Linked.cs"] = linked,
+            ["client/Client.csproj"] = $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <Import Project="../{buildInput}" />
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """,
+            ["client/ImportedCaller.cs"] = linked,
+        };
+        var includeScript = input == "Directory.Build.props";
+        if (includeScript)
+        {
+            files["owner/scripts/Entry.cs"] = """
+                #:property TargetFramework=net10.0
+                #:include ../../shared/Script.cs
+                System.Console.WriteLine("fixture");
+                """;
+            files["shared/Script.cs"] = linked;
+        }
+
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.CreateBranchAsync("change-build-input", new Dictionary<string, string>
         {
             [buildInput] = """
                 <Project>
@@ -1562,10 +1555,22 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         var result = await repository.RunPullRequestAsync();
 
-        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
-        Assert.Contains($"{path}:7:", diagnostic, StringComparison.Ordinal);
-        Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
-        Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+        AssertExitCode(result, 1);
+        var diagnostics = result.StandardError.Split('\n')
+            .Where(line => line.StartsWith("Path policy: ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(includeScript ? 3 : 2, diagnostics.Length);
+        AssertNewCall("shared/Linked.cs", "owner/nested/LinkedOwner.csproj");
+        AssertNewCall("client/ImportedCaller.cs", "client/Client.csproj");
+        if (includeScript)
+            AssertNewCall("shared/Script.cs", "owner/scripts/Entry.cs");
+
+        void AssertNewCall(string path, string owner)
+        {
+            var diagnostic = Assert.Single(diagnostics, line =>
+                line.StartsWith($"Path policy: {path}:7:", StringComparison.Ordinal));
+            Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
+            Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -1686,11 +1691,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("MSB1022", result.StandardError, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData("docs/README.md", "Updated documentation.")]
-    [InlineData("docs/.editorconfig", "root = true")]
-    [InlineData("MSBuild.rsp", "-p:DefineConstants=ROOT_ONLY")]
-    public async Task Operation_SkipsCompilationForChangesOutsideTheSourceScope(string input, string content)
+    [Fact]
+    public async Task Operation_SkipsCompilationForChangesOutsideTheSourceScope()
     {
         // All fixture projects are below the root. Only Directory.Build.rsp applies recursively.
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
@@ -1700,7 +1702,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             });
         await repository.CreateBranchAsync("unrelated-change", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [input] = content,
+            ["docs/README.md"] = "Updated documentation.",
+            ["docs/.editorconfig"] = "root = true",
+            ["MSBuild.rsp"] = "-p:DefineConstants=ROOT_ONLY",
         });
 
         var result = await repository.RunPullRequestAsync();
@@ -2071,40 +2075,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         await repository.CreateBranchAsync("remove-compiler-symbol", new Dictionary<string, string>
         {
             [declarationProject] = project.Replace("<DefineConstants>INCLUDE_SHADOW</DefineConstants>", "", StringComparison.Ordinal)
-        });
-
-        var result = await repository.RunPullRequestAsync();
-        AssertExitCode(result, 1);
-        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Operation_RescansProjectWithAnExplicitExternalDirectoryBuildImport()
-    {
-        const string callerPath = "client/ImportedCaller.cs";
-        const string imported = "config/Directory.Build.props";
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
-        {
-            [imported] = "<Project />",
-            ["client/Client.csproj"] = """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <Import Project="../config/Directory.Build.props" />
-                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-                </Project>
-                """,
-            [callerPath] = """
-                using System.IO;
-                internal static class ImportCaller
-                {
-                #if ADD_PATH
-                    internal static string Read(string root, string child) => Path.Join(root, child);
-                #endif
-                }
-                """
-        });
-        await repository.CreateBranchAsync("change-outside-import", new Dictionary<string, string>
-        {
-            [imported] = "<Project><PropertyGroup><DefineConstants>ADD_PATH</DefineConstants></PropertyGroup></Project>"
         });
 
         var result = await repository.RunPullRequestAsync();

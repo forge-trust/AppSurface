@@ -34,7 +34,48 @@ internal sealed class PathPolicySourceReader(Func<string, string, CancellationTo
     int characterLimit = 4 * 1024 * 1024)
 {
     private readonly Dictionary<(string Commit, string Path), string> _sources = [];
+    private readonly Dictionary<(string Commit, string Path), byte[]> _pending = [];
     private int _remaining = characterLimit;
+
+    /// <summary>Stages the first 1,024 known text inputs of one comparison before its sequential reads.</summary>
+    /// <param name="repository">Checkout that owns all supplied inventories.</param>
+    /// <param name="inputs">Pinned trees and exact paths in consumption order. Absent paths are skipped.</param>
+    /// <param name="token">Cancels enumeration or the Git command.</param>
+    /// <remarks>Call once before reading. Each object is fetched once, even across renames.
+    /// A lone input or an oversized batch uses the ordinary read path. Raw buffers are released
+    /// as inputs are decoded so the text cache alone survives into line matching.</remarks>
+    internal async Task PrefetchAsync(string repository, IEnumerable<(RepositoryTreeSnapshot Tree, string Path)> inputs,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var requests = new Dictionary<(string Commit, string Path), string>();
+        foreach (var (tree, path) in inputs)
+        {
+            token.ThrowIfCancellationRequested();
+            if (tree.Files.TryGetValue(path, out var blob))
+                requests.TryAdd((tree.Commit, path), blob.ObjectId);
+            if (requests.Count == 1024) break;
+        }
+        if (requests.Count < 2) return;
+
+        var batch = await RepositoryGitChanges.ReadPathPolicyInputBatchAsync(repository, requests.Values, token);
+        token.ThrowIfCancellationRequested();
+        foreach (var (key, id) in requests)
+            if (batch.TryGetValue(id, out var bytes))
+                _pending.Add(key, bytes);
+    }
+
+    /// <summary>Consumes a single-use policy or response file without charging the source retention budget.</summary>
+    /// <remarks>Uses the exact commit and case-sensitive Git path. Repeated calls read Git again.</remarks>
+    internal async Task<string> ReadOnceAsync(string commit, string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var text = _pending.Remove((commit, path), out var bytes)
+            ? RepositoryGitChanges.DecodePathPolicyBlob(bytes)
+            : await read(commit, path, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return text;
+    }
 
     /// <summary>Reads committed source with ordinal path matching. Failed and cancelled reads are never retained.</summary>
     internal async Task<string> ReadAsync(string commit, string path, CancellationToken token)
@@ -43,8 +84,7 @@ internal sealed class PathPolicySourceReader(Func<string, string, CancellationTo
         if (_sources.TryGetValue((commit, path), out var source))
             return source;
 
-        source = await read(commit, path, token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
+        source = await ReadOnceAsync(commit, path, token).ConfigureAwait(false);
         var cost = (long)commit.Length + path.Length + source.Length;
         if (cost <= _remaining)
         {
@@ -112,17 +152,30 @@ internal static partial class PathPolicyVerifier
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
         var headFiles = headTree.Files;
-        var exceptions = PathPolicyExceptions.Parse(await RepositoryGitChanges.ReadPathPolicyBlobAsync(
-            repository, headTree.Commit, PathPolicyExceptions.RepositoryPath, cancellationToken));
+        var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
+            ? new[] { change.Path, previous } : new[] { change.Path }).ToHashSet(StringComparer.Ordinal);
+        var responseFiles = changed.Count == 0 ? [] : headFiles.Keys.Where(path =>
+            ResponseFileScope(Path.GetFileName(path.AsSpan())) != BuildScope.None && !changed.Contains(path)).ToArray();
+        var sourceReader = new PathPolicySourceReader((commit, path, token) =>
+            RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, token));
+        await sourceReader.PrefetchAsync(repository, ComparisonInputs(headTree, baseTree, changed, responseFiles), cancellationToken);
+        var exceptions = PathPolicyExceptions.Parse(await sourceReader.ReadOnceAsync(
+            headTree.Commit, PathPolicyExceptions.RepositoryPath, cancellationToken));
+
+        // An @include can have any extension, nest further includes, or point outside its owner's directory.
+        // Revisit only automatic files that could include others. Let the SDK resolve quoting and paths.
+        foreach (var path in responseFiles)
+        {
+            var content = await sourceReader.ReadOnceAsync(headTree.Commit, path, cancellationToken);
+            if (content.Contains('@')) changed.Add(path);
+        }
 
         var directlyChangedSources = range.Paths.Select(path => path.Path)
             .Where(path => IsSource(path) && headFiles.ContainsKey(path)).ToArray();
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
-        var sourceReader = new PathPolicySourceReader((commit, path, token) =>
-            RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, token));
         var (discoveredSources, changedOwners, partialTypes) = await ExpandAffectedSourcesAsync(
-            repository, range, headTree, baseTree, sourceReader, dotnet, cancellationToken);
+            repository, changed, headTree, baseTree, sourceReader, dotnet, cancellationToken);
         var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
 
@@ -174,6 +227,9 @@ internal static partial class PathPolicyVerifier
                 reportProgress: ReportProgress,
                 cancellationToken: cancellationToken);
 
+            // Exception identities depend only on the head. A baseline cannot repair an invalid approval.
+            cancellationToken.ThrowIfCancellationRequested();
+            var approved = ValidateExceptions(exceptions, head);
             // A changed owner can rebind a linked source that was also requested to validate an exception.
             pathsToCompare.UnionWith(expandedHeadPaths);
             // Resolve each file once so the base scan and occurrence matching agree about copies and renames.
@@ -213,13 +269,12 @@ internal static partial class PathPolicyVerifier
                     cancellationToken: cancellationToken);
             }
 
-            ReportProgress("verifying head, exceptions and occurrence matching");
+            ReportProgress("verifying head and matching occurrences");
             if (request.BuildSolution)
                 await VerifyCheckoutAsync(repository, range.HeadCommit, cancellationToken);
             else
                 await VerifyHeadAsync(repository, range.HeadCommit, cancellationToken);
 
-            var approved = ValidateExceptions(exceptions, head);
             var baseByPath = before.ToLookup(item => item.Path, StringComparer.Ordinal);
             var violations = new List<Occurrence>();
             foreach (var (findings, comparison) in files)
@@ -311,16 +366,13 @@ internal static partial class PathPolicyVerifier
     }
 
     private static async Task<(HashSet<string> Sources, HashSet<string> Owners, HashSet<string> PartialTypes)> ExpandAffectedSourcesAsync(
-        string repository, RepositoryChangeSet range, RepositoryTreeSnapshot headTree, RepositoryTreeSnapshot baseTree,
+        string repository, HashSet<string> changed, RepositoryTreeSnapshot headTree, RepositoryTreeSnapshot baseTree,
         PathPolicySourceReader sourceReader, string dotnet, CancellationToken cancellationToken)
     {
         var headFiles = headTree.Files;
         var sources = new HashSet<string>(StringComparer.Ordinal);
         var owners = new HashSet<string>(StringComparer.Ordinal);
         var partialTypes = new HashSet<string>(StringComparer.Ordinal);
-        var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
-            ? new[] { change.Path, previous } : new[] { change.Path }).ToHashSet(StringComparer.Ordinal);
-        await AddIndirectResponseInputsAsync(repository, headTree, changed, cancellationToken);
         foreach (var path in changed)
         {
             if (Path.GetFileName(path) == "global.json" && baseTree.Files.ContainsKey(path) && headFiles.ContainsKey(path)
@@ -366,21 +418,17 @@ internal static partial class PathPolicyVerifier
         }
     }
 
-    private static async Task AddIndirectResponseInputsAsync(string repository, RepositoryTreeSnapshot headTree,
-        HashSet<string> changed, CancellationToken cancellationToken)
+    private static IEnumerable<(RepositoryTreeSnapshot Tree, string Path)> ComparisonInputs(
+        RepositoryTreeSnapshot head, RepositoryTreeSnapshot baseline, HashSet<string> changed, string[] responseFiles)
     {
-        if (changed.Count == 0)
-            return;
-
-        // An @include can have any extension, nest further includes, or point outside its owner's directory.
-        // Revisit only automatic files that could include others. Let the SDK resolve quoting and paths.
-        var responseFiles = headTree.Files.Keys.Where(path =>
-            ResponseFileScope(Path.GetFileName(path.AsSpan())) != BuildScope.None && !changed.Contains(path));
+        yield return (head, PathPolicyExceptions.RepositoryPath);
         foreach (var path in responseFiles)
+            yield return (head, path);
+        foreach (var path in changed)
         {
-            var content = await RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, headTree.Commit, path, cancellationToken);
-            if (content.Contains('@'))
-                changed.Add(path);
+            if (!IsSource(path) || ClassifyBuildInput(path).Sources != BuildScope.None) continue;
+            yield return (baseline, path);
+            yield return (head, path);
         }
     }
 
@@ -629,6 +677,7 @@ internal static partial class PathPolicyVerifier
 
     private static HashSet<BoundPosition> ValidateExceptions(PathPolicyExceptions exceptions, IEnumerable<Occurrence> occurrences)
     {
+        if (exceptions.Entries.Count == 0) return [];
         var byKey = occurrences.SelectMany(item => item.ExceptionIdentities())
             .ToLookup(item => (item.Category, item.Key));
         var approved = new HashSet<BoundPosition>();

@@ -260,6 +260,15 @@ Keep indirect includes in separate comparisons. Any edit can trigger all automat
 contain an include. Give the safe alias comparison just the production and test projects. Keep
 the nested owner on both sides of the comparison that verifies multi-owner findings.
 
+Change only one directory build input per comparison. Both `Directory.Build.props` and
+`Directory.Build.targets` can trigger a repository-wide scan. Test the linked source and an
+external importer against that same edit. For independent file and project renames, verify that
+both snapshots actually scanned both owners. When testing exceptions, take the keys from the
+reported diagnostics and check exactly which bindings remain after approval. Several approvals
+can share a successful line-shift check. Invalidate each one separately because the
+[verifier](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#repository-filesystem-path-policy)
+stops at the first invalid approval, before compiling the baseline.
+
 Run repository comparisons through the validator entry point with a fresh console per invocation.
 Each comparison still creates real Git snapshots and starts its own SDK processes. Keep executable
 tests for help, success, findings and check errors so the exit codes and output streams stay covered.
@@ -269,7 +278,19 @@ collections on the two existing xUnit threads. The `native-consumer` host runs
 that need exclusive access to process state. These fixtures can share a successful `dotnet --info`
 identity only when their local [SDK pin](../global.json), launcher, environment and command options
 match. Changes to the pin or SDK search paths require live queries. Recheck binary hashes, Git
-state and configuration on every capture. Keep candidate packaging together because those
+state and configuration on every capture.
+
+Within a [local evidence workflow test](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs),
+use a verified replacement pass as the baseline for the next input change. Change one input
+at a time and check the reason for each miss. Keep scope changes on the original policy because
+a policy edit can select additional producers. For replay failures, force a fresh execution for
+each fault and compare the retained archive with the original successful bytes. Keep tracked,
+untracked and ignored build directories under different parents so that case-insensitive
+filesystems preserve all three paths. When testing explicit output and forced execution against
+one matching pass, check that the explicit run preserved both the managed archive and its receipt.
+For damaged receipts and archives, verify reuse after each repair before damaging the next file.
+
+Keep candidate packaging together because those
 tests share checkout outputs. The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
 shares the archive and committed consumer across cases. Keep the install, proof and mutated files private.
 [Report tamper cases](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)

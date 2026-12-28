@@ -621,6 +621,68 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
+    public async Task SourceReader_BatchesPinnedVersionsAndCopiesWithoutReadingTheCheckout()
+    {
+        await InitializeRepositoryAsync();
+        Write("old.cs", "class Before {}");
+        var baseline = await CommitAllAsync("baseline");
+        Write("old.cs", "class After {}");
+        Write("copy.cs", "class Before {}");
+        var head = await CommitAllAsync("changed and copied");
+        Write("old.cs", "class Dirty {}");
+        var before = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, baseline, CancellationToken.None);
+        var after = await RepositoryGitChanges.ReadPathPolicyTreeAsync(_root, head, CancellationToken.None);
+        var oldId = before.Files["old.cs"].ObjectId;
+        var newId = after.Files["old.cs"].ObjectId;
+        await GitAsync("replace", newId, oldId);
+        var reader = new PathPolicySourceReader((_, _, _) => Task.FromResult("individual read"));
+        await reader.PrefetchAsync(_root, [(before, "old.cs"), (after, "old.cs"), (after, "copy.cs"),
+            (before, "copy.cs"), (after, "copy.cs")], CancellationToken.None);
+
+        Assert.Equal("class Before {}", await reader.ReadAsync(baseline, "old.cs", CancellationToken.None));
+        Assert.Equal("class After {}", await reader.ReadAsync(head, "old.cs", CancellationToken.None));
+        Assert.Equal("class Before {}", await reader.ReadOnceAsync(head, "copy.cs", CancellationToken.None));
+        Assert.Equal("individual read", await reader.ReadAsync(head, "copy.cs", CancellationToken.None));
+        Assert.Equal("class After {}", await reader.ReadAsync(head, "old.cs", CancellationToken.None));
+        Assert.Equal("individual read", await reader.ReadAsync(baseline, "copy.cs", CancellationToken.None));
+        Assert.Equal("individual read", await reader.ReadAsync(head, "Copy.cs", CancellationToken.None));
+
+        // Duplicate identities fit exactly once. A byte less must discard even the first object.
+        var size = "class Before {}"u8.Length + "class After {}"u8.Length;
+        var batch = await RepositoryGitChanges.ReadPathPolicyInputBatchAsync(
+            _root, [oldId, newId, oldId], CancellationToken.None, size);
+        Assert.Equal(2, batch.Count);
+        Assert.Empty(await RepositoryGitChanges.ReadPathPolicyInputBatchAsync(
+            _root, [oldId, newId], CancellationToken.None, size - 1));
+        await Assert.ThrowsAsync<InvalidDataException>(() => RepositoryGitChanges.ReadPathPolicyInputBatchAsync(
+            _root, [oldId, head], CancellationToken.None));
+
+        // Many names can point to the same blob. Limit the request keys independently of the byte budget.
+        var copies = new RepositoryTreeSnapshot(head, Enumerable.Range(0, 1025)
+            .ToDictionary(i => $"copy{i}.cs", _ => after.Files["copy.cs"], StringComparer.Ordinal));
+        var limited = new PathPolicySourceReader((_, _, _) => Task.FromResult("individual read"));
+        await limited.PrefetchAsync(_root, copies.Files.Keys.Select(path => (copies, path)), CancellationToken.None);
+        Assert.Equal("class Before {}", await limited.ReadAsync(head, "copy1023.cs", CancellationToken.None));
+        Assert.Equal("individual read", await limited.ReadAsync(head, "copy1024.cs", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SourceReader_SkipsSingleInputsAndHonorsCancellationBeforeStartingGit()
+    {
+        var tree = new RepositoryTreeSnapshot("head", new Dictionary<string, RepositoryTreeBlob>
+        {
+            ["only.cs"] = new("invalid", false),
+        });
+        var reader = new PathPolicySourceReader((_, _, _) => Task.FromResult("individual read"));
+        await reader.PrefetchAsync(_root, [(tree, "only.cs"), (tree, "only.cs")], CancellationToken.None);
+        Assert.Equal("individual read", await reader.ReadAsync("head", "only.cs", CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            reader.PrefetchAsync(_root, [], new CancellationToken(canceled: true)));
+        await Assert.ThrowsAsync<FormatException>(() =>
+            RepositoryGitChanges.ReadPathPolicyInputBatchAsync(_root, ["invalid"], CancellationToken.None));
+    }
+
+    [Fact]
     public async Task CollectCommittedPathPolicyAsync_PinsTheCommittedRangeAndTree()
     {
         await InitializeRepositoryAsync();
