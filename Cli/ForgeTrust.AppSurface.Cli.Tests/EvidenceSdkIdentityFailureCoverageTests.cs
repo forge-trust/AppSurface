@@ -6,13 +6,15 @@ using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Testing;
 using Microsoft.Extensions.Time.Testing;
+using Xunit.Abstractions;
 using static ForgeTrust.AppSurface.Testing.IdentityProbeProtocol;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
 [Trait("TestHost", "evidence-reuse")]
-public sealed class EvidenceSdkIdentityFailureCoverageTests
+public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTemplate template, ITestOutputHelper testOutput)
+    : IClassFixture<EvidenceRepositoryTemplate>
 {
     // These tests wait for a successful handoff, including publication on slower Windows runners.
     private static readonly TimeSpan ContendedReceiptWait = TimeSpan.FromSeconds(30);
@@ -37,7 +39,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [InlineData("fail-after-first")]
     public async Task UnavailableSdkIdentityKeepsFreshCoveragePassingWithoutPublishingAReceipt(string mode)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, mode);
         var clock = mode == "deadline" ? new FakeTimeProvider() : null;
@@ -84,7 +86,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [InlineData(true)]
     public async Task SdkPipeDrainHonorsDeadlineAndCancellationAfterTheRootExits(bool cancelCaller)
     {
-        var repository = await EvidenceTestRepository.CreateAsync();
+        var repository = template.Copy();
         var (plan, solution) = await CreatePlanAsync(repository);
         var fixture = new SdkProcessFixture(repository.Root, "root-exits-with-pipe-child");
         using var cancellation = new CancellationTokenSource();
@@ -162,7 +164,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task ExplainMapsFailedSdkQueryToSafeUnavailableSummary()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, "nonzero");
         var resolver = Resolver(out var runner, fixture.ExecutablePath);
@@ -184,7 +186,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task ExplainSharesInitialSdkProbeAcrossCoverageProducersAndKeepsLiveQueries()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await CreatePlanAsync(repository, producerCount: 2);
         using var fixture = new SdkProcessFixture(repository.Root, "count");
         var resolver = Resolver(out var runner, fixture.ExecutablePath);
@@ -211,7 +213,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [InlineData(true)]
     public async Task ExplainSkipsSdkProbeForOutsideWorktreeSolution(bool solutionExists)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, _) = await CreatePlanAsync(repository);
         using var outside = TestDirectory.Create();
         var outsideSolution = TestPathUtils.PathUnder(outside.Path, "outside.slnx");
@@ -234,7 +236,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task SdkChangeDuringPreparationCannotRestoreAReceiptForThePreviousSdkIdentity()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, "stable");
         var resolver = Resolver(out var runner, fixture.ExecutablePath);
@@ -293,10 +295,12 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         Assert.Contains("reuse.waiting key=", diagnosticWriter.ToString(), StringComparison.Ordinal);
     }
 
-    private static async Task AssertContendedReceiptReuseAsync(TextWriter diagnosticWriter, Task<string> waitingProgress)
+    private async Task AssertContendedReceiptReuseAsync(TextWriter diagnosticWriter, Task<string> waitingProgress)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
+        TestSdkSelection.CopyTo(repository.Root);
         var (plan, solution) = await CreatePlanAsync(repository);
+        var queries = new FixedCoverageQueries(repository.Root);
         await repository.CommitAsync();
         using var fixture = new SdkProcessFixture(repository.Root, "stable");
         var producerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -309,7 +313,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
                 producerEntered.TrySetResult();
                 releaseProducer.Task.GetAwaiter().GetResult();
             }
-        });
+        }, queries: queries);
         Task<EvidenceReuseRunResult>? first = null;
         Task<EvidenceReuseRunResult>? waiting = null;
         var store = TestPathUtils.PathUnder(repository.Root, "receipts");
@@ -332,6 +336,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             Assert.Equal(EvidenceProducerOutcome.Reused, Assert.Single(waitingResult.Manifest.ProducerResults).Outcome);
             Assert.Equal(EvidenceClaimKind.LocalReusedComplete, waitingResult.Manifest.ClaimKind);
             Assert.Equal(1, runner.TestInvocationCount);
+            queries.AssertRepeatedEvaluation(testOutput);
         }
         finally
         {
@@ -363,7 +368,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     [Fact]
     public async Task CancellingSdkDiscoveryKillsAndJoinsTheActualQueryBeforeReturningCancellation()
     {
-        var repository = await EvidenceTestRepository.CreateAsync();
+        var repository = template.Copy();
         EvidencePlan plan;
         string solution;
         SdkProcessFixture fixture;
@@ -445,11 +450,12 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     }
 
     private static EvidenceReuseExecutionResolver Resolver(out CoverageEvidenceFixture.ProcessRunner runner,
-        string? executable = null, Action? onTestInvocation = null, TimeProvider? sdkClock = null)
+        string? executable = null, Action? onTestInvocation = null, TimeProvider? sdkClock = null,
+        FixedCoverageQueries? queries = null)
     {
         runner = new("tests/Sample.Tests/Sample.Tests.csproj", onTestInvocation);
         return new(new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
-            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System))), executable, sdkClock);
+            runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System))), executable, sdkClock, reloadRunnerForTests: queries);
     }
 
     private static async Task<(EvidencePlan Plan, string Solution)> CreatePlanAsync(

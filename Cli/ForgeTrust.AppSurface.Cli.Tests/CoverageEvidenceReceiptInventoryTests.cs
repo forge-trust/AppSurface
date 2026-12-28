@@ -624,11 +624,9 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
     /// worktree, so run it in the nonparallel process-state collection. All report and receipt stores stay per case.</remarks>
     public sealed class FallbackRepository : IDisposable
     {
-        private const string Solution = $"<Solution><Project Path=\"{ProjectPath}\" /></Solution>";
-        private const string Project = "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
         private readonly Lazy<Task<EvidencePlan>> _plan;
         private EvidenceTestRepository? _repository;
-        private FixtureQueries? _queries;
+        private FixedCoverageQueries? _queries;
 
         /// <summary>Defers Git and SDK setup for tests that only examine inventory data.</summary>
         public FallbackRepository()
@@ -643,8 +641,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
         {
             _repository = await EvidenceTestRepository.CreateAsync();
             TestSdkSelection.CopyTo(_repository.Root);
-            await _repository.WriteAsync(SolutionPath, Solution);
-            await _repository.WriteAsync(ProjectPath, Project);
+            await CoverageCapabilityFixture.WriteSolutionAsync(_repository, SolutionPath, ProjectPath);
             await _repository.WriteAsync(InputPath, "internal class Input { }");
             await _repository.CommitAsync();
             Assert.True(File.Exists(TestPathUtils.PathUnder(_repository.Root, SolutionPath)));
@@ -664,7 +661,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
             string runRoot, string storeRoot, TextWriter errors, bool expectReload)
         {
             var root = _repository?.Root ?? throw new InvalidOperationException("Prepare the starter plan before running coverage.");
-            var queries = _queries ??= new FixtureQueries(root);
+            var queries = _queries ??= new FixedCoverageQueries(root, SolutionPath, ProjectPath);
             queries.Requested.Clear();
             var original = Directory.GetCurrentDirectory();
             try
@@ -676,7 +673,7 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
                     error: errors, cancellationToken: CancellationToken.None);
                 if (expectReload)
                 {
-                    Assert.Equal(["msbuild", "sln"], queries.Requested.Order(StringComparer.Ordinal));
+                    Assert.Equal(["msbuild", "sln"], queries.Requested.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
                     Assert.Equal(["sln", "msbuild"], queries.Launched);
                 }
                 else
@@ -686,43 +683,6 @@ public sealed class CoverageEvidenceReceiptInventoryTests(CoverageEvidenceReceip
             finally
             {
                 Directory.SetCurrentDirectory(original);
-            }
-        }
-
-        // The project has no SDK imports, conditional properties or settings. The serial promotion
-        // cases vary the private store and report contents only. Never reuse a producer identity.
-        private sealed class FixtureQueries(string root) : ICoverageRunProcessRunner
-        {
-            private readonly Dictionary<string, (string[] Arguments, CoverageRunProcessResult Result)> _results = new();
-            private readonly string _pin = File.ReadAllText(TestPathUtils.PathUnder(root, "global.json"));
-
-            internal HashSet<string> Requested { get; } = new(StringComparer.Ordinal);
-            internal List<string> Launched { get; } = [];
-
-            public async Task<CoverageRunProcessResult> RunAsync(CoverageRunProcessRequest request, CancellationToken cancellationToken)
-            {
-                var operation = request.Arguments[0];
-                Requested.Add(operation);
-                if (_results.TryGetValue(operation, out var prior))
-                {
-                    request.Lease.Complete();
-                    cancellationToken.ThrowIfCancellationRequested();
-                    Assert.Equal(root, request.WorkingDirectory);
-                    Assert.Equal(prior.Arguments, request.Arguments);
-                    Assert.Equal(_pin, File.ReadAllText(TestPathUtils.PathUnder(root, "global.json")));
-                    Assert.Equal(Solution, File.ReadAllText(TestPathUtils.PathUnder(root, SolutionPath)));
-                    Assert.Equal(Project, File.ReadAllText(TestPathUtils.PathUnder(root, ProjectPath)));
-                    return prior.Result;
-                }
-
-                Launched.Add(operation);
-                var result = await new CliWrapCoverageRunProcessRunner().RunAsync(request, cancellationToken);
-                Assert.Equal(root, request.WorkingDirectory);
-                Assert.Contains(operation, new[] { "sln", "msbuild" });
-                Assert.True(result.ExitCode == 0 && !result.OutputTruncated, result.Output);
-                Assert.NotNull(result.StandardOutput);
-                _results.Add(operation, (request.Arguments.ToArray(), result));
-                return result;
             }
         }
 

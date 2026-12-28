@@ -9,7 +9,7 @@ using ForgeTrust.AppSurface.Testing;
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 /// <summary>Exercises receipt admission, execution ownership, publication and audit recovery through the private session API.</summary>
-public sealed class EvidenceProducerReuseSessionTests
+public sealed class EvidenceProducerReuseSessionTests(EvidenceRepositoryTemplate template) : IClassFixture<EvidenceRepositoryTemplate>
 {
     private static readonly IReadOnlyDictionary<string, string> Material = new Dictionary<string, string>(StringComparer.Ordinal)
     {
@@ -40,7 +40,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task FreshExecutionPublishesOnlyAfterCleanupAndNextSessionRestoresIt()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await using (var first = await fixture.PrepareAsync())
         {
             fixture.PublishedArtifactRoot = fixture.LastArtifactRoot;
@@ -73,7 +73,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [InlineData("reuse.inventory-slot-ineligible")]
     public async Task FreshPassingProducerWithIncompleteReceiptInventoryNeverPublishes(string reason)
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         fixture.Producer.ReceiptIneligibilityReason = reason;
 
         await using (var session = await fixture.PrepareAsync())
@@ -99,7 +99,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [InlineData(true)]
     public async Task OptionalSettlementFailurePreservesFreshVerdictAndAuditFailure(bool verifyReuse)
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         if (verifyReuse) await fixture.PublishFreshAsync();
         fixture.Producer.ReceiptIneligibilityReason = "inventory-slot-ineligible";
 
@@ -148,7 +148,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [InlineData(1)]
     public async Task RefusedProducerSettlementFailurePreservesConfirmedPublication(int refusedIndex)
     {
-        await using var fixture = await Fixture.CreateAsync(producerCount: 2);
+        await using var fixture = await Fixture.CreateAsync(template, producerCount: 2);
         var refused = fixture.ProducerDeclarations[refusedIndex];
         var published = fixture.ProducerDeclarations[1 - refusedIndex];
         var settlementAttempts = new List<string>();
@@ -204,7 +204,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task KeyMaterialResultIsAnImmutableSnapshotDistinctFromProducerOwnedDictionary()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         var source = new Dictionary<string, string>(StringComparer.Ordinal) { ["mode"] = "before" };
         fixture.Producer.KeyMaterial = (_, _) => ValueTask.FromResult<IReadOnlyDictionary<string, string>>(source);
         await using var execution = EvidenceProducerKeyMaterialExecution.Start(fixture.Producer,
@@ -223,7 +223,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task InvalidSettledKeyMaterialFallsBackToFreshPassWithoutPublishing()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         fixture.Producer.KeyMaterial = static (_, _) => ValueTask.FromResult<IReadOnlyDictionary<string, string>>(
             new Dictionary<string, string>(StringComparer.Ordinal) { ["large"] = new string('x', 4097) });
 
@@ -248,7 +248,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task HistoryOnlyAndLinkedWorktreeChangesPreserveTheContentKey()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitAsync("baseline");
         await fixture.PublishFreshAsync();
         await fixture.CommitAsync("history only");
@@ -278,7 +278,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task IdentityUnavailableDuringAdmissionPreservesProbeReasonAndWithholdsAuthority()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         var identity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
         await using var session = await fixture.PrepareAsync();
         Assert.Equal(EvidenceProducerReuseStatus.Miss, Assert.Single(session.Decisions).Status);
@@ -308,7 +308,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task IndependentRepositoryNamespaceChangeBeforeExecutionDoesNotAdmitProducer()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.CommitAsync("baseline");
         var preparedIdentity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
         var replacementRepository = Path.Combine(fixture.Root, "replacement-repository");
@@ -347,7 +347,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task ChangedDeclaredInputCreatesANewMissInsteadOfRestoringOldResult()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.PublishFreshAsync();
         await fixture.WriteInputAsync("changed bytes");
 
@@ -361,7 +361,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task MissingInputsAndNonCooperativeCoverageRemainFreshOnlyWithoutCreatingStore()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         foreach (var producer in new[]
         {
             fixture.ProducerDeclaration with { Inputs = null },
@@ -389,7 +389,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task CooperativeCoverageAdmissionClosesAndJoinsItsEmptyChildChannel()
     {
-        await using var fixture = await Fixture.CreateAsync(coverage: true);
+        await using var fixture = await Fixture.CreateAsync(template, coverage: true);
         await using var session = await fixture.PrepareAsync();
 
         Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
@@ -401,7 +401,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task InputChangeDuringExecutionSuppressesReceiptEvenWhenFreshManifestPasses()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await using (var session = await fixture.PrepareAsync())
         {
             Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
@@ -423,7 +423,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task CoverageDriftAfterRestoreRetiresVerifiedReportsBeforeFreshLaunch()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.PublishFreshAsync();
         await using var session = await fixture.PrepareAsync(recheckCoverageInputs: true);
         Assert.Single(session.ReusedResults);
@@ -447,7 +447,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task CoverageExplainRechecksBeforeReportingAHitAndDoesNotWriteTheStore()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.PublishFreshAsync();
         var store = fixture.ReadStoreText();
         var calls = 0;
@@ -465,7 +465,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [InlineData(true)]
     public async Task KeyMaterialChangeDuringExecutionSuppressesReceiptWithoutPersistingRawMaterial(bool afterCleanup)
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await using (var session = await fixture.PrepareAsync(recheckCoverageInputs: afterCleanup))
         {
             Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
@@ -498,7 +498,7 @@ public sealed class EvidenceProducerReuseSessionTests
     public async Task FailedIncompleteOrUncleanInvocationsNeverPublish(EvidenceProducerOutcome outcome, bool cleanupCompleted,
         bool completeAssertions)
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await using (var session = await fixture.PrepareAsync())
         {
             Assert.True(await session.BeginExecutionAsync(CancellationToken.None));
@@ -524,7 +524,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task EverySelectedKeyIsInFlightBeforeCallerCanStartAnyProducer()
     {
-        await using var fixture = await Fixture.CreateAsync(producerCount: 2);
+        await using var fixture = await Fixture.CreateAsync(template, producerCount: 2);
         await using var session = await fixture.PrepareAsync();
 
         Assert.Equal(2, session.Decisions.Count);
@@ -541,7 +541,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task InvalidQuotaIndexDuringTwoKeyDisposalPreservesIndexAndReleasesBothNativeLocks()
     {
-        await using var fixture = await Fixture.CreateAsync(producerCount: 2);
+        await using var fixture = await Fixture.CreateAsync(template, producerCount: 2);
         await using var session = await fixture.PrepareAsync();
         var repository = (await fixture.BuildIdentityAsync(fixture.ProducerDeclaration)).RepositoryNamespace;
         var keys = session.Decisions.Select(decision => Assert.IsType<string>(decision.ProducerKey)).ToArray();
@@ -574,7 +574,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task ResourceReadinessFollowsFreshResultSetExposedByReusedResults()
     {
-        await using var fixture = await Fixture.CreateAsync(producerCount: 2);
+        await using var fixture = await Fixture.CreateAsync(template, producerCount: 2);
         await fixture.PublishFreshAllAsync();
         fixture.Producers[1].Material = new Dictionary<string, string> { ["mode"] = "new-resource-bound-key" };
 
@@ -603,7 +603,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task KeyLeaseRemainsHeldUntilWholeInvocationPublicationCompletes()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         var identity = await fixture.BuildIdentityAsync(fixture.ProducerDeclaration);
         var keyDirectory = Path.Join(fixture.StoreRoot, identity.RepositoryNamespace, identity.Key);
         var session = await fixture.PrepareAsync();
@@ -647,7 +647,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [InlineData("channel")]
     public async Task AdmissionFailureRollsBackOnlyItsUnstartedAuthorityAndAllowsRetry(string failure)
     {
-        await using var fixture = await Fixture.CreateAsync(coverage: failure == "channel", producerCount: 2);
+        await using var fixture = await Fixture.CreateAsync(template, coverage: failure == "channel", producerCount: 2);
         using var cancellation = new CancellationTokenSource();
         var writes = 0;
         await using var session = await fixture.PrepareAsync(cancellationToken: cancellation.Token,
@@ -681,7 +681,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task PartialAuditAdmissionRollbackRetainsIntentAndOriginalPayload()
     {
-        await using var fixture = await Fixture.CreateAsync(producerCount: 2);
+        await using var fixture = await Fixture.CreateAsync(template, producerCount: 2);
         await fixture.PublishFreshAllAsync();
         var writes = 0;
         const string privateFailure = "private second audit admission failure";
@@ -743,7 +743,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [InlineData(true)]
     public async Task AuditComparisonSignalRequiresAnActualVerifiedReceiptAndCompletedComparison(bool seedReceipt)
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         if (seedReceipt) await fixture.PublishFreshAsync();
         await using var session = await fixture.PrepareAsync(verifyReuse: true);
         Assert.False(session.HasMatchedVerifiedAudit(fixture.ProducerDeclaration.Id));
@@ -763,7 +763,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task AuditFinalizationFailurePreservesObservationAndEnvelopeFields()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.PublishFreshAsync();
         await using var audit = await fixture.PrepareAsync(verifyReuse: true);
         Assert.True(await audit.BeginExecutionAsync(CancellationToken.None));
@@ -790,7 +790,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task UnknownPriorInFlightStatePreventsBeginAndFreshProducerWork()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         var first = await fixture.PrepareAsync();
         Assert.True(await first.BeginExecutionAsync(CancellationToken.None));
         var key = Assert.Single(first.Decisions).ProducerKey!;
@@ -807,7 +807,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task AuditMismatchPersistsQuarantineOrdinaryFreshCannotPublishAndExplicitAuditRecovers()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.PublishFreshAsync();
 
         await using (var audit = await fixture.PrepareAsync(verifyReuse: true))
@@ -858,7 +858,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task CancellationWithActiveKeyCallbackRetainsTaskAndBlocksExecutionUntilJoined()
     {
-        await using var fixture = await Fixture.CreateAsync(callbackCleanupTimeout: TimeSpan.FromMilliseconds(25));
+        await using var fixture = await Fixture.CreateAsync(template, callbackCleanupTimeout: TimeSpan.FromMilliseconds(25));
         var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseCallback = new TaskCompletionSource<IReadOnlyDictionary<string, string>>(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Producer.KeyMaterial = (_, _) =>
@@ -891,7 +891,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task LateFatalKeyCallbackExceptionSurfacesOnlyAfterActualJoinAndNeverAdmitsWork()
     {
-        await using var fixture = await Fixture.CreateAsync(callbackCleanupTimeout: TimeSpan.FromMilliseconds(25));
+        await using var fixture = await Fixture.CreateAsync(template, callbackCleanupTimeout: TimeSpan.FromMilliseconds(25));
         var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseCallback = new TaskCompletionSource<IReadOnlyDictionary<string, string>>(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Producer.KeyMaterial = (_, _) =>
@@ -916,7 +916,7 @@ public sealed class EvidenceProducerReuseSessionTests
     [Fact]
     public async Task CurrentAndOriginArtifactRootsDoNotAliasAcrossInvocations()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(template);
         await fixture.PublishFreshAsync();
         var origin = fixture.PublishedArtifactRoot!;
         var current = fixture.NextArtifactRoot();
@@ -1054,19 +1054,26 @@ public sealed class EvidenceProducerReuseSessionTests
         internal FakeProducer[] Producers { get; }
         internal string? PublishedKey { get; private set; }
 
-        internal static async Task<Fixture> CreateAsync(bool coverage = false, int producerCount = 1,
+        internal static async Task<Fixture> CreateAsync(EvidenceRepositoryTemplate template, bool coverage = false, int producerCount = 1,
             TimeSpan? callbackCleanupTimeout = null)
         {
             var root = TestPathUtils.PathUnder(Path.GetTempPath(), "evidence-reuse-session-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
             var repository = TestPathUtils.PathUnder(root, "repository");
             var store = TestPathUtils.PathUnder(root, "private-store");
-            Directory.CreateDirectory(repository);
-            var fixture = new Fixture(root, repository, store, coverage, producerCount,
-                callbackCleanupTimeout ?? TimeSpan.FromMilliseconds(100));
-            await fixture.GitAsync("init", "--quiet");
-            await fixture.WriteInputAsync("input bytes");
-            return fixture;
+            try
+            {
+                template.CopyTo(repository);
+                var fixture = new Fixture(root, repository, store, coverage, producerCount,
+                    callbackCleanupTimeout ?? TimeSpan.FromMilliseconds(100));
+                await fixture.WriteInputAsync("input bytes");
+                return fixture;
+            }
+            catch
+            {
+                new TestDirectory(root).Dispose();
+                throw;
+            }
         }
 
         internal static async Task<Fixture> CreateForExistingRepositoryAsync(Fixture original, string worktree)

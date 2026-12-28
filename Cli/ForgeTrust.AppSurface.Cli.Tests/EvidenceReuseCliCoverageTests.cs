@@ -8,12 +8,14 @@ using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Testing;
+using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection(EvidenceReuseSyntheticLocalContextCollection.Name)]
 [Trait("TestHost", "evidence-reuse")]
-public sealed class EvidenceReuseCliCoverageTests
+public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate template, ITestOutputHelper testOutput)
+    : IClassFixture<EvidenceRepositoryTemplate>
 {
     [Theory]
     [InlineData(true, false, "00:00:01")]
@@ -141,7 +143,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverReportsMissingSolutionWithoutStartingCoverageProcesses()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         await repository.WriteAsync("src/input.txt", "declared stable source");
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
@@ -365,7 +367,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ExplainRejectsCustomProducerKeyMaterialWithoutCreatingReceiptStore()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         await repository.WriteAsync("src/input.txt", "declared custom producer input");
         await repository.CommitAsync();
         var declaration = new EvidenceProducerDeclaration("custom", "browser-e2e", "1", [],
@@ -399,7 +401,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverExplainRejectsResourceBackedProfilesWithoutInspectingOrCreatingAStore()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var producer = new EvidenceProducerDeclaration("browser", "browser-e2e", "1", ["database"],
             ["browser/assertion@1"], [], 10);
         var resource = new EvidenceResourceDeclaration("database", "completion", 10, []);
@@ -492,7 +494,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ExplainCommandWritesReadOnlyCustomProducerDecisionWithoutCreatingAStore()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         await repository.WriteAsync("src/input.txt", "selected source");
         var producer = new EvidenceProducerDeclaration("browser", "browser-e2e", "1", [], ["browser/assertion@1"], [], 10);
         var profile = new EvidenceProfile("targeted", EvidenceProfileScope.Targeted, [], [producer],
@@ -533,7 +535,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverExplainMarksOutsideSolutionIdentityIneligibleAndStoreCollisionUnavailable()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         TestSdkSelection.CopyTo(repository.Root);
         await repository.WriteAsync("src/input.txt", "declared stable source");
         await CoverageCapabilityFixture.WriteSolutionAsync(repository, "src/repository.slnx");
@@ -622,7 +624,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverReportsInputsChangedWhenSolutionDisappearsDuringFreshExecution()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         const string solutionName = "sample.slnx";
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
         TestSdkSelection.CopyTo(repository.Root);
@@ -672,7 +674,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task IdentityProbeRequiresDeclaredSolutionProjectsAndACompleteListing()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         TestSdkSelection.CopyTo(repository.Root);
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         await repository.CommitAsync();
@@ -711,7 +713,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [InlineData("RunSettingsFilePath", false)]
     public async Task ResolverDistinguishesPreflightFailureFromTransientSettingsDrift(string property, bool hasCollector)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         TestSdkSelection.CopyTo(repository.Root);
         await CoverageCapabilityFixture.WriteSolutionAsync(repository);
         const string project = "tests/Sample.Tests/Sample.Tests.csproj";
@@ -813,13 +815,14 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverRunsFreshThenRestoresInformationalReceiptAndSuccessfullyAuditsIt()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await PrepareCoveragePlanAsync(repository, timeoutSeconds: 60);
         var store = TestPathUtils.PathUnder(repository.Root, "receipt-store");
         var runner = new CoverageEvidenceFixture.ProcessRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
             runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
-        var resolver = new EvidenceReuseExecutionResolver(adapter);
+        var queries = new FixedCoverageQueries(repository.Root);
+        var resolver = new EvidenceReuseExecutionResolver(adapter, reloadRunnerForTests: queries);
         var freshOutput = TestPathUtils.PathUnder(repository.Root, "fresh-output");
         var syntheticLocalContext = SyntheticLocalContext.Capture();
 
@@ -1019,6 +1022,7 @@ public sealed class EvidenceReuseCliCoverageTests
                 useInvocationArtifactRoot: true).Execution;
             Assert.True(File.Exists(TestPathUtils.PathUnder(executionRoot, "coverage", "coverage-gate.json")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(executionRoot, "coverage", "coverage-gate.md")));
+            queries.AssertRepeatedEvaluation(testOutput);
         }
         finally
         {
@@ -1029,7 +1033,7 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverCancellationDuringFreshProducerSettlesAuthorityAndAllowsAReadOnlyMiss()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await PrepareCoveragePlanAsync(repository, timeoutSeconds: 30);
         var store = TestPathUtils.PathUnder(repository.Root, "cancelled-run-store");
         using var cancellation = new CancellationTokenSource();
@@ -1037,7 +1041,8 @@ public sealed class EvidenceReuseCliCoverageTests
             "tests/Sample.Tests/Sample.Tests.csproj", cancellation.Cancel);
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
             runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
-        var resolver = new EvidenceReuseExecutionResolver(adapter);
+        var queries = new FixedCoverageQueries(repository.Root);
+        var resolver = new EvidenceReuseExecutionResolver(adapter, reloadRunnerForTests: queries);
         var syntheticLocalContext = SyntheticLocalContext.Capture();
 
         try
@@ -1054,6 +1059,7 @@ public sealed class EvidenceReuseCliCoverageTests
                 TimeSpan.FromSeconds(3), CancellationToken.None));
             Assert.Equal("Miss", afterSettlement.Status);
             Assert.Equal("reuse.no-comparable-receipt", afterSettlement.Reason);
+            queries.AssertRepeatedEvaluation(testOutput);
             Assert.Equal(1, runner.TestInvocationCount);
         }
         finally
@@ -1065,14 +1071,15 @@ public sealed class EvidenceReuseCliCoverageTests
     [Fact]
     public async Task ResolverPreservesFreshReportsButWithholdsClaimWhenAdmittedChildDisconnects()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
+        using var repository = template.Copy();
         var (plan, solution) = await PrepareCoveragePlanAsync(repository, timeoutSeconds: 30);
         var outputRoot = TestPathUtils.PathUnder(repository.Root, "child-disconnect-output");
         var store = TestPathUtils.PathUnder(repository.Root, "child-disconnect-store");
         var processRunner = new DisconnectingFixtureRunner("tests/Sample.Tests/Sample.Tests.csproj");
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
             processRunner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
-        var resolver = new EvidenceReuseExecutionResolver(adapter);
+        var queries = new FixedCoverageQueries(repository.Root);
+        var resolver = new EvidenceReuseExecutionResolver(adapter, reloadRunnerForTests: queries);
         var syntheticLocalContext = SyntheticLocalContext.Capture();
 
         try
@@ -1098,6 +1105,7 @@ public sealed class EvidenceReuseCliCoverageTests
                 TimeSpan.FromSeconds(3), CancellationToken.None));
             Assert.Equal("Unavailable", unresolvedReceipt.Status);
             Assert.Equal("reuse.unresolved-execution", unresolvedReceipt.Reason);
+            queries.AssertRepeatedEvaluation(testOutput);
         }
         finally
         {

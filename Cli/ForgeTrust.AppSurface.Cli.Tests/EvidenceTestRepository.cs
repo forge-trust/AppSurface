@@ -43,6 +43,25 @@ internal sealed class EvidenceTestRepository : IDisposable
         }
     }
 
+    /// <summary>Copies a verified, self-contained fixture into a separately owned directory.</summary>
+    /// <remarks>Only use with immutable templates. Keep Git initialization and inherited-environment
+    /// tests on <see cref="CreateAsync"/> so they exercise the real setup commands.</remarks>
+    internal EvidenceTestRepository Copy()
+    {
+        var directory = new TestDirectory(Directory.CreateTempSubdirectory("evidence-copy-").FullName);
+        try
+        {
+            var destination = TestPathUtils.PathUnder(TestPathUtils.ResolveDirectoryAliases(directory.Path), "repo");
+            TestGitCommandRunner.CopyFixtureRepository(Root, destination);
+            return new EvidenceTestRepository(destination, directory);
+        }
+        catch
+        {
+            directory.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Creates parent directories and writes or replaces a file relative to the checkout root.</summary>
     internal async Task WriteAsync(string path, string contents)
     {
@@ -63,4 +82,43 @@ internal sealed class EvidenceTestRepository : IDisposable
 
     /// <summary>Removes only the directory allocated during creation.</summary>
     public void Dispose() => _directory.Dispose();
+}
+
+/// <summary>Initializes one empty Git repository for an xUnit class and gives each case a private copy.</summary>
+/// <remarks>Only the initial Git files are shared as a template. Every copy owns its worktree, index,
+/// objects and repository namespace. Use a real clone or worktree command to test those relationships.</remarks>
+public class EvidenceRepositoryTemplate : IAsyncLifetime
+{
+    private EvidenceTestRepository _repository = null!;
+
+    /// <summary>Initializes Git and verifies the physical root before any case can copy it.</summary>
+    public async Task InitializeAsync()
+    {
+        _repository = await EvidenceTestRepository.CreateAsync();
+        try
+        {
+            await SeedAsync(_repository);
+        }
+        catch
+        {
+            _repository.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Populates the baseline once, before it becomes read-only. The default leaves HEAD unborn.</summary>
+    internal virtual Task SeedAsync(EvidenceTestRepository repository) => Task.CompletedTask;
+
+    /// <summary>Returns an isolated checkout. Dispose it after all child processes have exited.</summary>
+    internal EvidenceTestRepository Copy() => _repository.Copy();
+
+    /// <summary>Copies the template into an unused path owned and cleaned up by a larger fixture.</summary>
+    internal void CopyTo(string destination) => TestGitCommandRunner.CopyFixtureRepository(_repository.Root, destination);
+
+    /// <summary>Removes the template after the class has finished using it.</summary>
+    public Task DisposeAsync()
+    {
+        _repository?.Dispose();
+        return Task.CompletedTask;
+    }
 }

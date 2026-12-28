@@ -162,11 +162,21 @@ must detect either change. To test the 10,000-entry discovery limit, move one di
 single invocation to a second project and give it its own report. Both scans must fail for the
 cumulative entry count.
 
+The [CLI evidence repository fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceTestRepository.cs)
+initializes Git once per test class. Use its empty checkout for tests that need untracked inputs.
+The [reuse session tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseSessionCoverageTests.cs)
+commit one tracked input before copying. Give each test its own files, Git index, objects and receipt
+store. Keep the real initialization for environment isolation tests. Create linked worktrees and
+independent clones with Git so the repository namespace checks exercise those relationships.
+
 The [receipt fallback tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageEvidenceReceiptInventoryTests.cs)
-share the two successful SDK queries for one fixed solution and an import-free project. Check
-the checkout, SDK pin, file contents and query arguments before replaying the listing and properties.
-Each eligible case must still ask for both queries. Run the SDK version, Git and receipt checks
-again for each eligible case. Use live queries whenever project evaluation or SDK selection can change.
+and [CLI receipt tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseCliCoverageTests.cs) use
+[two live SDK queries](../Cli/ForgeTrust.AppSurface.Cli.Tests/FixedCoverageQueries.cs) for a fixed
+solution and one import-free project. Check the checkout, SDK pin, file contents and arguments
+before replaying the listing and properties. Each eligible case must still ask for both queries.
+In the [contention tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceSdkIdentityFailureCoverageTests.cs),
+wait for the owner to enter the producer before starting the reader. Run the SDK version, Git and
+receipt checks again for each invocation. Keep queries live when project evaluation or SDK selection can change.
 
 The [screenshot baseline tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
 share two read-only replacement histories, one with a measured source edit and one without.
