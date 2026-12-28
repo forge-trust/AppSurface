@@ -64,11 +64,9 @@ public sealed class DotnetCliTestRunSourceSdkTests
         var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host : "dotnet";
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var runner = new BoundedChildProcessRunner();
-        foreach (string[] arguments in new string[][] { ["restore", project], ["build", project, "--no-restore", "--disable-build-servers"] })
-        {
-            var result = await runner.RunAsync(new ChildProcessRequest(dotnet, arguments, directory.Path), timeout.Token);
-            Assert.True(result.Started && result.ExitCode == 0 && !result.OutputIncomplete, result.StandardOutput + result.StandardError);
-        }
+        var build = await runner.RunAsync(
+            new ChildProcessRequest(dotnet, ["build", project, "-c", "Debug", "--disable-build-servers"], directory.Path), timeout.Token);
+        Assert.True(build.Started && build.ExitCode == 0 && !build.OutputIncomplete, build.StandardOutput + build.StandardError);
 
         List<Scenario> scenarios =
         [
@@ -178,13 +176,15 @@ public sealed class DotnetCliTestRunSourceSdkTests
         environment["FIXTURE_DOTNET"] = dotnet;
         if (scenario.Conflict) environment["dotnet_hostbuilder__reloadconfigonchange"] = "false";
 
+        var root = Path.GetDirectoryName(project)!;
+        var harness = TestPathUtils.PathUnder(root, "bin", "Debug", "net10.0", "ForgeTrust.AppSurface.Cli.Tests.dll");
         var result = await global::CliWrap.Cli.Wrap(dotnet)
-            .WithArguments(["test", project, "--no-build", "--no-restore", "--nologo", "--filter", "FullyQualifiedName=Fixture.Tests.Harness.Exercise"])
-            .WithWorkingDirectory(Path.GetDirectoryName(project)!)
+            .WithArguments([harness])
+            .WithWorkingDirectory(root)
             .WithEnvironmentVariables(environment)
             .WithValidation(CommandResultValidation.None)
             .ExecuteBufferedAsync(cancellationToken);
-        Assert.True(result.ExitCode == 0 && File.Exists(report), result.StandardOutput + result.StandardError);
+        Assert.True(result.ExitCode == 0 && File.Exists(report), scenario.Name + Environment.NewLine + result.StandardOutput + result.StandardError);
         return JsonSerializer.Deserialize<Observation[]>(await File.ReadAllTextAsync(report, cancellationToken))!;
     }
 
@@ -205,6 +205,9 @@ public sealed class DotnetCliTestRunSourceSdkTests
             new XElement("PropertyGroup",
                 new XElement("TargetFramework", "net10.0"),
                 new XElement("AssemblyName", "ForgeTrust.AppSurface.Cli.Tests"),
+                new XElement("OutputType", "Exe"),
+                new XElement("GenerateProgramFile", "false"),
+                new XElement("UseAppHost", "false"),
                 new XElement("IsPackable", "false"),
                 new XElement("Nullable", "enable"),
                 new XElement("ImplicitUsings", "enable")),
@@ -240,8 +243,8 @@ public sealed class DotnetCliTestRunSourceSdkTests
         string Case, string[] Listing, string? ListingFailure, string[]? ListCommand, string[]? RunCommand,
         string[]? Hint, ObservedResult[] Results, string? RunFailure, string Reason, string? StaleFailure, bool StaleStartedProcess);
 
-    // The harness runs in a separate VSTest process so its inherited environment is genuine. The nested
-    // commands select only Cases, and the hosts use the framework's own JSON configuration sources.
+    // Each environment needs a fresh process. Start the fixture's own entry point directly, leaving
+    // VSTest discovery and execution to the production commands that select Cases.
     private const string FixtureSource = """
         using System.Text.Json;
         using ForgeTrust.AppSurface.Evidence.Cli;
@@ -277,20 +280,34 @@ public sealed class DotnetCliTestRunSourceSdkTests
             [Fact] public void Excluded_failure() => Assert.True(false);
         }
 
-        public sealed class Harness
+        public static class Harness
         {
-            [Fact]
-            public async Task Exercise()
+            public static async Task<int> Main()
+            {
+                try
+                {
+                    await ExerciseAsync();
+                    return 0;
+                }
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine(error);
+                    return 1;
+                }
+            }
+
+            private static async Task ExerciseAsync()
             {
                 var path = Environment.GetEnvironmentVariable("FIXTURE_PROJECT")!;
                 var report = Environment.GetEnvironmentVariable("FIXTURE_REPORT")!;
                 var dotnet = Environment.GetEnvironmentVariable("FIXTURE_DOTNET")!;
                 var runner = new RecordingRunner();
                 var source = new DotnetCliTestRunSource(runner, dotnet, "Debug");
+                // Filters change discovery and execution only. Evaluate once per project and environment.
+                var project = new TestRunProject("Fixture.Tests.csproj", path, null);
+                var evaluation = await source.EvaluateAsync(project, CancellationToken.None);
                 if (Environment.GetEnvironmentVariable("FIXTURE_SCENARIO") == "conflict")
                 {
-                    var project = new TestRunProject("Fixture.Tests.csproj", path, null);
-                    var evaluation = await source.EvaluateAsync(project, CancellationToken.None);
                     var count = runner.Requests.Count;
                     var listing = await source.DiscoverAsync(project, CancellationToken.None);
                     var result = await source.RunAsync(project, TestPathUtils.PathUnder(Path.GetDirectoryName(report)!, "conflict-results"), CancellationToken.None);
@@ -313,6 +330,7 @@ public sealed class DotnetCliTestRunSourceSdkTests
                     }));
                     return;
                 }
+                Assert.Null(evaluation.Failure);
                 var cases = new List<(string Name, string Filter)>
                 {
                     ("selected", "FullyQualifiedName~Cases.Selected_host|FullyQualifiedName~Cases.Selected_second"),
@@ -327,10 +345,8 @@ public sealed class DotnetCliTestRunSourceSdkTests
                 var observations = new List<object>();
                 foreach (var (name, filter) in cases)
                 {
-                    var project = new TestRunProject("Fixture.Tests.csproj", path, filter);
-                    var evaluation = await source.EvaluateAsync(project, CancellationToken.None);
-                    Assert.Null(evaluation.Failure);
-                    var inventory = await source.DiscoverAsync(project, CancellationToken.None);
+                    var filtered = project with { Filter = filter };
+                    var inventory = await source.DiscoverAsync(filtered, CancellationToken.None);
                     var listCommand = runner.Requests[^1].Arguments;
                     TestRunResults? run = null;
                     TestRunResults? stale = null;
@@ -339,10 +355,10 @@ public sealed class DotnetCliTestRunSourceSdkTests
                     if (inventory.Step.Failure is null && inventory.Identities.Count > 0)
                     {
                         var results = TestPathUtils.PathUnder(Path.GetDirectoryName(report)!, Path.GetFileNameWithoutExtension(report) + "-" + name);
-                        run = await source.RunAsync(project, results, CancellationToken.None);
+                        run = await source.RunAsync(filtered, results, CancellationToken.None);
                         runCommand = runner.Requests[^1].Arguments;
                         var count = runner.Requests.Count;
-                        stale = await source.RunAsync(project, results, CancellationToken.None);
+                        stale = await source.RunAsync(filtered, results, CancellationToken.None);
                         staleStartedProcess = runner.Requests.Count != count;
                     }
                     var reconciliation = TestRunReconciler.Reconcile(inventory.Identities, run?.Results ?? [], 1);
@@ -361,6 +377,7 @@ public sealed class DotnetCliTestRunSourceSdkTests
                         StaleStartedProcess = staleStartedProcess,
                     });
                 }
+                Assert.Single(runner.Requests, request => request.Arguments[0] == "msbuild");
                 await File.WriteAllTextAsync(report, JsonSerializer.Serialize(observations));
             }
         }

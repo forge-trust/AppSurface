@@ -8,7 +8,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
-public sealed class SocialCardRendererTests : IDisposable
+public sealed class SocialCardRendererTests(SocialCardBrowserFixture browserFixture)
+    : IClassFixture<SocialCardBrowserFixture>, IDisposable
 {
     private readonly DirectoryInfo _temp = Directory.CreateTempSubdirectory("card-render-");
     private const string App = "http://app.test/mount";
@@ -23,7 +24,7 @@ public sealed class SocialCardRendererTests : IDisposable
     public void Dispose() => _temp.Delete(true);
 
     private SocialCardRenderer Create(Site site, string? cache = null)
-        => new(App, null, Output, NullLogger.Instance, cache ?? Cache, site);
+        => new(App, null, Output, NullLogger.Instance, cache ?? Cache, site, browserFixture.GetBrowserAsync);
 
     [Theory]
     [InlineData(16385, 2)]
@@ -31,7 +32,8 @@ public sealed class SocialCardRendererTests : IDisposable
     [InlineData(8192, 8192)]
     public async Task RejectsOversizedRastersBeforeLaunchingChrome(int width, int height)
     {
-        await using var renderer = Create(new Site());
+        await using var renderer = new SocialCardRenderer(App, null, Output, NullLogger.Instance, Cache, new Site(),
+            _ => throw new Xunit.Sdk.XunitException("Oversized jobs must fail before requesting a browser."));
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             renderer.RenderAsync(Card with { Width = width, Height = height }, default));
         Assert.Contains("megapixels", error.Message);
@@ -176,17 +178,21 @@ public sealed class SocialCardRendererTests : IDisposable
     public async Task ImageReadinessCannotStartATransitionDuringCapture()
     {
         var site = new Site();
-        await using var renderer = Create(site, Output);
-        site.Text("block.svg", "image/svg+xml", """
-            <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>
-            """);
+        site.Text("block.svg", "image/svg+xml", Box);
         site.Html("""
             <style>img { width: 80px } img[loading=lazy] { width: 10px }</style>
             <img src="block.svg" loading="lazy" style="transition: width 5s !important">
             """);
-        var actual = await renderer.RenderAsync(Card, default);
-        site.Html("<img src='block.svg' style='width:80px'>");
-        Assert.Equal(await renderer.RenderAsync(Card, default), actual);
+        byte[] actual;
+        await using (var renderer = Create(site, Output))
+            actual = await renderer.RenderAsync(Card, default);
+
+        // Disposing the first renderer must leave the borrowed browser available for another capture.
+        var reference = new Site();
+        reference.Text("block.svg", "image/svg+xml", Box);
+        reference.Html("<img src='block.svg' style='width:80px'>");
+        await using var second = Create(reference, Output);
+        Assert.Equal(await second.RenderAsync(Card, default), actual);
     }
 
     [ChromeFact]
@@ -836,6 +842,28 @@ public sealed class SocialCardRendererTests : IDisposable
             var response = _routes.TryGetValue(key, out var create) ? create() : new HttpResponseMessage(HttpStatusCode.NotFound);
             Configure?.Invoke(key, response);
             return response;
+        }
+    }
+}
+
+/// <summary>Owns one lazily started Chrome process for the serial social-card renderer test class.</summary>
+public sealed class SocialCardBrowserFixture : IAsyncLifetime
+{
+    private CardBrowser? _browser;
+
+    /// <summary>Starts Chrome inside the first render's deadline. xUnit runs this class's cases sequentially.</summary>
+    internal async Task<CardBrowser> GetBrowserAsync(CancellationToken cancellationToken) =>
+        _browser ??= await CardBrowser.LaunchAsync(CardBrowser.Discover(null), cancellationToken);
+
+    /// <summary>Leaves startup lazy so tests without a browser can run on hosts without Chrome.</summary>
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    /// <summary>Closes the shared browser after the last renderer has released its capture context.</summary>
+    public async Task DisposeAsync()
+    {
+        if (_browser is not null)
+        {
+            await _browser.DisposeAsync();
         }
     }
 }

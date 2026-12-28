@@ -180,10 +180,27 @@ Create a new runner when changing source or build inputs. Keep the build-failure
 checks independent. [Early reuse refusals](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseSessionCoverageTests.cs)
 can use an absent root when the invalid options must fail before any repository or store access.
 
+The [SDK discovery fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/DotnetCliTestRunSourceSdkTests.cs)
+builds one executable test assembly. Start its driver directly in a fresh process for each inherited
+environment. Evaluate the project once in that process and let the producer run real VSTest discovery
+and execution for each filter. The [coverage reload fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageReloadSdkTests.cs)
+uses both frameworks for driver selection and conflicting settings. The path cases use a single
+target and share its build. Restore that target before the first case. Reusing a multi-target
+restore can leave VSTest without its adapter, even when the command exits successfully.
+
+The [social card tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/SocialCardRendererTests.cs) start
+Chrome on the first render in the class. Each renderer owns its handler and cache, and each capture
+uses a new browser context. Keep tests of startup, cancellation and cross-origin cache behavior
+independent. The [PNG diff tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselinePngTests.cs)
+share read-only Git histories for screenshot, source-only and empty changes. Give each reader its
+own byte budget and fault injection so one failed read cannot affect another case.
+
 In [Aspire compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs),
 consumers of the same source-built packages can share a compiler workspace. Verify each owner's
 assembly binding and keep its restore inputs separate from other versions. Opposite preprocessor
 conditions can share a graph when distinct source files identify each expected diagnostic.
+Use the SDK's built-in `netstandard2.1` reference pack when a test needs a second framework
+for discovery or ordering. Keep `netstandard2.0` where the package-backed restore is part of the proof.
 For reference overrides, give each caller a unique symbol in the shared library. Assert which
 call binds to the framework in Release so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
@@ -202,7 +219,10 @@ tests for help, success, findings and check errors so the exit codes and output 
 The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
 collections on the two existing xUnit threads. The `native-consumer` host runs
 [local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
-that need exclusive access to process state. Keep candidate packaging together because those
+that need exclusive access to process state. These fixtures can share a successful `dotnet --info`
+identity only when their local [SDK pin](../global.json), launcher, environment and command options
+match. Changes to the pin or SDK search paths require live queries. Recheck binary hashes, Git
+state and configuration on every capture. Keep candidate packaging together because those
 tests share checkout outputs. The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
 shares the archive and committed consumer across cases. Keep the install, proof and mutated files private.
 [Report tamper cases](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)

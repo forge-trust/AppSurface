@@ -7,16 +7,21 @@ using Microsoft.Extensions.Logging;
 namespace ForgeTrust.AppSurface.Cli;
 
 /// <summary>
-/// Lazily owns a single CDP browser for an export. A capture gets a fresh context and an isolated,
+/// Lazily uses a single CDP browser for an export. A capture gets a fresh context and an isolated,
 /// cookie-free view of the public app. No browser or disk lookup occurs for an empty job list.
 /// </summary>
+/// <remarks>
+/// A supplied browser provider remains responsible for the shared browser's lifetime. Each renderer
+/// keeps its own HTTP client and cache state while using that browser for fresh capture contexts.
+/// </remarks>
 internal sealed class SocialCardRenderer(
     string baseUrl,
     string? browserPath,
     string outputPath,
     ILogger logger,
     string? cacheDirectory = null,
-    HttpMessageHandler? handler = null) : IExportCardRenderer, IAsyncDisposable
+    HttpMessageHandler? handler = null,
+    Func<CancellationToken, Task<CardBrowser>>? browserProvider = null) : IExportCardRenderer, IAsyncDisposable
 {
     private readonly HttpClient _client = new(handler ?? new HttpClientHandler
     {
@@ -43,7 +48,9 @@ internal sealed class SocialCardRenderer(
         {
             try
             {
-                _browser ??= await CardBrowser.LaunchAsync(CardBrowser.Discover(browserPath), token, logger);
+                _browser ??= browserProvider is null
+                    ? await CardBrowser.LaunchAsync(CardBrowser.Discover(browserPath), token, logger)
+                    : await browserProvider(token);
             }
             catch (InvalidOperationException ex)
             {
@@ -99,7 +106,7 @@ internal sealed class SocialCardRenderer(
     public async ValueTask DisposeAsync()
     {
         _client.Dispose();
-        if (_browser is not null)
+        if (browserProvider is null && _browser is not null)
         {
             await _browser.DisposeAsync();
         }

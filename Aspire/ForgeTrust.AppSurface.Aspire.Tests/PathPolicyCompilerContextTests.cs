@@ -1457,7 +1457,7 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(snapshot, "Library/Library.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
-                <TargetFrameworks Condition="'$(MultiTarget)' == 'true'">netstandard2.0;net10.0</TargetFrameworks>
+                <TargetFrameworks Condition="'$(MultiTarget)' == 'true'">netstandard2.1;net10.0</TargetFrameworks>
               </PropertyGroup>
             </Project>
             """);
@@ -1465,7 +1465,7 @@ public sealed class PathPolicyCompilerContextTests
 
         var contexts = await scratch.LoadAsync(["Library/Source.cs"]);
 
-        Assert.Equal(["net10.0", "netstandard2.0"], contexts.Select(context => context.Owner.TargetFramework));
+        Assert.Equal(["net10.0", "netstandard2.1"], contexts.Select(context => context.Owner.TargetFramework));
     }
 
     [Fact]
@@ -1562,11 +1562,11 @@ public sealed class PathPolicyCompilerContextTests
         var snapshot = scratch.Snapshot;
         WriteFile(snapshot, "Library/Library.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>
+              <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
             </Project>
             """);
         WriteFile(snapshot, "Library/Source.cs", """
-            #if !NETSTANDARD2_0
+            #if !NETSTANDARD2_1
             #error A referencing project's framework must not override the library's framework.
             #endif
             public class Library { }
@@ -1584,7 +1584,7 @@ public sealed class PathPolicyCompilerContextTests
 
         var contexts = await scratch.LoadAsync(["First/Source.cs", "Library/Source.cs", "Second/Source.cs"]);
 
-        Assert.Equal(["net10.0", "netstandard2.0", "net10.0"], contexts.Select(context => context.Owner.TargetFramework));
+        Assert.Equal(["net10.0", "netstandard2.1", "net10.0"], contexts.Select(context => context.Owner.TargetFramework));
         var stages = scratch.Stages;
         Assert.Equal(1, stages.Batches);
         Assert.Equal(1, stages.Individual);
@@ -2052,7 +2052,7 @@ public sealed class PathPolicyCompilerContextTests
         var snapshot = scratch.Snapshot;
         const string library = """
             <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>
+              <PropertyGroup><TargetFramework>netstandard2.1</TargetFramework></PropertyGroup>
             </Project>
             """;
         WriteFile(snapshot, "First/First.csproj", library);
@@ -2081,7 +2081,7 @@ public sealed class PathPolicyCompilerContextTests
         var stages = scratch.Stages;
         // Both frameworks share a traversal unless the caller's response file requires individual builds.
         Assert.Equal(individualCaller ? 3 : 1, stages.Restores);
-        Assert.Equal(["netstandard2.0", "netstandard2.0", "net10.0", "net10.0"],
+        Assert.Equal(["netstandard2.1", "netstandard2.1", "net10.0", "net10.0"],
             contexts.Select(context => context.Owner.TargetFramework));
         Assert.Equal(1, stages.Batches);
         Assert.Equal(2, stages.Individual);

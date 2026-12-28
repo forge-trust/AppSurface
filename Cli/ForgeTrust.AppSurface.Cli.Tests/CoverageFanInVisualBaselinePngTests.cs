@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -10,7 +9,8 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
 
-public sealed class CoverageFanInVisualBaselinePngTests
+public sealed class CoverageFanInVisualBaselinePngTests(CoverageFanInVisualBaselinePngTests.DiffHistories histories)
+    : IClassFixture<CoverageFanInVisualBaselinePngTests.DiffHistories>
 {
     private const string Path = "Web/ForgeTrust.RazorWire.IntegrationTests/VisualBaselines/AppSurfaceDocsGraphite/sample-baseline.png";
     private const string VisualPolicyId = "appsurface-visual-baseline-png-v1";
@@ -230,7 +230,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [Fact]
     public async Task FreshReadQualifiesOnlyPinnedSamePathPngBlobs()
     {
-        using var fixture = await DiffFixture.CreateAsync();
+        using var fixture = await DiffFixture.CreateAsync(await histories.Replacement);
 
         var input = await fixture.ReadAsync();
         var change = Assert.Single(CoverageFanInDiffParser.Parse(input));
@@ -255,7 +255,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [InlineData(BlobReadFailure.InvalidNewPng, "unsupported-diff")]
     public async Task PinnedBinaryBlobReadFailuresAreRejected(BlobReadFailure failure, string cause)
     {
-        using var fixture = await DiffFixture.CreateAsync(failure: failure);
+        using var fixture = await DiffFixture.CreateAsync(await histories.Replacement, failure: failure);
 
         var exception = await Assert.ThrowsAsync<CoverageFanInEvidenceException>(() => fixture.ReadAsync());
 
@@ -272,7 +272,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [Fact]
     public async Task VisualPolicyRejectsAnIncompletePinnedBlobInventory()
     {
-        using var fixture = await DiffFixture.CreateAsync(missingBlobInventory: true);
+        using var fixture = await DiffFixture.CreateAsync(await histories.Replacement, missingBlobInventory: true);
 
         var exception = await Assert.ThrowsAsync<CoverageFanInEvidenceException>(() => fixture.ReadAsync());
 
@@ -283,7 +283,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [Fact]
     public async Task EmptyDiffProducesNoQualifiedScreenshotsOrBlobReads()
     {
-        using var fixture = await DiffFixture.CreateAsync(changePng: false);
+        using var fixture = await DiffFixture.CreateAsync(await histories.Empty);
 
         var input = await fixture.ReadAsync();
 
@@ -295,7 +295,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [Fact]
     public async Task VisualPolicySkipsBlobReadsWhenNoQualifiedScreenshotChanged()
     {
-        using var fixture = await DiffFixture.CreateAsync(changePng: false, changeSource: true);
+        using var fixture = await DiffFixture.CreateAsync(await histories.SourceOnly);
 
         var input = await fixture.ReadAsync();
 
@@ -307,7 +307,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [Fact]
     public async Task UnsupportedDiffPolicyIsRejectedBeforeReadingObjects()
     {
-        using var fixture = await DiffFixture.CreateAsync(diffPolicyId: "future-policy");
+        using var fixture = await DiffFixture.CreateAsync(await histories.Replacement, diffPolicyId: "future-policy");
 
         var exception = await Assert.ThrowsAsync<CoverageFanInEvidenceException>(() => fixture.ReadAsync());
 
@@ -321,7 +321,7 @@ public sealed class CoverageFanInVisualBaselinePngTests
     [InlineData(Path + "\0diff\0unspecified\0unexpected-tail")]
     public async Task VisualPolicyRejectsAnInvalidPinnedDiffAttributeInventory(string attributeResponse)
     {
-        using var fixture = await DiffFixture.CreateAsync(attributeResponse: attributeResponse);
+        using var fixture = await DiffFixture.CreateAsync(await histories.Replacement, attributeResponse: attributeResponse);
 
         var exception = await Assert.ThrowsAsync<CoverageFanInEvidenceException>(() => fixture.ReadAsync());
 
@@ -345,32 +345,6 @@ public sealed class CoverageFanInVisualBaselinePngTests
     private static IReadOnlySet<string> EmptyPaths() => new HashSet<string>(StringComparer.Ordinal);
 
     private static bool IsSupported(byte[] bytes) => CoverageFanInPngValidator.IsSupportedScreenshot(bytes, CancellationToken.None, _ => { });
-
-    private static async Task<string> GitAsync(string workingDirectory, string? input, params string[] arguments)
-    {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo("git")
-            {
-                WorkingDirectory = workingDirectory,
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            }
-        };
-        foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
-        process.Start();
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        if (input is not null) await process.StandardInput.WriteAsync(input);
-        process.StandardInput.Close();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await process.WaitForExitAsync(timeout.Token);
-        var error = await stderr;
-        Assert.True(process.ExitCode == 0, error);
-        return (await stdout).TrimEnd('\r', '\n');
-    }
 
     private static byte[] BuildPng(byte colorType, byte pixel, uint width = 1, uint height = 1,
         int decodedSizeAdjustment = 0, byte firstRowFilter = 0, byte interlace = 0, bool splitImageData = false,
@@ -486,57 +460,93 @@ public sealed class CoverageFanInVisualBaselinePngTests
         InvalidNewPng
     }
 
-    private sealed class DiffFixture : IDisposable
+    /// <summary>Owns the three immutable Git histories used by the pinned diff reader.</summary>
+    /// <remarks>Only cases that read a diff start Git. Each reader has its own runner, bytes, budget and deadline.</remarks>
+    public sealed class DiffHistories : IDisposable
     {
         private const string SourcePath = "src/example.cs";
+        private readonly TestDirectory _temp = TestDirectory.Create();
+        private readonly Lazy<Task<History>> _replacement;
+        private readonly Lazy<Task<History>> _empty;
+        private readonly Lazy<Task<History>> _sourceOnly;
+
+        /// <summary>Defers each history until its first reader requests it.</summary>
+        public DiffHistories()
+        {
+            _replacement = new(() => PrepareAsync("replacement", changePng: true));
+            _empty = new(() => PrepareAsync("empty"));
+            _sourceOnly = new(() => PrepareAsync("source", changeSource: true));
+        }
+
+        /// <summary>Changes only the PNG at its original path.</summary>
+        internal Task<History> Replacement => _replacement.Value;
+
+        /// <summary>Retains two distinct commits with identical trees.</summary>
+        internal Task<History> Empty => _empty.Value;
+
+        /// <summary>Changes only the source file beside the original screenshot.</summary>
+        internal Task<History> SourceOnly => _sourceOnly.Value;
+
+        private async Task<History> PrepareAsync(string name, bool changePng = false, bool changeSource = false)
+        {
+            var root = _temp.CreateDirectory(name);
+            var screenshotFile = TestPathUtils.PathUnder(root, Path);
+            var sourceFile = TestPathUtils.PathUnder(root, SourcePath);
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(screenshotFile)!);
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(sourceFile)!);
+            await File.WriteAllBytesAsync(screenshotFile, BuildPng(2, 64));
+            await File.WriteAllTextAsync(sourceFile, "class Example { }\n");
+            await GitAsync("init", "-q");
+            await GitAsync("add", "--", Path, SourcePath);
+            await GitAsync("commit", "-m", "baseline");
+
+            if (changePng) await File.WriteAllBytesAsync(screenshotFile, BuildPng(2, 65));
+            if (changeSource) await File.WriteAllTextAsync(sourceFile, "class Example { int Added => 1; }\n");
+            await GitAsync("commit", "-a", "--allow-empty", "-m", "fixture change");
+            var objects = (await GitAsync("rev-parse", "HEAD^", "HEAD", "HEAD^{tree}", $"HEAD^:{Path}", $"HEAD:{Path}"))
+                .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(5, objects.Length);
+            Assert.Equal(changePng, objects[3] != objects[4]);
+            return new(root, objects[0], objects[1], objects[2], objects[3], objects[4]);
+
+            async Task<string> GitAsync(params string[] arguments)
+            {
+                var result = await TestGitCommandRunner.RunAsync(root,
+                    ["-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", .. arguments],
+                    TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5), isolateSystemAndGlobalConfig: true);
+                Assert.True(result.ExitCode == 0, result.StandardError);
+                return result.StandardOutput;
+            }
+        }
+
+        /// <inheritdoc />
+        public void Dispose() => _temp.Dispose();
+    }
+
+    /// <summary>Root and Git object names pinned by a two-commit fixture, with no mutable reader state.</summary>
+    internal sealed record History(string Root, string Base, string Head, string Tree, string OldPng, string NewPng);
+
+    private sealed class DiffFixture : IDisposable
+    {
         private readonly CancellationTokenSource _deadline = new(TimeSpan.FromSeconds(60));
-        private readonly TestDirectory _temp;
         private readonly CoverageFanInDiffContext _context;
 
-        private DiffFixture(TestDirectory temp, CoverageFanInDiffContext context, VisualBaselineProcessRunner runner,
-            string oldPngObject, string newPngObject)
+        private DiffFixture(CoverageFanInDiffContext context, VisualBaselineProcessRunner runner, History history)
         {
-            _temp = temp;
             _context = context;
             Runner = runner;
-            OldPngObject = oldPngObject;
-            NewPngObject = newPngObject;
+            OldPngObject = history.OldPng;
+            NewPngObject = history.NewPng;
         }
 
         internal VisualBaselineProcessRunner Runner { get; }
         internal string OldPngObject { get; }
         internal string NewPngObject { get; }
 
-        internal static async Task<DiffFixture> CreateAsync(BlobReadFailure? failure = null,
-            bool missingBlobInventory = false, bool changePng = true, bool changeSource = false,
-            string diffPolicyId = VisualPolicyId, string? attributeResponse = null)
+        internal static async Task<DiffFixture> CreateAsync(History history, BlobReadFailure? failure = null,
+            bool missingBlobInventory = false, string diffPolicyId = VisualPolicyId, string? attributeResponse = null)
         {
-            var temp = TestDirectory.Create();
-            var root = temp.Path;
-            var screenshotFile = TestPathUtils.PathUnder(root, Path);
-            var sourceFile = TestPathUtils.PathUnder(root, SourcePath);
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(screenshotFile)!);
-            Directory.CreateDirectory(System.IO.Path.Join(root, "src"));
-            await File.WriteAllBytesAsync(screenshotFile, BuildPng(2, 64));
-            await File.WriteAllTextAsync(sourceFile, "class Example { }\n");
-            await GitAsync(root, null, "init", "-q");
-            await GitAsync(root, null, "config", "user.email", "fixture@example.invalid");
-            await GitAsync(root, null, "config", "user.name", "Fixture");
-            await GitAsync(root, null, "add", "--", Path, SourcePath);
-            await GitAsync(root, null, "commit", "-m", "baseline");
-            var requestedBase = await GitAsync(root, null, "rev-parse", "HEAD");
-            var oldPngObject = await GitAsync(root, null, "rev-parse", $"{requestedBase}:{Path}");
-
-            if (changePng) await File.WriteAllBytesAsync(screenshotFile, BuildPng(2, 65));
-            if (changeSource) await File.WriteAllTextAsync(sourceFile, "class Example { int Added => 1; }\n");
-            await GitAsync(root, null, "add", "--", Path, SourcePath);
-            await GitAsync(root, null, "commit", "--allow-empty", "-m", "fixture change");
-            var head = await GitAsync(root, null, "rev-parse", "HEAD");
-            var tree = await GitAsync(root, null, "rev-parse", "HEAD^{tree}");
-            var newPngObject = await GitAsync(root, null, "rev-parse", $"{head}:{Path}");
-            var oldPng = await File.ReadAllBytesAsync(screenshotFile);
-            var newPng = changePng ? BuildPng(2, 65) : oldPng;
-
+            var (root, requestedBase, head, tree, oldPngObject, newPngObject) = history;
             var policy = CoverageFanInPolicyTests.Policy() with
             {
                 Source = new(head, tree, "10.0.402", "Release"),
@@ -550,9 +560,9 @@ public sealed class CoverageFanInVisualBaselinePngTests
             var expected = new CoverageFanInExpected(policyDocument.RootElement.Clone(), "test-digest");
             var blobContents = new Dictionary<string, byte[]>(StringComparer.Ordinal)
             {
-                [oldPngObject] = BuildPng(2, 64),
-                [newPngObject] = newPng
+                [oldPngObject] = BuildPng(2, 64)
             };
+            if (newPngObject != oldPngObject) blobContents.Add(newPngObject, BuildPng(2, 65));
             var runner = new VisualBaselineProcessRunner(blobContents, failure, missingBlobInventory,
                 attributeResponse, failure switch
                 {
@@ -563,16 +573,12 @@ public sealed class CoverageFanInVisualBaselinePngTests
             var context = new CoverageFanInDiffContext(new(expected, root)
             { IdentityRunner = runner }, new CoverageFanInBudget(1L << 32));
             await context.InitializeAsync(CancellationToken.None);
-            return new(temp, context, runner, oldPngObject, newPngObject);
+            return new(context, runner, history);
         }
 
         internal Task<CoverageFanInDiffInput> ReadAsync() => _context.ReadAsync(_deadline.Token);
 
-        public void Dispose()
-        {
-            _deadline.Dispose();
-            _temp.Dispose();
-        }
+        public void Dispose() => _deadline.Dispose();
     }
 
     private sealed class VisualBaselineProcessRunner(

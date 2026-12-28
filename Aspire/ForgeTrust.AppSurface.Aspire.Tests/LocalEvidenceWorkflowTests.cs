@@ -25,6 +25,42 @@ public sealed class LocalEvidenceWorkflowTests(
     private string? _lastOutput;
 
     [Fact]
+    public async Task SdkReport_SharedOnlyByUnchangedCopiesOfTheTemplatePin()
+    {
+        var first = await CreateFixtureAsync();
+        var second = await CreateFixtureAsync();
+        var host = DotnetHost.Resolve(null);
+        var request = new EvidenceCommandRequest(host, ["--info"], first.Root, TimeSpan.FromSeconds(15))
+        {
+            Environment = new Dictionary<string, string>(new RepositoryCheckSettings(first.Root, host, first.Root).CommandEnvironment)
+            {
+                ["DOTNET_CLI_UI_LANGUAGE"] = "en-US",
+            },
+            MaximumOutputBytes = 16 * 1024,
+        };
+        var report = await first.SharedSdkProbe(request, CancellationToken.None);
+        Assert.NotNull(DotnetToolchainReport.ReadIdentity(report.StandardOutput));
+        var copy = request with { WorkingDirectory = second.Root };
+        Assert.Same(report, await second.SharedSdkProbe(copy, CancellationToken.None));
+
+        // Even a valid edit that preserves the file length must bypass the cache on every read.
+        var pin = TestPathUtils.PathUnder(second.Root, "global.json");
+        var bytes = await File.ReadAllBytesAsync(pin);
+        var space = Array.IndexOf(bytes, (byte)' ');
+        Assert.True(space >= 0);
+        bytes[space] = (byte)'\t';
+        await File.WriteAllBytesAsync(pin, bytes);
+        var changed = await second.SharedSdkProbe(copy, CancellationToken.None);
+        Assert.Equal(0, changed.ExitCode);
+        Assert.NotSame(report, changed);
+        Assert.NotSame(changed, await second.SharedSdkProbe(copy, CancellationToken.None));
+
+        File.Move(pin, TestPathUtils.PathUnder(_root, "global.json"));
+        Assert.NotSame(report, await second.SharedSdkProbe(copy, CancellationToken.None));
+        Assert.Same(report, await first.SharedSdkProbe(request, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task EmptyInventory_WritesSummaryWithoutPlanningOrPacking()
     {
         var fixture = await CreateFixtureAsync();
@@ -2345,22 +2381,24 @@ public sealed class LocalEvidenceWorkflowTests(
         private readonly SemaphoreSlim _sdkProbeLock = new(1, 1);
         private readonly string _initialEnvironment = EnvironmentDigest();
         private readonly string _initialHost = DotnetHost.Resolve(null);
+        private byte[]? _sdkPin;
 
         /// <summary>Read-only baseline for fixture copies. Tests never run in this directory.</summary>
         internal string Root => _root ?? throw new InvalidOperationException("Repository template was not initialized.");
         /// <summary>Commit shared by the copies before each case changes its local inputs.</summary>
         internal string Head { get; private set; } = string.Empty;
 
-        /// <summary>Reuses a successful native SDK report for identical host and environment inputs across isolated fixtures.</summary>
-        /// <remarks>Every input capture still hashes SDK binaries and rereads source, Git and environment state.</remarks>
+        /// <summary>Shares a successful SDK identity report across unchanged copies of the template's SDK pin.</summary>
+        /// <remarks>Only the parsed toolchain identity is consumed. The reported global.json path belongs to the
+        /// first copy. Every capture still hashes SDK binaries and rereads source, Git and environment state.
+        /// A missing or edited pin, different host or environment, or live budget requires a fresh command.</remarks>
         internal async Task<EvidenceCommandResult> ProbeSdkAsync(EvidenceCommandRequest request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             var runner = new EvidenceCommandRunner();
-            // A fixture can select its own SDK through global.json, a different host or environment.
-            // Probe every read in those cases, including when a file is added after an earlier read.
-            if (request.FileName != _initialHost || EnvironmentDigest() != _initialEnvironment ||
-                HasGlobalJson(request.WorkingDirectory) || request.CheckBudget is not null)
+            if (request.Arguments is not ["--info"] || request.CheckBudget is not null ||
+                request.FileName != _initialHost || EnvironmentDigest() != _initialEnvironment ||
+                !HasTemplatePin(request.WorkingDirectory))
                 return await runner.RunAsync(request, token);
 
             var key = System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
@@ -2391,11 +2429,11 @@ public sealed class LocalEvidenceWorkflowTests(
             }
         }
 
-        private static bool HasGlobalJson(string directory)
+        private bool HasTemplatePin(string directory)
         {
-            for (var current = new DirectoryInfo(directory); current is not null; current = current.Parent)
-                if (File.Exists(TestPathUtils.PathUnder(current.FullName, "global.json"))) return true;
-            return false;
+            var pin = new FileInfo(TestPathUtils.PathUnder(directory, "global.json"));
+            return _sdkPin is not null && pin.Exists && !pin.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                && pin.Length == _sdkPin.Length && File.ReadAllBytes(pin.FullName).AsSpan().SequenceEqual(_sdkPin);
         }
 
         private static string EnvironmentDigest()
@@ -2420,6 +2458,12 @@ public sealed class LocalEvidenceWorkflowTests(
                     File.Copy(TestPathUtils.PathUnder(checkout, ".github", "evidence.policy.json"), policy);
                 });
                 Head = repository.Head;
+                // Relative SDK search paths could select different installations in identical copies.
+                var pin = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(root, "global.json"));
+                using var configuration = JsonDocument.Parse(pin);
+                if (configuration.RootElement.GetProperty("sdk").EnumerateObject().All(
+                    option => option.Name is "version" or "rollForward" or "allowPrerelease"))
+                    _sdkPin = pin;
             }
             catch
             {
