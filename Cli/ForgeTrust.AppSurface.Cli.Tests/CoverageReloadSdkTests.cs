@@ -23,7 +23,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         _fixture = fixture;
     }
 
-    /// <summary>Checks the inline leaf, mixed child fallback, and web-only refusal for each driver.</summary>
+    /// <summary>Checks both frameworks and the launch environment with each real coverage driver.</summary>
     [Theory]
     [InlineData("Collector")]
     [InlineData("Msbuild")]
@@ -85,28 +85,29 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, launched);
         _fixture.AssertHost(rewritten.ObservationDirectory, "first", "true", null);
 
-        // Single-target output satisfies both drivers' existing canonical report contract.
-        var single = await _fixture.RunAsync(driver, "single");
-        _fixture.AssertHost(single.ObservationDirectory, "first", "false", null);
-        _fixture.AssertBuildEnvironment(single.ObservationDirectory, expectRestore: true);
-
-        // An unset target cannot receive a .NET fallback when the other target has a web-only choice.
-        var refusal = _fixture.CreateRun(driver, "web-unset");
-        var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() => refusal.Workflow.RunAsync(
-            refusal.Request, refusal.Console, CancellationToken.None));
-        Assert.Contains("ASCOV117", exception.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(refusal.Runner.Commands, command => command[0] is "build" or "test");
-        refusal.Console.Dispose();
-
-        var drift = _fixture.CreateRun(driver, "drift");
-        using var driftConsole = drift.Console;
-        var incompatible = await Assert.ThrowsAsync<CoverageExecutionException>(() =>
-            drift.Workflow.RunAsync(drift.Request, driftConsole, CancellationToken.None));
-        Assert.Contains("isolated test environment", incompatible.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(drift.Runner.Commands, command => command[0] is "build" or "test");
-
         Assert.Equal(originalDotNet, Environment.GetEnvironmentVariable(SdkFixture.DotNetKey));
         Assert.Equal(originalWeb, Environment.GetEnvironmentVariable(SdkFixture.WebKey));
+    }
+
+    /// <summary>Exercises each pre-launch refusal against real SDK evaluation, before a driver starts.</summary>
+    [Theory]
+    [InlineData("Collector", "web-unset", "override a web-only setting")]
+    [InlineData("Msbuild", "drift", "isolated test environment")]
+    public async Task RunAsync_RefusesIncompatibleFrameworkSettingsBeforeLaunch(string driverName, string scenario, string reason)
+    {
+        // CoverageRunTests.Reload_RefusesBeforeOutputOrLaunch covers the full driver/reason matrix.
+        _fixture.RequireAvailable();
+        var refusal = _fixture.CreateRun(Enum.Parse<CoverageRunDriver>(driverName), scenario);
+        using var console = refusal.Console;
+
+        var exception = await Assert.ThrowsAsync<CoverageExecutionException>(() =>
+            refusal.Workflow.RunAsync(refusal.Request, console, CancellationToken.None));
+
+        Assert.Contains("ASCOV117", exception.Message, StringComparison.Ordinal);
+        Assert.Contains(reason, exception.Message, StringComparison.Ordinal);
+        Assert.NotEmpty(refusal.Runner.Commands);
+        Assert.All(refusal.Runner.Commands, command => Assert.Equal("msbuild", command[0]));
+        Assert.False(Directory.Exists(refusal.Request.OutputDirectory));
     }
 
     /// <summary>Checks the selected file against a real VSTest host in a nested project.</summary>
@@ -114,6 +115,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     public async Task RunAsync_ResolvesSettingsPathsFromTheirSdkSource()
     {
         _fixture.RequireAvailable();
+        var originalDotNet = Environment.GetEnvironmentVariable(SdkFixture.DotNetKey);
+        var originalWeb = Environment.GetEnvironmentVariable(SdkFixture.WebKey);
         (string Scenario, string[] Arguments, bool ProjectFile)[] cases =
         [
             ("paths-file", [], true),
@@ -154,6 +157,19 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             Assert.Equal(expected, target.SettingsPath);
             Assert.Equal(projectFile, target.Effective!.Enabled);
         }
+
+        // The single-target assembly is unchanged. Each driver must still launch its own host
+        // and publish a canonical report with the unset settings, independent of the path cases.
+        foreach (var driver in new[] { CoverageRunDriver.Collector, CoverageRunDriver.Msbuild })
+        {
+            var single = await _fixture.RunAsync(driver, "single", noBuild: true, noRestore: true);
+            var test = Assert.Single(single.Runner.Commands, command => command[0] == "test");
+            Assert.Contains("--no-build", test);
+            AssertLaunchArguments(test, driver, inline: true);
+            _fixture.AssertHost(single.ObservationDirectory, "first", "false", null);
+        }
+        Assert.Equal(originalDotNet, Environment.GetEnvironmentVariable(SdkFixture.DotNetKey));
+        Assert.Equal(originalWeb, Environment.GetEnvironmentVariable(SdkFixture.WebKey));
     }
 
     private static void AssertLaunchArguments(IReadOnlyList<string> arguments, CoverageRunDriver driver, bool inline)

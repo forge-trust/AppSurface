@@ -243,8 +243,10 @@ The [SDK discovery fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/DotnetCliTest
 builds one executable test assembly. Start its driver directly in a fresh process for each inherited
 environment. Evaluate the project once in that process and let the producer run real VSTest discovery
 and execution for each filter. The [coverage reload fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageReloadSdkTests.cs)
-uses both frameworks for driver selection and conflicting settings. The path cases use a single
-target and share its build. Restore that target before the first case. Reusing a multi-target
+uses both frameworks for driver selection and conflicting settings. Exercise each refusal once
+with the SDK and keep both drivers in the [workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunReloadTests.cs).
+The path cases and both single-target driver launches share one build. Keep their VSTest hosts,
+environment observations and coverage reports separate. Restore the single target before the first case. Reusing a multi-target
 restore can leave VSTest without its adapter, even when the command exits successfully.
 
 The [social card tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/SocialCardRendererTests.cs) start
