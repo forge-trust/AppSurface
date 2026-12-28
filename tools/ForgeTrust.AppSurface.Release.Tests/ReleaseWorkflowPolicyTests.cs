@@ -468,7 +468,7 @@ public sealed class ReleaseWorkflowPolicyTests
         Assert.DoesNotContain("PREPARED_BASE_COMMIT", publishPreparation, StringComparison.Ordinal);
         Assert.Contains("RELEASE_BOT_APP_CLIENT_ID", publishPreparation, StringComparison.Ordinal);
         Assert.Contains("RELEASE_BOT_APP_PRIVATE_KEY", publishPreparation, StringComparison.Ordinal);
-        Assert.Contains("actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0", publishPreparation, StringComparison.Ordinal);
+        Assert.Contains("actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0", publishPreparation, StringComparison.Ordinal);
         Assert.Contains("client-id: ${{ secrets.RELEASE_BOT_APP_CLIENT_ID }}", publishPreparation, StringComparison.Ordinal);
         Assert.Contains("private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}", publishPreparation, StringComparison.Ordinal);
         Assert.Contains("owner: forge-trust", publishPreparation, StringComparison.Ordinal);
@@ -515,11 +515,11 @@ public sealed class ReleaseWorkflowPolicyTests
         Assert.DoesNotMatch(trustedBasePattern, string.Empty);
         Assert.Contains("persist-credentials: false", prepare, StringComparison.Ordinal);
         Assert.DoesNotContain("token: ${{ steps.release-bot-token.outputs.token }}", prep, StringComparison.Ordinal);
-        Assert.Contains("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1", prepare, StringComparison.Ordinal);
+        Assert.Contains("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", prepare, StringComparison.Ordinal);
         Assert.Contains("name: release-prep", prepare, StringComparison.Ordinal);
         Assert.Contains("${{ runner.temp }}/release-prep.bundle", prepare, StringComparison.Ordinal);
         Assert.Contains("${{ runner.temp }}/release-prep-report.md", prepare, StringComparison.Ordinal);
-        Assert.Contains("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1", publishPreparation, StringComparison.Ordinal);
+        Assert.Contains("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2", publishPreparation, StringComparison.Ordinal);
         Assert.Contains("path: ${{ runner.temp }}/release-prep", publishPreparation, StringComparison.Ordinal);
         Assert.DoesNotContain("actions/checkout", publishPreparation, StringComparison.Ordinal);
         Assert.DoesNotContain("./eng/release", publishPreparation, StringComparison.Ordinal);
