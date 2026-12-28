@@ -611,7 +611,7 @@ class SlotCollisionTests(CapturedProcedures):
     def test_shutdown_requires_original_join_terminal_observation_and_live_identity(self):
         defects = {
             "N10": dict(start_published=True, start_cancelled=False, late_job="/job/12"),
-            "N11": dict(callback="allocate", wait_committed=False, grace_seconds=0, ready_to_terminal_ms=4999,
+            "N11": dict(callback="allocate", wait_committed=False, grace_seconds=0, ready_to_terminal_ms=5000.0,
                         disposer_invoked=True),
             "N12": dict(child_pid=123, child_ticks=987653, child_group="/system.slice/other.service",
                         group_inode=0, populated_after_exit=False, output_joined_at_exit=True),
@@ -637,6 +637,19 @@ class SlotCollisionTests(CapturedProcedures):
                         bridge.canonical(frame).replace(b"{", b'{"stops":2,', 1)):
                 with self.subTest(case=case, length=len(bad)), self.assertRaises(ValueError):
                     records.validate(replace_frame(members, 0, bad), **identity)
+
+    def test_stalled_callback_accepts_exactly_one_stopping_grace_but_not_a_millisecond_less(self):
+        _, members, identity = self.members("N11")
+        records = bridge.load_records("N11", self.capture, REPOSITORY, deadline=self.deadline)
+        frame = json.loads(members["logs/n01.stderr"].splitlines()[0])
+
+        def with_elapsed(milliseconds):
+            frame["observation"]["ready_to_terminal_ms"] = milliseconds
+            return replace_frame(members, 0, bridge.canonical(frame))
+
+        records.validate(with_elapsed(5000), **identity)
+        with self.assert_rejected("shutdown-stall"):
+            records.validate(with_elapsed(4999), **identity)
 
     def test_shutdown_cannot_substitute_generic_failures_or_partial_success(self):
         for case in SHUTDOWN:

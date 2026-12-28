@@ -147,7 +147,7 @@ def _slot_fragments(case, read_pinned_source):
     if case == "None":
         return (read_pinned_source("procedures/slot/result-none.sh"),
                 _verify_success(read_pinned_source, descendant=False),
-                "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES")
+                "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES", b"0")
 
     family, disposition = PRIVATE_CASES[case]
     result = read_pinned_source("procedures/slot/result-allocation.sh")
@@ -155,11 +155,10 @@ def _slot_fragments(case, read_pinned_source):
     result = _replace(result, b"@SLOT_FAMILY@", family.encode("ascii"))
     result = _replace(result, b"@SLOT_ACCOUNT_DISPOSITION@", disposition.encode("ascii"))
 
+    terminal = f"{case}_SLOT_{family.upper()}_TERMINAL"
     if case == "N12":
-        verify = _verify_success(read_pinned_source, descendant=True)
-    else:
-        verify = _verify_failure(case, family, disposition, read_pinned_source)
-    return result, verify, f"{case}_SLOT_{family.upper()}_TERMINAL"
+        return result, _verify_success(read_pinned_source, descendant=True), terminal, b"0"
+    return result, _verify_failure(case, family, disposition, read_pinned_source), terminal, b"1"
 
 
 def _broker_observer(case, read_pinned_source):
@@ -186,14 +185,14 @@ def materialize(case, read_pinned_source):
     # The shared launcher never receives a case argument. Pin the case and expected
     # exit in its rendered bytes and use the corresponding compile-selected image.
     template = read_pinned_source(TEMPLATE)
-    result, verify, terminal = _slot_fragments(case, read_pinned_source)
+    result, verify, terminal, expected_exit = _slot_fragments(case, read_pinned_source)
     template = _replace(template, b"@SLOT_RESULT@\n", result)
     template = _replace(template, b"@SLOT_VERIFY@\n", verify)
     template = _replace(template, b"@SLOT_TERMINAL@", terminal.encode("ascii"))
     template = _replace(template, b"@SLOT_SELECTOR@", case.encode("ascii"))
     template = _expand_fragments(template, FRAGMENTS_BEFORE_MANIFEST, read_pinned_source)
     template = _replace(template, b"@N04_OBSERVER@\n", _broker_observer(case, read_pinned_source))
-    template = _replace(template, b"@SLOT_EXIT@", b"0" if case in ("None", "N12") else b"1")
+    template = _replace(template, b"@SLOT_EXIT@", expected_exit)
     cases = json.loads(read_pinned_source(MANIFEST).decode("utf-8"), object_pairs_hook=_unique)
     _need(type(cases) is dict and set(cases) == set(SELECTORS), "checkpoint-template-cases")
     data = cases[case]

@@ -346,7 +346,7 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
                 if (_lifetime.IsClosed) throw LinuxSystemdBackend.InvalidControl();
                 // The entire startup remains reserved until this original async task is retained.
                 // There is no separate result TCS that could publish before the monitor really joins.
-                _settlement.Monitor = _settlement.MonitorExitAsync(dispatch.Task, ObserveNaturalExitAsync,
+                _settlement.StartExitMonitor(dispatch.Task, ObserveNaturalExitAsync,
                     _owner.RequireControlIdentity, _jobDeadline.Token);
             }
             dispatch.TrySetResult(); // Native monitor work dispatches only outside the ownership lock.

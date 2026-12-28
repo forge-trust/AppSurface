@@ -5,7 +5,8 @@ import json
 import re
 
 from baseline_records import decode, require
-from check_slot_identity import require_live_worker, require_worker_descriptor
+from check_slot_identity import (FIXTURE_SECONDS, MAX_PID, MAX_STREAM_BYTES, UINT64_MAX,
+                                 require_live_worker, require_worker_descriptor)
 from private_records import ARCHIVE_NAMES, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
 
 
@@ -64,7 +65,7 @@ def _observation(case, frame, group):
     observation = frame["observation"]
     code, status = frame["code"], frame["status"]
     length, digest = frame["stderr_bytes"], frame["stderr_sha256"]
-    require(type(code) is int and type(status) is int and type(length) is int and 0 <= length <= 1024**2
+    require(type(code) is int and type(status) is int and type(length) is int and 0 <= length <= MAX_STREAM_BYTES
             and re.fullmatch("[0-9a-f]{64}", digest) and (length == 0) == (digest == _digest(b"")),
             "shutdown-terminal")
     if case == "N10":
@@ -73,15 +74,16 @@ def _observation(case, frame, group):
                 and (code, status) in ((2, 15), (2, 9), (1, 143)), "shutdown-pending")
         return dict(late_job=job, start_published=False, start_cancelled=True)
     if case == "N11":
+        grace = FIXTURE_SECONDS["stopping_seconds"]
         elapsed = observation["ready_to_terminal_ms"]
         minimum = len(b"ASEVDOBS-ENTERED:N11\nOwned Evidence callback or write remained active after its bounded grace.")
         require(code in (2, 3) and status == 6 and length >= minimum
-                and type(elapsed) is int and elapsed >= 5000, "shutdown-stall")
-        return dict(callback="resolve", grace_seconds=5, ready_to_terminal_ms=elapsed,
+                and type(elapsed) is int and elapsed >= grace * 1000, "shutdown-stall")
+        return dict(callback="resolve", grace_seconds=grace, ready_to_terminal_ms=elapsed,
                     wait_committed=True, disposer_invoked=False)
-    child = _positive(observation["child_pid"], 2**31 - 1)
-    ticks = _positive(observation["child_ticks"], 2**64 - 1)
-    inode = _positive(observation["group_inode"], 2**64 - 1)
+    child = _positive(observation["child_pid"], MAX_PID)
+    ticks = _positive(observation["child_ticks"], UINT64_MAX)
+    inode = _positive(observation["group_inode"], UINT64_MAX)
     error = f"ASEVDOBS-CHILD:{child}\n".encode()
     require((code, status) == (1, 0) and child != frame["pid"] and ticks >= frame["ticks"]
             and length == len(error) and digest == _digest(error), "shutdown-descendant")
@@ -98,8 +100,8 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
         frame = _root(members, case)
         unit = f"appsurface-evidence-worker-{run}.service"
         group = "/system.slice/" + unit
-        pid = _positive(frame["pid"], 2**31 - 1)
-        ticks = _positive(frame["ticks"], 2**64 - 1)
+        pid = _positive(frame["pid"], MAX_PID)
+        ticks = _positive(frame["ticks"], UINT64_MAX)
         live = members["worker-live.json"]
         require(0 < len(live) <= 4096, "shutdown-live-size")
         require_live_worker(decode(live), pid=pid, ticks=ticks, group=group, worker_uid=ids[0], worker_gid=ids[1])

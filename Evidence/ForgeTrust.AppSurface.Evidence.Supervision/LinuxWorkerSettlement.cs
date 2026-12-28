@@ -12,11 +12,11 @@ internal sealed class LinuxWorkerSettlement(SupervisionWorkerLifetime lifetime, 
     private int _physicallySettled;
     private SupervisionOutputReceipt? _output;
 
-    /// <summary>Gets or sets the original exit task under the process lock before startup joins.</summary>
-    internal Task<LinuxUnitProperties>? Monitor { get; set; }
+    /// <summary>Gets the original exit task retained before startup joins.</summary>
+    internal Task<LinuxUnitProperties>? Monitor { get; private set; }
 
-    /// <summary>Gets or sets the natural terminal observation made before the monitor returns.</summary>
-    internal LinuxUnitProperties? NaturalTerminal { get; set; }
+    /// <summary>Gets the natural terminal observation published after the identity check.</summary>
+    internal LinuxUnitProperties? NaturalTerminal { get; private set; }
 
 #if EVIDENCE_PRIVATE_N11
     /// <summary>Gets the monotonic time the original exit monitor failed, before quarantine.</summary>
@@ -36,32 +36,38 @@ internal sealed class LinuxWorkerSettlement(SupervisionWorkerLifetime lifetime, 
         }
     }
 
-    /// <summary>Records natural exit only after the original owner confirms its control identity.</summary>
+    /// <summary>Retains the exit monitor and records natural exit only after the owner confirms its identity.</summary>
+    /// <remarks>Call once under the process lock. Release dispatch after leaving the lock.
+    /// The monitor faults with a closed control error after quarantine on observation or identity failure.
+    /// A terminal sample alone establishes neither physical settlement nor custody.</remarks>
     /// <param name="dispatch">Released outside the ownership lock after retaining this monitor.</param>
     /// <param name="observeExit">Waits for the selected worker under the native input and output checks.</param>
     /// <param name="requireIdentity">Rechecks the retained owner before publication.</param>
     /// <param name="token">The worker's original job deadline.</param>
-    /// <returns>The observed terminal properties. They do not establish physical settlement or custody.</returns>
-    /// <exception cref="ForgeTrust.AppSurface.Evidence.Contracts.EvidenceAdmissionException">Observation or identity failed and the workspace was quarantined.</exception>
-    internal async Task<LinuxUnitProperties> MonitorExitAsync(Task dispatch,
+    internal void StartExitMonitor(Task dispatch,
         Func<CancellationToken, Task<LinuxUnitProperties>> observeExit,
         Action<CancellationToken> requireIdentity, CancellationToken token)
     {
-        await dispatch.ConfigureAwait(false);
-        try
+        Monitor = ObserveAsync();
+
+        async Task<LinuxUnitProperties> ObserveAsync()
         {
-            var facts = await observeExit(token).ConfigureAwait(false);
-            requireIdentity(token);
-            NaturalTerminal = facts;
-            return facts;
-        }
-        catch
-        {
+            await dispatch.ConfigureAwait(false);
+            try
+            {
+                var facts = await observeExit(token).ConfigureAwait(false);
+                requireIdentity(token);
+                NaturalTerminal = facts;
+                return facts;
+            }
+            catch
+            {
 #if EVIDENCE_PRIVATE_N11
-            MonitorFailedAt = TimeProvider.System.GetTimestamp();
+                MonitorFailedAt = TimeProvider.System.GetTimestamp();
 #endif
-            Fail();
-            throw LinuxSystemdBackend.InvalidControl();
+                Fail();
+                throw LinuxSystemdBackend.InvalidControl();
+            }
         }
     }
 
