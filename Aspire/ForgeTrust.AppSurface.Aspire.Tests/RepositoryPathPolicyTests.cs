@@ -348,7 +348,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         files[linkedPath] = linkedSource;
         files[latePath] = lateSource;
         // App needs reconstruction for a target-added input. A second project exercises compiler reuse.
-        files["lib/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
+        files["lib/Existing.cs"] = "#warning Fixture diagnostic from hosted compilation\n" + PathPolicyRepository.LegacyProductionSource;
         files["lib/Lib.csproj"] = PathPolicyRepository.ClassLibraryProject();
         files["lib/packages.lock.json"] = EmptyPackageLock;
         files["outside/packages.lock.json"] = EmptyPackageLock;
@@ -377,6 +377,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             result.Output);
         Assert.Contains("head Release: scan complete", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("base Release: merge-base solution filter selected 2 project roots", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains(result.StandardOutput.Split('\n'), line =>
+            line.Contains("base Release:", StringComparison.Ordinal)
+            && line.Contains("Fixture diagnostic from hosted compilation", StringComparison.Ordinal));
         Assert.Contains("base Release: scan complete", result.StandardOutput, StringComparison.Ordinal);
         var linkedDiagnostic = Assert.Single(result.StandardError.Split('\n'),
             line => line.StartsWith("Path policy: " + linkedPath + ":", StringComparison.Ordinal));

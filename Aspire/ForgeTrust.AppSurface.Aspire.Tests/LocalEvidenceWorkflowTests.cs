@@ -362,10 +362,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = new LocalEvidenceWorkflow((command, _) =>
         {
             request = command;
-            var outputIndex = command.Arguments.ToList().IndexOf("--output");
-            Directory.CreateDirectory(command.Arguments[outputIndex + 1]);
-            var version = command.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))["/p:PackageVersion=".Length..];
-            File.WriteAllText(Path.Join(command.Arguments[outputIndex + 1], $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "deliberately invalid package");
+            WriteInvalidCandidate(command);
             return Task.FromResult(new EvidenceCommandResult(0, "pack output", "pack warning", 1));
         });
 
@@ -391,13 +388,8 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, StoragePath, "// changed storage producer");
         var workflow = new LocalEvidenceWorkflow((command, _) =>
         {
-            var index = command.Arguments.ToList().IndexOf("--output");
             if (createPackage)
-            {
-                Directory.CreateDirectory(command.Arguments[index + 1]);
-                var version = command.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))["/p:PackageVersion=".Length..];
-                File.WriteAllText(Path.Join(command.Arguments[index + 1], $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "invalid");
-            }
+                WriteInvalidCandidate(command);
             return Task.FromResult(new EvidenceCommandResult(exitCode, "stdout", "stderr", 1) { OutputTruncated = truncated });
         });
 
@@ -407,23 +399,51 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.False(File.Exists(Path.Join(output, "proof", "evidence-manifest.json")));
     }
 
-    [Fact]
-    public async Task SourceDriftDuringPackageBuild_RejectsBeforeManifestCreation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SourceDriftDuringPackageBuild_RejectsBeforeManifestCreation(bool includeCoverage)
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, StoragePath, "// initial change");
-        var workflow = new LocalEvidenceWorkflow((command, _) =>
-        {
-            File.WriteAllText(TestPathUtils.PathUnder(fixture.Root, StoragePath), "// changed while collecting");
-            var index = command.Arguments.ToList().IndexOf("--output");
-            Directory.CreateDirectory(command.Arguments[index + 1]);
-            var version = command.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))["/p:PackageVersion=".Length..];
-            File.WriteAllText(Path.Join(command.Arguments[index + 1], $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "invalid package");
-            return Task.FromResult(new EvidenceCommandResult(0, "built", string.Empty, 1));
-        });
+        var options = includeCoverage ? ManagedOptions(fixture) : Options(fixture, scope: "native");
+        var coverageProbed = false;
+        var packed = false;
+        var workflow = new LocalEvidenceWorkflow(PackAsync,
+            workflow: (_, _, _) => throw new Xunit.Sdk.XunitException("Source drift must stop producer launch."),
+            probeCommand: ProbeAsync);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(Options(fixture, scope: "native"), CancellationToken.None));
-        Assert.False(File.Exists(Path.Join(LastOutput, "proof", "evidence-manifest.json")));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
+        Assert.True(packed);
+        Assert.Contains("local source or policy changed", error.Message, StringComparison.Ordinal);
+        if (options.Output is { } output)
+            Assert.False(File.Exists(TestPathUtils.PathUnder(output, "proof", "evidence-manifest.json")));
+
+        Task<EvidenceCommandResult> PackAsync(EvidenceCommandRequest command, CancellationToken _)
+        {
+            Assert.Equal(includeCoverage, coverageProbed);
+            File.WriteAllText(TestPathUtils.PathUnder(fixture.Root, StoragePath), "// changed while collecting");
+            WriteInvalidCandidate(command);
+            packed = true;
+            return Task.FromResult(new EvidenceCommandResult(0, "built", string.Empty, 1));
+        }
+
+        Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token)
+        {
+            Assert.False(packed, "Source drift must stop the second coverage probe.");
+            if (request.Arguments is ["--info"]) return fixture.SharedSdkProbe(request, token);
+            if (request.Arguments is ["msbuild", ..]) coverageProbed = true;
+            return fixture.ProbeAsync(request, token);
+        }
+    }
+
+    private static void WriteInvalidCandidate(EvidenceCommandRequest command)
+    {
+        var output = command.Arguments[command.Arguments.ToList().IndexOf("--output") + 1];
+        Directory.CreateDirectory(output);
+        const string prefix = "/p:PackageVersion=";
+        var version = command.Arguments.Single(argument => argument.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..];
+        File.WriteAllText(TestPathUtils.PathUnder(output, $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "deliberately invalid package");
     }
 
     [Fact]

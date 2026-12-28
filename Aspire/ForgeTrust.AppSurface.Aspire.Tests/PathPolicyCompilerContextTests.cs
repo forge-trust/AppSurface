@@ -1,9 +1,11 @@
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
@@ -435,8 +437,7 @@ public sealed class PathPolicyCompilerContextTests
         var packageInputs = TestPathUtils.PathUnder(scratch.Root, "inputs");
         var isCandidate = version == CandidatePackageVersion;
         var typeName = isCandidate ? "CandidateConfig" : "HistoricalConfig";
-        var configPackage = await PackConfigCompilerFixtureAsync(TestPathUtils.PathUnder(scratch.Root, "package"), version, typeName);
-        WriteCompatibilityPackages(packageInputs, configPackage: configPackage);
+        WriteCompatibilityPackages(packageInputs, config: (version, typeName));
         var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot, "Release", CompatibilityPackageInventory);
         string[] projects = isCandidate
             ? ["tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj"]
@@ -501,6 +502,8 @@ public sealed class PathPolicyCompilerContextTests
             var context = Assert.Single(contexts, item => item.Path == source);
             Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
             AssertTypeFromAssembly(context, typeName, "ForgeTrust.AppSurface.Config");
+            Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
+                diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
             Assert.Equal(project, context.Owner.EntryPath);
             Assert.Equal(authoredLock, File.ReadAllText(lockFile));
             Assert.True(File.Exists(TestPathUtils.PathUnder(packageInputs, Path.GetFileNameWithoutExtension(project) + ".packages.lock.json")));
@@ -676,27 +679,30 @@ public sealed class PathPolicyCompilerContextTests
     private static string CompatibilityPackageInventory => TestPathUtils.PathUnder(
         FindRepositoryRoot(), "tests", "config-key-compatibility", "package-family.tsv");
 
-    private static async Task<string> PackConfigCompilerFixtureAsync(string root, string version, string typeName)
+    // This fixture exercises the consumer's isolated restore and compiler binding. Emit the one
+    // distinguishing type directly so neither version needs a producer project, restore or SDK pack.
+    private static void WriteConfigCompilerPackage(string path, string version, string typeName)
     {
-        const string packageId = "ForgeTrust.AppSurface.Config";
-        const string project = packageId + ".csproj";
-        WriteFile(root, project, """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-            </Project>
-            """);
-        WriteFile(root, "Config.cs", $"public sealed class {typeName} {{ }}");
-        WriteFile(root, "NuGet.Config", "<configuration><packageSources><clear /></packageSources></configuration>");
-        var feed = TestPathUtils.PathUnder(root, "feed");
-        var result = await new EvidenceCommandRunner().RunAsync(
-            new EvidenceCommandRequest(TestDotnetHost.ResolveExisting(),
-                ["pack", project, "--configuration", "Release", "--output", feed, $"-p:PackageVersion={version}"],
-                root, TimeSpan.FromMinutes(2)));
-        Assert.True(result.ExitCode == 0 && !result.OutputTruncated, result.StandardOutput + result.StandardError);
-        return TestPathUtils.PathUnder(feed, $"{packageId}.{version}.nupkg");
+        const string id = "ForgeTrust.AppSurface.Config";
+        var compilation = CSharpCompilation.Create(id,
+            [CSharpSyntaxTree.ParseText($"public sealed class {typeName} {{ }}")],
+            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, deterministic: true));
+        using var package = ZipFile.Open(path, ZipArchiveMode.Create);
+        using (var writer = new StreamWriter(package.CreateEntry(id + ".nuspec").Open()))
+            writer.Write($"""
+                <package><metadata>
+                  <id>{id}</id><version>{version}</version>
+                  <authors>AppSurface</authors><description>Compiler fixture</description>
+                </metadata></package>
+                """);
+        using var assembly = package.CreateEntry($"lib/net10.0/{id}.dll").Open();
+        var result = compilation.Emit(assembly);
+        Assert.True(result.Success, string.Join(Environment.NewLine, result.Diagnostics));
     }
 
-    private static void WriteCompatibilityPackages(string root, string configuration = "Release", string? configPackage = null)
+    private static void WriteCompatibilityPackages(string root, string configuration = "Release",
+        (string Version, string TypeName)? config = null)
     {
         var rows = new List<string>
         {
@@ -708,10 +714,14 @@ public sealed class PathPolicyCompilerContextTests
             foreach (var id in packageIds)
             {
                 var package = $"{family}/{id}.{version}.nupkg";
-                WriteFile(root, package, package);
                 var path = TestPathUtils.PathUnder(root, package);
-                if (configPackage is not null && Path.GetFileName(path) == Path.GetFileName(configPackage))
-                    File.Copy(configPackage, path, overwrite: true);
+                if (id == "ForgeTrust.AppSurface.Config" && config is { } fixture && fixture.Version == version)
+                {
+                    Directory.CreateDirectory(TestPathUtils.PathUnder(root, family));
+                    WriteConfigCompilerPackage(path, version, fixture.TypeName);
+                }
+                else
+                    WriteFile(root, package, package);
                 var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
                 rows.Add($"{family}\t{id}\t{hash}");
             }
@@ -1328,10 +1338,8 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(Directory.EnumerateFiles(scratch.Snapshot, ".path-policy-*.json"));
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task LoadAsync_FilteredSolutionKeepsResponseFileOwnersIndependentOfProgress(bool observeProgress)
+    [Fact]
+    public async Task LoadAsync_FilteredSolutionKeepsResponseFileOwnersWithoutProgress()
     {
         using var scratch = new ScratchDirectory();
         var root = scratch.Snapshot;
@@ -1364,8 +1372,9 @@ public sealed class PathPolicyCompilerContextTests
             public class SubtreeInput { }
             #endif
             """);
-        var messages = new List<string>();
-        var options = new PathPolicyCompilationOptions(ReportProgress: observeProgress ? messages.Add : null)
+        // Exercise a warning with no observer. The repository-level filtered build checks delivery
+        // to a real observer without compiling this three-project graph a second time.
+        var options = new PathPolicyCompilationOptions()
         {
             SolutionBuild = new(SolutionBuildMode.FilteredBaseline, root),
         };
@@ -1378,13 +1387,6 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(Assert.IsType<AnalyzedSourceContext>(sources[0]).Findings);
         Assert.Equal("ProjectInput", GetDeclaredTypeName(sources[1]));
         Assert.Equal("SubtreeInput", GetDeclaredTypeName(sources[2]));
-        if (observeProgress)
-        {
-            Assert.Contains("merge-base solution filter selected 1 project roots", messages);
-            Assert.Contains(messages, line => line.Contains("Fixture diagnostic from hosted compilation", StringComparison.Ordinal));
-        }
-        else
-            Assert.Empty(messages);
     }
 
     [Fact]

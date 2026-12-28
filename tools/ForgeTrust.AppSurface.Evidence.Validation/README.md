@@ -424,7 +424,9 @@ The [C# Git collector](https://github.com/forge-trust/AppSurface/blob/main/tools
 `source-state.json` alongside `changed-paths.json`. Its `sourceDigest` is included in the derived
 `local-policy.json` policy ID, so the canonical plan and resulting manifest bind the exact local source
 state while preserving the checked-in rules and producer contracts. Local execution rechecks source and policy before the
-candidate build, after it, and after producer completion. Eligible producer results are initially
+candidate build, after it, and after producer completion. For a run that both packs the CLI and
+checks coverage inputs before launch, the post-pack source check also guards the launch probe.
+The probe still evaluates the current settings before any producer runs. Eligible producer results are initially
 saved as `ObservationOnly`. The validator promotes the manifest atomically after cleanup, artifact,
 source and policy checks pass. A failed source check still preserves the original error if the
 summary cannot be written. Keep output under

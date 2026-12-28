@@ -209,7 +209,6 @@ internal sealed class LocalEvidenceWorkflow
                 var result = await managedRun.Settlement.Track(_command)(pack, cancellationToken);
                 await File.WriteAllTextAsync(PathUtils.PathUnder(output, "package-build.log"), result.StandardOutput + "\n" + result.StandardError, cancellationToken);
                 ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
-                await execution.VerifySourceAsync(cancellationToken);
                 run = run with
                 {
                     Package = package,
@@ -219,11 +218,15 @@ internal sealed class LocalEvidenceWorkflow
                 };
             }
         }
-        if (initialInputDigest is not null && RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
+        var verifyCoverageInputs = initialInputDigest is not null && RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile);
+        // The completed pack and the launch probe share a boundary. Check the source once here,
+        // including package-only runs and explicit outputs that cannot reuse a coverage receipt.
+        if (run.Package is not null || verifyCoverageInputs)
+            await execution.VerifySourceAsync(cancellationToken);
+        if (verifyCoverageInputs)
         {
             // Packing or patch capture can take time. Re-evaluate selection and settings immediately
             // before starting producers. A changed decision executes fresh without recording a receipt.
-            await execution.VerifySourceAsync(cancellationToken);
             var launchInputs = await CaptureInputsAsync(cancellationToken);
             if (launchInputs.Digest != initialInputDigest)
             {

@@ -276,12 +276,20 @@ late additions with uppercase extensions. Keep separate Git snapshots for tests 
 which input changed. Direct and transitive callers can share an inventory when each parent
 has its own compile glob and the test checks the correct parent type for each caller.
 
+For the [compatibility compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPolicyCompilerContextTests.cs),
+emit the version-specific Config type directly into the fixture package. Keep the candidate and
+historical feeds isolated. Each consumer must still restore from its verified package set, preserve
+its authored lock file and bind the expected type without compiler errors. Use a real SDK pack
+when the producer or package layout is itself under test.
+
 For [repository scans](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs),
 direct response-file edits can share a Git comparison when their directory scopes are disjoint.
 Link each source from outside the edited directories and assert its own symbol, line and owner.
 Keep indirect includes in separate comparisons. Any edit can trigger all automatic files that
 contain an include. Give the safe alias comparison just the production and test projects. Keep
 the nested owner on both sides of the comparison that verifies multi-owner findings.
+Check warning delivery on the existing filtered baseline build. The compiler test that mixes
+solution and response-file owners runs without a progress observer so it also covers that path.
 
 Change only one directory build input per comparison. Both `Directory.Build.props` and
 `Directory.Build.targets` can trigger a repository-wide scan. Test the linked source and an
