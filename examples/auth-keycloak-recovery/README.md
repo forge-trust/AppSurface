@@ -28,6 +28,7 @@ The [fixture generator](https://github.com/forge-trust/AppSurface/blob/main/Auth
 The [round trip](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/AlpineRecoveryTests.cs) removes upstream bindings and moves the original journal and worker inputs aside.
 Inspect `$ROOT/fixtures/amd64` and `arm64` for example job files, pins, manifests, restored bytes and JSON reports.
 The package-only host exports and verifies a first-use candidate, compares the resulting manifest byte for byte, restores both states with their respective history and rejects a wrong manifest pin.
+The synthetic worker creates its contexts under `umask 077`. The driver checks that restore under `022` rejects the changed context without publishing, then succeeds under the original `077`.
 [Negative controls](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/AlpineRecoveryRejectionTests.cs) also exercise substitution, withdrawal, interruptions and rollback.
 These local test records establish no real acquisition, acceptance, native qualification, storage protection or published package result.
 
@@ -38,11 +39,31 @@ The feed needs `ForgeTrust.AppSurface.Auth.Keycloak.$VERSION.nupkg` and its [loc
 Trust the feed and SDK before restore because package builds can execute code.
 Preserve the entire resulting `bin/Release/net10.0` directory and a compatible .NET 10 runtime in the recovery toolchain.
 
+### Preserve the original creation mask
+
+Record the numeric output of `umask` on the original worker at materialization time. Keep it with the owner's independent build record, outside both backups.
+The pinned context digest covers file and directory modes in `context-manifest.json`. Identical file contents can yield a different digest under another mask.
+Use the recorded mask for every `export`, `verify` and `restore`. If the original worker used `022`, replay with `022` inside a private worker tree.
+If the record is missing or the context differs, stop and reconcile with the owner. Never change pins or edit the manifest to make replay pass.
+
+Supply the recorded value as `MATERIALIZATION_UMASK` to the launcher. Keep the worker tree and log directory private (`0700`) and use fresh log files for each job.
+This example creates the logs with mode `0600` and changes the mask only inside the job's subshell.
+
 ```sh
-umask 077
-sh examples/auth-keycloak-recovery/build.sh
-APPSURFACE_RECOVERY_JOB=/private/jobs/export.json dotnet "$OUT/bin/Release/net10.0/RecoveryHost.dll"
+sh examples/auth-keycloak-recovery/build.sh && (
+    set -euC
+    umask 077
+    exec > /private/logs/export-42.json 2> /private/logs/export-42.err
+    case "${MATERIALIZATION_UMASK:?supply the original numeric mask}" in
+        [0-7][0-7][0-7]|0[0-7][0-7][0-7]) ;;
+        *) exit 2 ;;
+    esac
+    umask "$MATERIALIZATION_UMASK"
+    APPSURFACE_RECOVERY_JOB=/private/jobs/export.json dotnet "$OUT/bin/Release/net10.0/RecoveryHost.dll"
+)
 ```
+
+### Configure a job
 
 Use a trusted scheduler to mount one job and the owner inputs read-only. Run on private Unix storage with existing, stable physical parents, no symlinks, aliases, devices, other writers or concurrent permission changes.
 Use absolute paths without traversal or trailing slashes. Use different roots for the artifact, protected history, owner records and every output.
