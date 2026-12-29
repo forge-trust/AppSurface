@@ -21,6 +21,8 @@
     <ProjectReference Include="../ForgeTrust.AppSurface.Auth.Keycloak/ForgeTrust.AppSurface.Auth.Keycloak.csproj" />
     <ProjectReference Include="../../tests/ForgeTrust.AppSurface.Testing/ForgeTrust.AppSurface.Testing.csproj" />
     <Compile Include="*.cs;Tests/*.cs" />
+    <Compile Include="../../examples/auth-keycloak-recovery/*.cs" Exclude="../../examples/auth-keycloak-recovery/Program.cs" LinkBase="Recovery" />
+    <PathPolicyStagedSource Include="../../examples/auth-keycloak-recovery/Program.cs" />
     <Compile Include="../../tests/Shared/PathUnderContractTests.cs" Link="PathUnderContractTests.cs" />
   </ItemGroup>
   <ItemGroup>

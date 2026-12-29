@@ -1,0 +1,48 @@
+#!/bin/sh
+# Disposable synthetic inputs only. Retain package, restore graph and reports outside the checkout.
+set -eu
+umask 077
+: "${ROOT:?absent physical output outside the checkout}" "${NUGET_PACKAGES:?shared producer cache}"
+case "$ROOT" in /*) ;; *) exit 2 ;; esac
+repo=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
+cd "$repo"
+mkdir "$ROOT"
+test "$(cd "$ROOT" && pwd -P)" = "$ROOT"
+case "$ROOT/" in "$repo/"*) exit 2 ;; esac
+export FEED="$ROOT/feed" OUT="$ROOT/host" VERSION=0.0.0-local.1093
+project=Auth/ForgeTrust.AppSurface.Auth.Keycloak
+dotnet pack "$project" -c Release -m:1 --disable-build-servers -p:RestoreLockedMode=true -p:Version="$VERSION" \
+    -p:PackageVersion="$VERSION" -o "$FEED"
+for package in BouncyCastle.Cryptography ZstdSharp.Port; do
+    id=$(printf '%s' "$package" | tr '[:upper:]' '[:lower:]')
+    version=$(jq -er --arg id "$package" '.dependencies["net10.0"][$id].resolved' "$project/packages.lock.json")
+    file="$id.$version.nupkg"
+    cp "$NUGET_PACKAGES/$id/$version/$file" "$FEED/"
+    test "$(openssl dgst -sha512 -binary "$FEED/$file" | openssl base64 -A)" = "$(cat "$NUGET_PACKAGES/$id/$version/$file.sha512")"
+done
+shasum -a 256 "$FEED/ForgeTrust.AppSurface.Auth.Keycloak.$VERSION.nupkg" > "$ROOT/package.sha256"
+PURE_SHA256=$(cut -d ' ' -f 1 "$ROOT/package.sha256")
+export PURE_SHA256
+sh examples/auth-keycloak-recovery/build.sh
+APPSURFACE_RECOVERY_FIXTURES="$ROOT/fixtures" dotnet test "$project.Tests" -c Release -m:2 \
+    -p:RestoreLockedMode=true --disable-build-servers --filter FullyQualifiedName~RecoveryRestoresPendingAndAcceptedOffline
+for arch in amd64 arm64; do
+    cd "$ROOT/fixtures/$arch"
+    for job in export verify pending history accepted; do
+        APPSURFACE_RECOVERY_JOB="$PWD/$job.json" dotnet "$OUT/bin/Release/net10.0/RecoveryHost.dll" > "$job-report.json"
+    done
+    test ! -e external-check
+    cmp external-bundle/manifest.json initial-bundle/manifest.json
+    jq -es 'all(.[]; .Status=="Pending") and (map(.ManifestSha256) | unique | length)==1' \
+        export-report.json verify-report.json pending-report.json >/dev/null
+    jq -e '.Status=="Pending" and .Receipts==0' pending-report.json >/dev/null
+    jq -e '.Status=="Copied" and .Receipts==2' history-report.json >/dev/null
+    jq -e --arg arch "linux/$arch" '.Status=="Accepted" and .Receipts==2 and .Resolution==.Head
+        and .Image.Platform==$arch' accepted-report.json >/dev/null
+    if APPSURFACE_RECOVERY_JOB="$PWD/wrong-pin.json" dotnet "$OUT/bin/Release/net10.0/RecoveryHost.dll" > rejected.json; then
+        exit 1
+    fi
+    jq -e '.Status=="Rejected" and .Code=="InvalidEvidence"' rejected.json >/dev/null
+    test ! -e external-rejected
+    printf '%s synthetic restore passed\n' "$arch"
+done
