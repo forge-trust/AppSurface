@@ -16,7 +16,10 @@ internal static class IntegratedDriver
     /// imageReviewInputs object and one fresh private case directory. Returns the supervised exit code
     /// or 1 on protocol failure. Reuse requires a fresh case and inspection.</summary>
     /// <remarks>Keep all eight live launch inputs alive until the callback returns. The copied comparison
-    /// object neither constructs inspection evidence nor approves a volume. No operator state enters this process.</remarks>
+    /// object neither constructs inspection evidence nor approves a volume. No operator state enters this process.
+    /// The callback captures <paramref name="cancellationToken"/> once and links it to SIGTERM when invoked.
+    /// A cancellation exception during inspection or execution returns 1. If the supervisor returns a stop
+    /// result, the callback publishes it and returns its exit code.</remarks>
     internal static Func<InspectedLaunch, Task<int>> CreateConsumer(string directory, CombinedRun input,
         CombinedBindings bindings, JsonElement imageReviewInputs, CancellationToken cancellationToken)
     {

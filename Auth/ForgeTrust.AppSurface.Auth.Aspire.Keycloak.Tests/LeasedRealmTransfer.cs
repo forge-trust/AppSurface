@@ -33,6 +33,9 @@ internal sealed class LeasedRealmTransfer(string root, TransferReview? authority
 
     /// <summary>Reserve before cold copy. Restore into separate private storage and verify through a
     /// different handler before opening the original. Only the stopped operator may return a receipt.</summary>
+    /// <remarks>Cancellation observed before reservation leaves no active marker. Cancellation during
+    /// cold restore retains the marker without spending the review or opening the original. Once open,
+    /// the operator independently verifies stop and retains ownership for any unverified dispatch.</remarks>
     internal async Task<JsonElement> ExecuteAsync(TransferReview review, RealmAdoptionPlan plan,
         RealmReconcileCredentials bindings, CancellationToken token)
     {

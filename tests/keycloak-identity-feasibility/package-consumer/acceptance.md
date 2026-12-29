@@ -23,7 +23,7 @@ python3 -B "$FIX/first_use.py" --output "$OUT/reader" read --commit "$COMMIT" --
 python3 -B "$FIX/first_use.py" --output "$OUT/reader" "$EVENT"
 ```
 
-The [recorder](../first_use.py) accepts human or agent, cold/mixed/warm cache and offline/online/constrained
+The [recorder](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/first_use.py) accepts human or agent, cold/mixed/warm cache and offline/online/constrained
 network. It reports monotonic elapsed seconds, including retries, and retains UTC and wall seconds for
 comparison. Mark a cache hit at the corresponding step. Keep one machine and boot session. A backwards
 clock stops recording. After a reboot or clock discontinuity preserve the incomplete session, explain
@@ -53,7 +53,7 @@ python3 -B cleanup-stopped-normal.py --receipt "$BUNDLE/$GROUP/run/receipt.json"
 python3 -B candidate_replay.py inventory --pin "$PIN"
 ```
 
-Retain the printed SHA-256 separately. The [runner](../candidate_replay.py) verifies the clean source,
+Retain the printed SHA-256 separately. The [runner](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/candidate_replay.py) verifies the clean source,
 package graph, worker and browser, then stages the external drivers and preparation receipt. It leaves
 the checked, prepared runtime directories in place. A manifest identifies inputs and provides no
 authentication. Trust the reviewed host, operator, drivers and private evidence directory. Keep the exact
@@ -80,18 +80,18 @@ volume, IDs, issuer, approved addresses and unrelated state before mutation. Re-
 the owner before ordinary public startup on that same volume. A mismatch or interrupted write requires
 inspection before retry. Never discover approvals from colliding names or recreate the volume.
 
-The [combined observer](../combined_acceptance.py) accepts independent inputs from the operators.
+The [combined observer](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/combined_acceptance.py) accepts independent inputs from the operators.
 Use the [one-time rehearsal](../integrated-host/README.md#one-time-operator) to test the private handoff.
 The [native synthetic rehearsal](../integrated-host/README.md#what-the-native-rehearsal-checks) uses
 the real macOS ARM64 lease around a private JSON backup and isolated restore. The live authorization,
 exclusive owner and a tested H2 restore remain separate prerequisites. The
-[controlled caller](../test_combined_acceptance.py) shows the provisional Python dictionaries and exact
+[controlled caller](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/test_combined_acceptance.py) shows the provisional Python dictionaries and exact
 field casing. Retain full original receipts privately and hash only nonsecret projections.
 
 | Handoff | Required record |
 | --- | --- |
 | Operator | Reviewed identity with daemon, volume stamp, original realm/client/mapper/broker/user IDs, issuer and unrelated-state hash. Pin the backup, restore proof and plan. Match before/after, ordinary collision rejection, zero writes on incompatibility and preflight, successful adoption and verified stop. |
-| [Runtime](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/alpine-runtime.md) | Pin the reviewed source revision, index, selected platform manifest, config, ordered diff IDs, input images, recipe, policy, plan, update policy, resolution, context and exact [inspection](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/Inspection.cs) file. Use separate native Linux AMD64 and ARM64 records. Only the ARM64 result feeds this launch. |
+| [Runtime](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/alpine-runtime.md) | Pin the reviewed source revision, index, selected platform manifest, config, ordered diff IDs, input images, recipe, policy, plan, update policy, resolution, context and exact [inspection](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak/Inspection.cs) file. Use separate native Linux AMD64 and ARM64 records. Only the ARM64 result feeds this launch. |
 | [Branded launch](../branded-image/README.md) | Supply the live plan and verified evidence **in process** to the public registration. Match the actual launched manifest, wrapper, three-link launch digest, inspected theme baseline and reviewed volume. The serialized inspection is comparison material only. Replace the synthetic Harbor baseline with the real upstream template. Keep Java original, replacement and derived hashes, rendered links, live CSS and recovery evidence. |
 | [Mixed host](../mixed-resource/README.md) | Use public registration without friend access and the approved confidential Skoolit profile. Declare migration, required seed, subject mapping and web. The data volume is `<Keycloak volume>-pg`. Reuse with the original creator after first startup. Keep credentials and socket mounts separate. |
 
@@ -99,7 +99,7 @@ field casing. Retain full original receipts privately and hash only nonsecret pr
 
 At integration, use the [compiled public host](../integrated-host/README.md#public-host-and-observer) with `DatabaseName = "school_portal"`, explicit persistent volume,
 required identity seed, no scaffold users and the reviewed Google binding. Use a 60 s local seed timeout for
-the observer run. Keep the existing 25 s checkpoint waits and one shared 30 s shutdown deadline. The [integrated driver](../integrated-host/IntegratedDriver.cs)
+the observer run. Keep the existing 25 s checkpoint waits and one shared 30 s shutdown deadline. The [integrated driver](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/IntegratedDriver.cs)
 registers the adopted profile and inspected launcher in the same process as the inspection. Await its
 [consumer callback](../integrated-host/README.md#public-host-and-observer) under the original plan lifetime.
 Supply the same independently reviewed `imageReviewInputs` fields at the top level of the observer's
@@ -107,7 +107,7 @@ Supply the same independently reviewed `imageReviewInputs` fields at the top lev
 manifest, ordered layers, capture policy and runtime update policy. Keep the host trust decision separate.
 
 1. Build `CombinedObserver(execution_run_root, owner, review, transfer, inspection, candidate=manifest, observe_launch=inventory)`
-   with the new owner and the exact [receipt snapshot](../replay_environment.py). The callback must read the
+   with the new owner and the exact [receipt snapshot](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/replay_environment.py). The callback must read the
    actual package hashes by package ID and Git source, schema 5 marker, daemon, owned containers, database
    health, volume inspect and launched image independently. Read `sourceImage`, including ordered `DiffIds`,
    from the actual plan. Compare its PostgreSQL binding against the exact `appsurface.postgres` label
@@ -130,7 +130,7 @@ manifest, ordered layers, capture policy and runtime update policy. Keep the hos
    instrumented stop-before-clean proof. Do not use a friend assembly to qualify the public consumer.
 
 The [public host and controlled operator](../integrated-host/README.md) now exercise registration and the
-[observer protocol](../test_combined_inventory.py) offline. The live owner and approved operator run, real
+[observer protocol](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/test_combined_inventory.py) offline. The live owner and approved operator run, real
 image launch, browser and full platform qualification still require their own evidence.
 Record their exact revisions and receipt hashes alongside the stock inventory. Repeat with the
 [authorized published pair](README.md#first-use-and-release-gates) before handing off to the consumer.

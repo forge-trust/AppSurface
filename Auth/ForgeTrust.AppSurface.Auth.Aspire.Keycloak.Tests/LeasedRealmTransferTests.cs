@@ -214,6 +214,30 @@ public sealed class LeasedRealmTransferTests : IDisposable
     }
 
     [MacOSArm64Fact]
+    public async Task CancellationBeforeReservationLeavesNoMarkerOrBackup()
+    {
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            fixture.ExecuteAsync(review, plan, bindings, new CancellationToken(canceled: true)));
+        Assert.False(File.Exists(PathUnder(Root, Custody, Backup)));
+        using var lease = Acquire();
+        Assert.False(lease.HasActive);
+    }
+
+    [MacOSArm64Fact]
+    public async Task CancellationDuringColdRestoreRetainsOwnershipWithoutSpendingTheReview()
+    {
+        using var cancellation = new CancellationTokenSource();
+        fixture.AfterBackup = cancellation.Cancel;
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            fixture.ExecuteAsync(review, plan, bindings, cancellation.Token));
+        Assert.Null(fixture.Server);
+        Assert.True(File.Exists(PathUnder(Root, Custody, Backup)));
+        Assert.False(File.Exists(PathUnder(Root, Custody, Spent)));
+        using var lease = Acquire();
+        Assert.True(lease.HasActive);
+    }
+
+    [MacOSArm64Fact]
     public async Task CancellationAfterDispatchStopsTheServerAndRetainsOwnershipWithoutWriting()
     {
         using var cancellation = new CancellationTokenSource();

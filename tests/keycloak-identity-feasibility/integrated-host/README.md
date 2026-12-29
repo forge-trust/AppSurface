@@ -2,7 +2,7 @@
 
 Use this [#888](https://github.com/forge-trust/AppSurface/issues/888) fixture to test the boundary between
 a one-time operator and a public AppHost. The [operator](#one-time-operator) is confined to the existing
-test assembly with internal access. The [AppHost](IntegratedHost.cs) has no such access. Its only startup
+test assembly with internal access. The [AppHost](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/IntegratedHost.cs) has no such access. Its only startup
 path uses ordinary reconciliation. A retained volume or an unmarked name never authorizes adoption.
 
 ## Offline checks
@@ -20,20 +20,20 @@ DOTNET_ENVIRONMENT=Testing ASPIRE_ALLOW_UNSECURED_TRANSPORT=true \
 (cd "$FIX" && python3 -B -m unittest test_combined_acceptance test_combined_inventory)
 ```
 
-[Program.cs](Program.cs) registers creation and reuse of the application database, with callbacks that throw
+[Program.cs](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/Program.cs) registers creation and reuse of the application database, with callbacks that throw
 if registration reads credentials. It uses stock registration, never builds or starts the app,
-and checks the initial declaration against the independent [fixture profile](ReviewedProfile.cs) with the
+and checks the initial declaration against the independent [fixture profile](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/ReviewedProfile.cs) with the
 reviewed theme name supplied in memory. It also rejects synthetic image substitutions.
 [E13](../package-consumer/README.md#clean-nuget-consumer-e13) separately
 compiles the public graph against the installed package. Neither check launches the image.
 
 ## One-time operator
 
-[RealmTransferRehearsal](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmTransferRehearsal.cs)
+[RealmTransferRehearsal](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmTransferRehearsal.cs)
 uses the [internal adoption operation](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/realm-adoption.md)
-on a pre-existing synthetic test realm. The [scripted tests](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmTransferRehearsalTests.cs)
+on a pre-existing synthetic test realm. The [scripted tests](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmTransferRehearsalTests.cs)
 exercise transport failures on the smaller migration profile. The
-[native rehearsal](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/LeasedRealmTransferTests.cs)
+[native rehearsal](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/LeasedRealmTransferTests.cs)
 uses the actual supervised lease and the confidential Skoolit fixture. There is no live owner,
 authorization store or supported product migration API here. Those decisions remain
 [open](../../../docs/plans/issue-888-keycloak-identity-readiness.md#outstanding-decisions-after-956).
@@ -41,9 +41,9 @@ Never use the disposable adoption driver on the test volume you intend to preser
 
 ### What the native rehearsal checks
 
-The [test owner](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/LeasedRealmTransfer.cs)
+The [test owner](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/LeasedRealmTransfer.cs)
 uses a fresh private test root, a simulated review supplied independently of the request, and a stopped,
-in-memory [Admin API fixture](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/SyntheticRealm.cs).
+in-memory [Admin API fixture](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/SyntheticRealm.cs).
 It acquires the daemon and volume lock before creating the active marker. The marker is opaque to
 the lease and valid only in this isolated test root. Never point this fixture at a shared lease directory.
 
@@ -56,7 +56,7 @@ The owner writes an exclusive spent record for the exact review before the first
 survives lease release. The owner rechecks the backup, restore, spent record and active marker at each
 write and at stop. Interrupted dispatch retains the marker even if the handler stops. On success a new
 lease holder runs ordinary reconciliation against the preserved data and compares the managed digest
-with the [initial public declaration](ReviewedProfile.cs). This proves neither a live stop nor an
+with the [initial public declaration](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/ReviewedProfile.cs). This proves neither a live stop nor an
 authorized migration. The public host does not compile or load the operator.
 
 ### Requirements for a separately authorized transfer
@@ -82,18 +82,19 @@ authorized migration. The public host does not compile or load the operator.
    and reads back the whole plan. The operator compares the original identity again. Google remains
    provider-unverified even when configuration matches.
 5. `StopAndVerifyAsync(transferVerified, token)` must stop only the pre-held owner's workloads, recheck the unchanged volume and
-   verify the stopped inventory under the 30-second deadline, including on cancellation. Only success
-   returns the private JSON handoff. Retain the original record privately. Share only hashes and safe
+   verify the stopped inventory under the 30-second deadline, including on cancellation. After the last await,
+   check the deadline token immediately before clearing ownership. A late stop must leave the marker in place.
+   Only success returns the private JSON handoff. Retain the original record privately. Share only hashes and safe
    outcome codes. On uncertainty keep ownership blocked, inspect the original plan, follow
    [guarded recovery](../../../docs/supervised-keycloak-execution.md#shutdown-and-guarded-recovery)
    and seek fresh review. Never replay an interrupted dispatch, delete data or reconstruct approval by name.
 
 ## Public host and observer
 
-[IntegratedDriver.CreateConsumer](IntegratedDriver.cs) returns the callback for a trusted local
+[IntegratedDriver.CreateConsumer](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/IntegratedDriver.cs) returns the callback for a trusted local
 [branded inspection host](../branded-image/README.md#register-through-the-public-adapter). Compile it with
-`IntegratedHost.cs`, [SeedReceipt.cs](../SeedReceipt.cs), the repository test helpers and the public adapter.
-Use an ordinary assembly name and the single `InspectedLaunch` declaration in [IntegratedHost.cs](IntegratedHost.cs).
+`IntegratedHost.cs`, [SeedReceipt.cs](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/SeedReceipt.cs), the repository test helpers and the public adapter.
+Use an ordinary assembly name and the single `InspectedLaunch` declaration in [IntegratedHost.cs](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/IntegratedHost.cs).
 Omit the standalone probe's duplicate record and both offline entry points. Pass a new private case directory,
 `CombinedRun`, six private callbacks in `CombinedBindings`, the independent image comparison and cancellation.
 The host still needs the ordinary typed administrator binding. Keep transfer authority in the operator.
@@ -134,17 +135,17 @@ Return the awaited exit code. A protocol error returns 1 and withholds startup o
   locally with empty exact URIs. Retain Maven HTTPS authority, exact paths, coordinates, hashes, sizes,
   TLS and no-redirect observations and independent authorization in separate acquisition receipts.
   Keep the derived API distinct from the pristine input. Reserve `runtime-update-policy` for host trust.
-- Start the driver directly as a dedicated child. Enter [observe_public_host](../combined_acceptance.py)
+- Start the driver directly as a dedicated child. Enter [observe_public_host](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/combined_acceptance.py)
   with that child, the case, run and lease directories, independent review and stopped transfer dictionaries,
   frozen candidate, two archive paths keyed by package ID and the private admin binding. See the
-  [controlled caller](../test_combined_inventory.py) for field casing. Set `databaseCreator` to null and omit
+  [controlled caller](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/test_combined_inventory.py) for field casing. Set `databaseCreator` to null and omit
   `originalPostgres` only for creation. For reuse pass both original values. The observer compares the exact
   inspection file and registration including the three independent repair hashes. It publishes only the new
   owner bytes in `start.release` after matching the handoffs. Pin the reviewed operator declaration as
   `adoptedDeclarationSha256`. The worker must report that same `ManagedDigest` and an observed,
   provider-unverified Google configuration at both barriers. For a separately reviewed declaration
   change, pin its exact `workerDeclarationSha256` before launch. Never infer it from worker output.
-- The [live inventory](../combined_inventory.py) reads the default local Docker Desktop socket, marker,
+- The [live inventory](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/combined_inventory.py) reads the default local Docker Desktop socket, marker,
   actual containers, volume metadata, image layers, entrypoint and ordered settings before and after each
   [managed read](../package-consumer/acceptance.md#combined-barriers). The supervisor's read-only volume
   observation supplies the physical root stamp. Compare it to the independent operator record. Docker volume

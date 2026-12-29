@@ -57,6 +57,8 @@ internal interface IRealmTransferOwner
 
     /// <summary>Stop this owner's workloads even on failure. Recheck inventory and the physical volume
     /// within the supplied deadline. Retain the marker if dispatch began without verified readback.</summary>
+    /// <remarks>Check <paramref name="token"/> for cancellation immediately before clearing ownership,
+    /// after the last await. Retain the marker if the deadline expired, even if the stop later succeeds.</remarks>
     Task<bool> StopAndVerifyAsync(bool transferVerified, CancellationToken token);
 }
 
