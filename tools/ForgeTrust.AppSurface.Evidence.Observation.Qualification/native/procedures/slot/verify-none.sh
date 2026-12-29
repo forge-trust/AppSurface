@@ -1,5 +1,5 @@
 [[ $n01 == 0 && $observed == 0 && -s $private/worker-live.json ]] || fail N01-outcome
-[[ $(bounded stat -c %s "$log/n01.stdout") -le 4096 && ! -s $log/n01.stderr ]] || fail N01-console-bound
+[[ $(bounded stat -c %s "$log/n01.stdout") -le 4096 && @SUCCESS_STDERR@ ]] || fail N01-console-bound
 bounded jq -e 'keys==["ClaimKind","CleanupCompleted","Eligibility","ExecutionVerdict","Mode"] and .Mode=="Observation" and .ClaimKind=="ObservationOnly" and .Eligibility=="Informational" and .ExecutionVerdict=="Passed" and .CleanupCompleted==true' "$log/n01.stdout" >/dev/null || fail N01-summary
 absent_accounts
 workspace=/run/appsurface-evidence-$G; slot=$workspace/output/evidence

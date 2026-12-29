@@ -110,7 +110,8 @@ def _identity(value):
     _uint(value["length"], 0, UINT64_MAX)
 
 
-def _descriptor(raw, generation, policy_sha256, account_ids, parent):
+def require_worker_descriptor(raw, generation, policy_sha256, account_ids):
+    """Check the sealed descriptor against the original run, policy and selected accounts."""
     value = _decode(raw, maximum=MAX_DESCRIPTOR_BYTES, terminal_lf=False)
     _object(value, DESCRIPTOR_KEYS)
     worker_uid, worker_gid, subject_uid, subject_gid, _results_gid = account_ids
@@ -128,7 +129,7 @@ def _descriptor(raw, generation, policy_sha256, account_ids, parent):
              and value["provider"] == "github-actions" and value["platform"] == "linux-x64"
              and value["proof_digest"] == "")
     _request(value, generation, policy_sha256)
-    _output_parent(value["output_parent_identity"], parent, worker_uid, worker_gid)
+    _output_parent(value["output_parent_identity"], worker_uid, worker_gid)
     return value
 
 
@@ -163,7 +164,7 @@ def _request(value, generation, policy_sha256):
              and value["descriptor_path"] == run_root + "/worker/worker-control.json")
 
 
-def _output_parent(descriptor_parent, parent, worker_uid, worker_gid):
+def _output_parent(descriptor_parent, worker_uid, worker_gid):
     _object(descriptor_parent, ("device_major", "device_minor", "inode", "uid", "gid"))
     for key in ("device_major", "device_minor"):
         _uint(descriptor_parent[key], 0, UINT32_MAX)
@@ -171,9 +172,6 @@ def _output_parent(descriptor_parent, parent, worker_uid, worker_gid):
     for key in ("uid", "gid"):
         _uint(descriptor_parent[key], 1, UINT32_MAX - 1)
     _require(descriptor_parent["uid"] == worker_uid and descriptor_parent["gid"] == worker_gid)
-    _require(parent["mode"] == 0x41C0 and parent["uid"] == worker_uid and parent["gid"] == worker_gid)
-    _require(all(parent[key] == descriptor_parent[key]
-                 for key in ("device_major", "device_minor", "inode", "uid", "gid")))
 
 
 def _stream(value, raw):
@@ -202,6 +200,12 @@ def _worker_process(process, live, descriptor):
             _uint(number, 1, UINT32_MAX - 1)
             _require(number == expected)
 
+    require_live_worker(live, pid=pid, ticks=process["starttime_ticks"], group=group,
+                        worker_uid=worker_uid, worker_gid=worker_gid)
+
+
+def require_live_worker(live, *, pid, ticks, group, worker_uid, worker_gid):
+    """Match the independent post-exec sample to the retained worker identity."""
     _object(live, ("pid", "uid4", "gid4", "cgroup", "start_time_ticks", "post_exec_image_pinned",
                    "exact_worker_arguments", "ready_protocol_observed"))
     _require(live["pid"] == pid and type(live["pid"]) is int
@@ -210,7 +214,7 @@ def _worker_process(process, live, descriptor):
              and live["ready_protocol_observed"] is False)
     _require(type(live["start_time_ticks"]) is str
              and re.fullmatch(r"[1-9][0-9]{0,19}", live["start_time_ticks"]) is not None
-             and int(live["start_time_ticks"]) == process["starttime_ticks"])
+             and int(live["start_time_ticks"]) == ticks)
     for key, expected in (("uid4", worker_uid), ("gid4", worker_gid)):
         _require(type(live[key]) is str and re.fullmatch(r"[1-9][0-9]{0,9}(?::[1-9][0-9]{0,9}){3}", live[key]) is not None)
         ids = tuple(int(item) for item in live[key].split(":"))
@@ -288,7 +292,11 @@ def require_slot_identity(*, descriptor_raw, kernel_raw, generation, policy_sha2
         _identity(parent)
         _require(type(stdout) is bytes and type(stderr) is bytes
                  and stdout == b"" and 0 < len(stderr) <= 2048)
-        descriptor = _descriptor(descriptor_raw, generation, policy_sha256, account_ids, parent)
+        descriptor = require_worker_descriptor(descriptor_raw, generation, policy_sha256, account_ids)
+        descriptor_parent = descriptor["output_parent_identity"]
+        _require(parent["mode"] == 0x41C0 and parent["uid"] == worker_uid and parent["gid"] == worker_gid)
+        _require(all(parent[key] == descriptor_parent[key]
+                     for key in ("device_major", "device_minor", "inode", "uid", "gid")))
         _kernel(kernel_raw, generation=generation, descriptor=descriptor, descriptor_raw=descriptor_raw,
                 stdout=stdout, stderr=stderr, live=live)
         return descriptor

@@ -82,3 +82,50 @@ def slot_identity(stderr=b"slot allocation failed\n"):
         "generation": GENERATION, "policy_sha256": POLICY, "account_ids": ACCOUNT_IDS,
         "parent": parent, "stdout": stdout, "stderr": stderr, "live": live,
     }
+
+
+SHUTDOWN = ("N10", "N11", "N12")
+
+
+def shutdown_members(case, members, data, descriptor):
+    """Supply independent examples of a pending reply, stalled worker and surviving output holder."""
+    ctl = dict(stage="WorkerTerminalTaskCompleted", operation=None, error_kind="Unknown", diagnostic_code=None)
+    failure = dict(schema="evidence-native-observation-failure-v4", phase="ServerRun", error_kind="Admission",
+                   diagnostic_code="ASEVD410", account_failure=None, custody_failure=None, control_failure=ctl)
+    if case == "N10":
+        stderr, code, status = b"", 2, 15
+        del members["negative-descriptor.json"]
+        failure.update(phase="WorkerStart", error_kind="Cancelled", diagnostic_code=None, control_failure=None)
+        observation = dict(late_job="/org/freedesktop/systemd1/job/17", start_published=False, start_cancelled=True)
+    elif case == "N11":
+        stderr, code, status = (b"ASEVDOBS-ENTERED:N11\nProcess terminated. Owned Evidence callback or write "
+                                b"remained active after its bounded grace.\n"), 3, 6
+        observation = dict(callback="resolve", grace_seconds=5, ready_to_terminal_ms=15076,
+                           wait_committed=True, disposer_invoked=False)
+    else:
+        stderr, code, status = b"ASEVDOBS-CHILD:127\n", 1, 0
+        observation = dict(child_pid=127, child_ticks=987699, child_group=GROUP, group_inode=1254,
+                           populated_after_exit=True, output_joined_at_exit=False)
+        result = dict(ClaimKind="ObservationOnly", Eligibility="Informational", ExecutionVerdict="Passed",
+                      Mode="Observation")
+        members["logs/n01.stdout"] = encode(dict(result, CleanupCompleted=True), lf=True)
+        manifest = dict(result, Metrics=dict(CleanupCompleted=True), ResourceResults=[], ProducerResults=[])
+        hashes = b""
+        for name, value in (("plan", {"resources": []}), ("manifest", manifest), ("summary", result)):
+            raw = encode(value)
+            members[f"raw-evidence-{name}.json"] = raw
+            hashes += f"{digest(raw)}  evidence-{name}.json\n".encode()
+        members["final-files.sha256"] = hashes
+    frame = dict(schema="issue779-shutdown-v1", control=case, generation=GENERATION,
+                 source=descriptor["subject_revision"], base=descriptor["base_revision"],
+                 workflow=descriptor["workflow_identity"], entry_sha256=descriptor["entry_sha256"],
+                 policy_sha256=POLICY, descriptor_sha256=None if case == "N10" else digest(data["descriptor_raw"]),
+                 accounts=list(ACCOUNT_IDS), pid=123, ticks=987654, unit=descriptor["unit"], status=status, code=code,
+                 stopped="failed" if case == "N11" else "inactive", stops=2, group_empty=True, stdout_eof=True,
+                 stderr_eof=True, stderr_bytes=len(stderr), stderr_sha256=digest(stderr), observation=observation,
+                 native_authority=False)
+    members["logs/n01.stderr"] = encode(frame, lf=True)
+    if case != "N12":
+        members["logs/n01.stderr"] += (encode(failure, lf=True)
+            + b"ASEVD410: The protected empty Observation execution or final cleanup could not be established."
+              b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n")

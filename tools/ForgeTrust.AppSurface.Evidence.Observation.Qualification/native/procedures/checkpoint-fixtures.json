@@ -19,5 +19,14 @@
   },
   "N09": {
     "scriptSha256": "161fe57ecd40c1086faf7bae06797b879c9ef68851cf5ba1adab934d80fc64b7"
+  },
+  "N10": {
+    "scriptSha256": "2a7e845f604ae6fbe0c7719d52db836c774f2435a53ccb886b53beae43427eeb"
+  },
+  "N11": {
+    "scriptSha256": "44080359ca7f68776fab3269b4cd41ebef8ee312fc4d3b2feaffca9f243965f0"
+  },
+  "N12": {
+    "scriptSha256": "9ce8bdef59026a702bab9096d64f660172a86b825e0744d4bd0faa2d79c19904"
   }
 }

@@ -132,6 +132,9 @@ internal static partial class EvidenceObservationWorkerExecution
                 root = null;
                 return manifest;
             }).ConfigureAwait(false);
+#if EVIDENCE_PRIVATE_N12
+            EvidenceN12.StartDescendant();
+#endif
             workerPhase = LinuxObservationWorkerPhase.Exit;
             var finalAllowance = worker.JobRemaining;
             var stoppingLimit = TimeSpan.FromSeconds(descriptor.StoppingSeconds);
@@ -215,14 +218,37 @@ internal static partial class EvidenceObservationWorkerExecution
     internal static async Task<EvidencePlan> ResolveProtectedInputsAsync(EvidenceWorkerExecution execution,
         EvidenceLinuxWorkerDescriptor descriptor, CancellationToken callerCancellation)
     {
+#if EVIDENCE_PRIVATE_N11
+        // If a live callback is ever disposed, the extra marker invalidates the observation.
+        if (!execution.RegisterDisposer(_ =>
+        {
+            Console.Error.WriteLine(LinuxObservationWorkerFailure.DisposerInvoked);
+            return ValueTask.CompletedTask;
+        })) throw new InvalidOperationException("N11 requires a registered disposer.");
+#endif
         var resolved = await execution.ExecuteAsync(EvidenceRunStage.Admission,
             TimeSpan.FromSeconds(descriptor.AdmissionSeconds),
+#if EVIDENCE_PRIVATE_N11
+            StallInputFactory,
+#else
             token => new ValueTask<EvidencePlan>(EvidenceObservationWorkerInputs.ResolveAsync(descriptor, token)),
+#endif
             callerCancellation).ConfigureAwait(false);
         if (resolved.Outcome != EvidenceWorkerStageOutcome.Passed)
             throw execution.TerminalException as EvidenceAdmissionException
                 ?? new EvidenceAdmissionException("ASEVD403", "Protected input resolution failed.");
         return resolved.Value!;
+#if EVIDENCE_PRIVATE_N11
+
+        static ValueTask<EvidencePlan> StallInputFactory(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Console.Error.WriteLine(LinuxObservationWorkerFailure.CallbackEntered);
+            // Intentionally synchronous. Only the ordinary stopping grace may terminate this callback.
+            Thread.Sleep(Timeout.Infinite);
+            throw new InvalidOperationException("N11 callback returned.");
+        }
+#endif
     }
 
     /// <summary>Fits the two remaining worker stages and cleanup and collection reserves into the original job.</summary>

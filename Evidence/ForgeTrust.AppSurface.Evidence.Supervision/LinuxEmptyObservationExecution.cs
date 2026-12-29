@@ -36,7 +36,7 @@ internal static partial class LinuxEmptyObservationExecution
             () => server?.FirstFailure, () => workspace?.FirstCustodyFailure);
         var failed = false;
         var resourceCloser = new ResourceCloser(currentPhase => phase = currentPhase, Record);
-        string? workerFailureMarker = null;
+        string? workerDiagnostic = null;
 #if EVIDENCE_PRIVATE_N05 || EVIDENCE_PRIVATE_N06
         byte[]? slotSetup = null;
 #endif
@@ -67,7 +67,11 @@ internal static partial class LinuxEmptyObservationExecution
             phase = EvidenceNativeObservationPhase.WorkerCreate;
             worker = LinuxWorkerProcess.Create(input, owner, accounts, workspace, listener, job.Token);
             phase = EvidenceNativeObservationPhase.WorkerStart;
+#if EVIDENCE_PRIVATE_N10
+            await worker.CancelPendingStartAsync(job.Token).ConfigureAwait(false);
+#else
             await worker.StartAsync(job.Token).ConfigureAwait(false);
+#endif
             phase = EvidenceNativeObservationPhase.ServerCreate;
             server = LinuxEmptyObservationControlServer.Create(input, owner, accounts, workspace, listener, worker, job.Token);
             // Both paths join the same transfer with the original owners. Register before dispatch.
@@ -83,6 +87,9 @@ internal static partial class LinuxEmptyObservationExecution
             server.RequireSuccessfulCompletion(job.Token);
             phase = EvidenceNativeObservationPhase.WorkerExit;
             await worker.WaitForExitAsync().ConfigureAwait(false);
+#if EVIDENCE_PRIVATE_N12
+            await worker.ObserveDescendantAsync(job.Token).ConfigureAwait(false);
+#endif
             phase = EvidenceNativeObservationPhase.WorkerStop;
             await worker.StopAndJoinAsync().ConfigureAwait(false);
             phase = EvidenceNativeObservationPhase.WorkerCompletion;
@@ -117,7 +124,7 @@ internal static partial class LinuxEmptyObservationExecution
             failed |= !await resourceCloser.DrainServerAndWorkerAsync(() => serverLifetime?.Cancel(), listener,
                 serverTask, worker is null ? null : worker.StopAndJoinAsync).ConfigureAwait(false);
             if (failed && !resourceCloser.HasFatalServerFault && worker is not null && owner is not null)
-                workerFailureMarker = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
+                workerDiagnostic = CaptureWorkerFailureMarker(owner.RequireControlIdentity,
                     () => worker.Output, cleanupToken);
 #if EVIDENCE_PRIVATE_SLOT
 #if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
@@ -125,7 +132,7 @@ internal static partial class LinuxEmptyObservationExecution
 #endif
             // Observe the retained objects only after the original joins, before custody can change them.
             // The existing bounded writer publishes the records after cleanup. No proof changes the run failure.
-            if (failed && !resourceCloser.HasFatalServerFault && slotSetup is not null && workerFailureMarker is not null
+            if (failed && !resourceCloser.HasFatalServerFault && slotSetup is not null && workerDiagnostic is not null
                 && input is not null && owner is not null && accounts is not null && workspace is not null
                 && worker is not null && server is not null)
             {
@@ -140,10 +147,20 @@ internal static partial class LinuxEmptyObservationExecution
                     var streams = LinuxSlotNegativeObservation.EncodeJoinedOutput(
                         LinuxRunWorkspace.SlotCase, worker.Output ?? throw Rejected());
                     owner.RequireControlIdentity(cleanupToken);
-                    workerFailureMarker = string.Join('\n', System.Text.Encoding.UTF8.GetString(slotSetup),
+                    workerDiagnostic = string.Join('\n', System.Text.Encoding.UTF8.GetString(slotSetup),
                         System.Text.Encoding.UTF8.GetString(inspection), System.Text.Encoding.UTF8.GetString(kernel.Bytes),
-                        System.Text.Encoding.UTF8.GetString(streams), workerFailureMarker);
+                        System.Text.Encoding.UTF8.GetString(streams), workerDiagnostic);
                 });
+            }
+#endif
+#if EVIDENCE_PRIVATE_SHUTDOWN
+            // Join before sampling. Only a clean, verified Observation may carry the N12 record.
+            if (!resourceCloser.HasFatalServerFault && worker is not null && owner is not null
+                && input is not null && workspace is not null && accounts is not null)
+            {
+                resourceCloser.Close(EvidenceNativeObservationPhase.WorkerJoin, () =>
+                    workerDiagnostic = worker.CaptureShutdown(input, owner, accounts, workspace,
+                        server, failed, cleanupToken));
             }
 #endif
             var clock = TimeProvider.System;
@@ -162,15 +179,15 @@ internal static partial class LinuxEmptyObservationExecution
                     return owner.SampleCleanupBudget();
                 }, serverLifetime, job, owner, input, backend);
             }
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
-            // A cancellation receipt additionally requires ordinary root custody, account
-            // deletion and actual owner closes. The supervisor still returns failure.
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12
+            // A cancellation or descendant receipt additionally requires ordinary root custody, account
+            // deletion and actual owner closes. The original verdict is unchanged.
             var budget = await CloseResourcesAsync().ConfigureAwait(false);
             if (custody is not null && !resourceCloser.Failed)
-                await ReportWorkerFailureAsync(workerFailureMarker,
+                await ReportWorkerDiagnosticAsync(workerDiagnostic,
                     static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock, budget).ConfigureAwait(false);
 #else
-            await ReportAfterCleanupAsync(CloseResourcesAsync(), workerFailureMarker,
+            await ReportAfterCleanupAsync(CloseResourcesAsync(), workerDiagnostic,
                 static (text, ct) => Console.Error.WriteLineAsync(text, ct), clock).ConfigureAwait(false);
 #endif
         }
@@ -182,7 +199,7 @@ internal static partial class LinuxEmptyObservationExecution
         string? marker, Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine, TimeProvider clock)
     {
         var budget = await cleanup.ConfigureAwait(false);
-        await ReportWorkerFailureAsync(marker, writeLine, clock, budget).ConfigureAwait(false);
+        await ReportWorkerDiagnosticAsync(marker, writeLine, clock, budget).ConfigureAwait(false);
     }
 
     /// <summary>Returns the original detached data only after cleanup, caller cancellation and run failure checks.</summary>
@@ -209,10 +226,10 @@ internal static partial class LinuxEmptyObservationExecution
         catch (Exception error) when (Recoverable(error)) { return null; }
     }
 
-    /// <summary>Writes a previously captured worker-failure marker after custody transfer and resource cleanup.</summary>
+    /// <summary>Writes the captured worker diagnostic after custody transfer and resource cleanup.</summary>
     /// <remarks>Owner disposal cancels its borrowed token. Give the write only the unused part of the original
-    /// monotonic budget. Writers may block, so cleanup must finish first. Diagnostic faults preserve the worker failure.</remarks>
-    internal static async ValueTask ReportWorkerFailureAsync(string? marker,
+    /// monotonic budget. Writers may block, so cleanup must finish first. Diagnostic faults preserve the worker verdict.</remarks>
+    internal static async ValueTask ReportWorkerDiagnosticAsync(string? marker,
         Func<ReadOnlyMemory<char>, CancellationToken, Task> writeLine, TimeProvider clock,
         (long StartedAt, TimeSpan Remaining) budget)
     {
