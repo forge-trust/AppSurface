@@ -531,7 +531,7 @@ public sealed class LinuxEmptyObservationExecutionTests
             LinuxEmptyObservationExecution.RequireFinalClose(clock, budget.StartedAt, budget.Remaining));
         clock.Advance(1);
         using var writer = new StringWriter();
-        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync("ASEVDOBS:Collect:Io", writer.WriteLineAsync, clock, budget);
+        await LinuxEmptyObservationExecution.ReportWorkerDiagnosticAsync("ASEVDOBS:Collect:Io", writer.WriteLineAsync, clock, budget);
         Assert.Empty(writer.ToString());
     }
 

@@ -251,16 +251,19 @@ public sealed class SupervisionWorkerLifetimeTests
 
         using var registration = captureOutsideContext
             ? startup.Register(Reenter, null) : startup.UnsafeRegister(Reenter, null);
-        var cancel = Task.Run(caller.Cancel);
+        // Cancel blocks on release and StopAsync blocks on registration disposal. Keep both
+        // off the pool so the test continuation can observe finalization and signal release.
+        const TaskCreationOptions blocking = TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach;
+        var cancel = Task.Factory.StartNew(caller.Cancel, CancellationToken.None, blocking, TaskScheduler.Default);
         Task? stop = null;
         try
         {
             Assert.True(await entered.Task.WaitAsync(TimeSpan.FromSeconds(2)));
-            stop = Task.Run(() => owner.StopAsync(() => Task.CompletedTask, () =>
+            stop = Task.Factory.StartNew(() => owner.StopAsync(() => Task.CompletedTask, () =>
             {
                 finalized.TrySetResult();
                 return Task.CompletedTask;
-            }));
+            }), CancellationToken.None, blocking, TaskScheduler.Default).Unwrap();
             await finalized.Task.WaitAsync(TimeSpan.FromSeconds(2));
             Assert.False(callbackExited.Task.IsCompleted);
             Assert.False(owner.StopJoined);

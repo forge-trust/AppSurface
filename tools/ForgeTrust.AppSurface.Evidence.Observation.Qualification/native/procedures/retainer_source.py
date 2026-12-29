@@ -22,7 +22,7 @@ NONE = (
 PRIVATE_RETAINER = (NONE[0], "f1283ace6b791125a575f2881a486ca12380031712818f98ccafe4623bdfb5ca")
 RETAINERS = {
     "None": NONE,
-    **dict.fromkeys(("N04", "N05", "N06", "N07", "N08", "N09"), PRIVATE_RETAINER),
+    **dict.fromkeys(("N04", "N05", "N06", "N07", "N08", "N09", "N10", "N11", "N12"), PRIVATE_RETAINER),
 }
 
 

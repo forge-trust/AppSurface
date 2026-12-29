@@ -54,6 +54,10 @@ internal sealed class EvidenceWorkerTestInterruptionException(string message) : 
 /// </summary>
 internal sealed class EvidenceWorkerExecution
 {
+    /// <summary>Terminal reason when an owned callback or write outlives the stopping grace.</summary>
+    internal const string CallbackGraceExpired =
+        "Owned Evidence callback or write remained active after its bounded grace.";
+
     private readonly object _gate = new();
     private readonly IEvidenceExecutionSupervisor _supervisor;
     private readonly TimeProvider _timeProvider;
@@ -681,7 +685,7 @@ internal sealed class EvidenceWorkerExecution
         {
             var callbackJoins = Task.WhenAll(tasks.Select(SettleIgnoringCallbackFailureAsync));
             if (!await WaitWithinStopDeadlineAsync(callbackJoins, stopStartedAt, grace).ConfigureAwait(false))
-                throw _fatalTermination("Owned Evidence callback or write remained active after its bounded grace.");
+                throw _fatalTermination(CallbackGraceExpired);
             await callbackJoins.ConfigureAwait(false);
         }
         catch

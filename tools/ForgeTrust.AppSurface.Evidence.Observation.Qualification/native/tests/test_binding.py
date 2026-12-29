@@ -24,7 +24,11 @@ from . import REPOSITORY, ROOT
 HEAD = "1" * 40
 SHA = "2" * 64
 OTHER = "3" * 64
-EXPECTED_PRIVATE_SELECTORS = ("N04", "N05", "N06", "N07", "N08", "N09")
+EXPECTED_PRIVATE_FAMILIES = {
+    "SLOT": ("N04", "N05", "N06", "N07", "N08", "N09"),
+    "SHUTDOWN": ("N10", "N11", "N12"),
+}
+EXPECTED_PRIVATE_SELECTORS = tuple(case for cases in EXPECTED_PRIVATE_FAMILIES.values() for case in cases)
 
 
 def capture_model():
@@ -137,7 +141,7 @@ class CaptureTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
-    def test_msbuild_properties_define_each_private_selector_and_common_slot_symbol(self):
+    def test_msbuild_properties_define_each_private_selector_and_family_symbol(self):
         root = ET.parse(ROOT.parent / "ObservationQualification.props").getroot()
         definitions = {}
         for element in root.findall("./PropertyGroup/DefineConstants"):
@@ -145,8 +149,8 @@ class BuildTests(unittest.TestCase):
             self.assertIsNotNone(match)
             definitions[match.group(1)] = element.text
         self.assertEqual({
-            case: f"$(DefineConstants);EVIDENCE_PRIVATE_SLOT;EVIDENCE_PRIVATE_{case}"
-            for case in EXPECTED_PRIVATE_SELECTORS
+            case: f"$(DefineConstants);EVIDENCE_PRIVATE_{family};EVIDENCE_PRIVATE_{case}"
+            for family, cases in EXPECTED_PRIVATE_FAMILIES.items() for case in cases
         }, definitions)
         error = root.find("./Target[@Name='ValidateEvidencePrivateQualification']/Error")
         self.assertIsNotNone(error)

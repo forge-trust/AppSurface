@@ -360,7 +360,7 @@ internal sealed class LinuxProcessIdentity : IDisposable
 
     /// <summary>Gets the originally selected PID; this value alone does not prove it remains live.</summary>
     internal uint Pid => _initial.Stat.Pid;
-#if EVIDENCE_PRIVATE_SLOT
+#if EVIDENCE_PRIVATE_SLOT || EVIDENCE_PRIVATE_SHUTDOWN
     /// <summary>Gets the retained original proc sample as detached observation data.</summary>
     /// <remarks>This snapshot is usable only after the original owner and joined-worker guards.</remarks>
     internal LinuxProcessSample SampledFacts => _initial;
@@ -624,6 +624,10 @@ internal sealed class LinuxProcessIdentity : IDisposable
     private struct ProcFileSystem { [FieldOffset(0)] internal long Type; }
     [DllImport("libc", EntryPoint = "fstatfs", SetLastError = true)]
     private static extern int FstatFs(SafeFileHandle handle, out ProcFileSystem value);
+#if EVIDENCE_PRIVATE_N12
+    /// <summary>Requires the output holder to run with a non-root, unchanged real and effective user.</summary>
+    internal static bool IsUnprivilegedHolder => GetUid() is > 0 and < uint.MaxValue && GetUid() == GetEffectiveUid();
+#endif
     [DllImport("libc", EntryPoint = "getuid")] private static extern uint GetUid();
     [DllImport("libc", EntryPoint = "geteuid")] private static extern uint GetEffectiveUid();
 }

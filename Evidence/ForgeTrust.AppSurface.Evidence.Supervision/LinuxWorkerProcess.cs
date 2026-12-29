@@ -15,7 +15,7 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 /// PhysicallySettled permits subsequent custody work after failure; it is not successful execution,
 /// artifact custody, account deletion permission, worker admission or accepted consumer proof.
 /// </remarks>
-internal sealed class LinuxWorkerProcess : IAsyncDisposable
+internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
 {
     private static readonly TimeSpan UnitPollInterval = TimeSpan.FromMilliseconds(25);
     private readonly object _gate = new();
@@ -183,7 +183,7 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
         var output = _settlement.JoinedOutput;
         if (_worker is null || monitor?.IsCompletedSuccessfully != true || terminal is null || output is null)
             throw LinuxSystemdBackend.InvalidControl();
-        var readyDescriptorSha256 = server.RequireNegativeReadyDescriptor(input, owner, accounts, workspace, this, token);
+        var readyDescriptorSha256 = server.RequireCommittedReadyDescriptor(input, owner, accounts, workspace, this, token);
         return LinuxNegativeKernelObservation.CreateDetached(owner.RunId, _worker.SampledFacts,
             terminal, group, output, readyDescriptorSha256, token);
     }
@@ -286,6 +286,8 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             _pipes = LinuxOutputPipes.Create();
 #if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
             _cancellationPhase = _pipes.ObserveCancellationPhase();
+#elif EVIDENCE_PRIVATE_N12
+            _pipes.ObserveDescendant();
 #endif
             _ = _pipes.BeginCollectAsync(_outputDeadline.Token);
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(_jobDeadline.Token);
@@ -316,7 +318,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                 {
                     RequireActive(ct);
                     Interlocked.Exchange(ref _dispatchAttempted, 1); // Before ambiguous OS I/O.
+#if EVIDENCE_PRIVATE_N10
+                    return HoldStartReplyAsync(_backend.StartWorkerAsync(_recipe, ct), ct);
+#else
                     return _backend.StartWorkerAsync(_recipe, ct);
+#endif
                 }, startup.Token).ConfigureAwait(false);
             }
             finally { _pipes.CloseWriteCopies(); } // The original FD-transfer/start task is joined.
@@ -340,31 +346,22 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
                 if (_lifetime.IsClosed) throw LinuxSystemdBackend.InvalidControl();
                 // The entire startup remains reserved until this original async task is retained.
                 // There is no separate result TCS that could publish before the monitor really joins.
-                _settlement.Monitor = MonitorExitAsync(dispatch.Task, _jobDeadline.Token);
+                _settlement.StartExitMonitor(dispatch.Task, ObserveNaturalExitAsync,
+                    _owner.RequireControlIdentity, _jobDeadline.Token);
             }
             dispatch.TrySetResult(); // Native monitor work dispatches only outside the ownership lock.
         }
         catch { _settlement.Fail(); throw; }
     }
 
-    private async Task<LinuxUnitProperties> MonitorExitAsync(Task dispatch, CancellationToken token)
-    {
-        await dispatch.ConfigureAwait(false);
-        try
+    private Task<LinuxUnitProperties> ObserveNaturalExitAsync(CancellationToken token) =>
+        WaitForNaturalTerminalAsync(_recipe!, _worker!.Pid, ct =>
         {
-            var facts = await WaitForNaturalTerminalAsync(_recipe!, _worker!.Pid, ct =>
-            {
-                // The worker may exit naturally: owner/input remain live, proc liveness is not demanded here.
-                _owner.RequireCleanupLaunchInput(_input, ct);
-                RequireOutputNotFailed();
-                return _observations!.ReadUnitAsync(Unit, ct);
-            }, token).ConfigureAwait(false);
-            _owner.RequireControlIdentity(token);
-            _settlement.NaturalTerminal = facts;
-            return facts;
-        }
-        catch { _settlement.Fail(); throw LinuxSystemdBackend.InvalidControl(); }
-    }
+            // The worker may exit naturally: owner/input remain live, proc liveness is not demanded here.
+            _owner.RequireCleanupLaunchInput(_input, ct);
+            RequireOutputNotFailed();
+            return _observations!.ReadUnitAsync(Unit, ct);
+        }, token);
 
     /// <summary>Waits for a matching running unit and rejects a terminal result before worker capture.</summary>
     /// <param name="recipe">The selected worker's expected unit policy.</param>
@@ -431,7 +428,11 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             _containmentUnavailable = true;
             _settlement.Fail();
         }
+#if EVIDENCE_PRIVATE_N10
+        await _pending.StopAsync(StopPendingUnitAsync, deadline.Token).ConfigureAwait(false);
+#else
         await _pending.StopAsync(StopSelectedUnitAsync, deadline.Token).ConfigureAwait(false);
+#endif
     }
 
     /// <summary>Links containment to the original owner teardown or returns an already-cancelled deadline.</summary>
@@ -505,6 +506,9 @@ internal sealed class LinuxWorkerProcess : IAsyncDisposable
             var unitJoined = IsStoppedOriginalMain(_recipe!, stopped, _worker?.Pid, StopsJoined());
             var finalGroup = LinuxCgroupProbe.Read(Unit, _cleanupDeadline!.Token);
             var groupJoined = LinuxAccountUtility.GroupEmpty(finalGroup);
+#if EVIDENCE_PRIVATE_SHUTDOWN
+            if (unitJoined && groupJoined) _joinedUnit = stopped;
+#endif
             return (unitJoined, groupJoined);
         }
 
