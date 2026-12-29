@@ -75,7 +75,13 @@ public sealed partial class AlpineResolutionTests
                 break;
             case "wrong-receipt": Write(job.PinsFile, pins with { Resolution = wrong }); break;
             case "wrong-context": Write(job.PinsFile, pins with { Context = wrong }); break;
-            case "duplicate-property": File.WriteAllText(job.PinsFile, """{"Context":"a","Context":"b"}"""); break;
+            case "duplicate-property":
+                Assert.Equal(exported.Context, pins.Context);
+                var valid = File.ReadAllText(job.PinsFile);
+                var duplicate = valid.Insert(valid.LastIndexOf('}'), $",\"Context\":{JsonSerializer.Serialize(pins.Context)}");
+                File.WriteAllText(job.PinsFile, duplicate);
+                Assert.Throws<JsonException>(() => RetentionStore.Read<Pins>(job.PinsFile));
+                break;
             case "missing-history": Directory.Delete(owner.History); break;
             case "unconfirmed-first-use": Write(job.StateFile, owner.State with { Head = "" }); break;
             default: throw new ArgumentOutOfRangeException(nameof(mutation));

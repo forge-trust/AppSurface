@@ -10,9 +10,12 @@ It can establish the identity of retained bytes. It cannot repeat a live probe, 
 
 ## Try a synthetic restore
 
-On Unix with the [pinned SDK](https://github.com/forge-trust/AppSurface/blob/main/global.json), shared developer cache, `jq`, OpenSSL and `shasum`, from the checkout run
+Use Unix with the [pinned SDK](https://github.com/forge-trust/AppSurface/blob/main/global.json), `jq`, OpenSSL and `shasum`.
+The producer needs a NuGet cache populated with the [locked dependencies](https://github.com/forge-trust/AppSurface/blob/main/Auth/ForgeTrust.AppSurface.Auth.Keycloak/packages.lock.json).
+If your shared cache is elsewhere, set `NUGET_PACKAGES` to its absolute path before running these commands from the checkout.
 
 ```sh
+export NUGET_PACKAGES="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
 ROOT="$(mktemp -d)/proof"
 ROOT="$(cd "$(dirname "$ROOT")" && pwd -P)/proof"
 export ROOT
