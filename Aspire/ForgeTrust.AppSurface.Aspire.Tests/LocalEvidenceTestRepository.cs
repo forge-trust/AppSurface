@@ -116,7 +116,7 @@ internal record LocalEvidenceTestRepository(string Root, string Head)
     internal static async Task<string> GitAsync(string workingDirectory, params string[] arguments)
     {
         // Supply the author and disable signing and hooks per commit without writing shared configuration.
-        IReadOnlyList<string> command = arguments is ["commit", ..]
+        IReadOnlyList<string> command = arguments is ["commit" or "commit-tree", ..]
             ? ["-c", "user.email=evidence-tests@example.invalid", "-c", "user.name=Evidence Tests",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + TestPathUtils.PathUnder(workingDirectory, "no-hooks"),
                 .. arguments]

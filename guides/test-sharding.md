@@ -273,6 +273,11 @@ environment. Evaluate the project once in that process and let the producer run 
 and execution for each filter. The [coverage reload fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageReloadSdkTests.cs)
 uses both frameworks for driver selection and conflicting settings. Exercise each refusal once
 with the SDK and keep both drivers in the [workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunReloadTests.cs).
+Start each driver's multi-target cases with the mixed-settings build. Its restore selects both
+frameworks even if a single-target case ran first. Reuse that restore for the explicit build
+and the selected-framework rewrite. Reset the settings file to unset before each rewrite so
+a stale plan would inject the wrong default. Exercise each explicit settings pair once with
+real hosts and keep both driver combinations in the workflow tests.
 The path cases and both single-target driver launches share one build. Keep their VSTest hosts,
 environment observations and coverage reports separate. Restore the single target before the first case. Reusing a multi-target
 restore can leave VSTest without its adapter, even when the command exits successfully.
@@ -308,8 +313,11 @@ where restore first reveals the target separate so the initial traversal must st
 Check the two-framework ordering restore once with no response files. A separate graph
 can exercise the caller that needs its own restore alongside the other isolated callers.
 For transitive dependencies, route both clients through the same bridge and check which
-assembly supplied the nested type. Verify the ordering decision for unselected nested projects
-directly against the [capture plan](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyCapturePlan.cs).
+assembly supplied the nested type. Check the flat graph and the graph with unselected nested
+projects against the [capture plan](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyCapturePlan.cs).
+Use the real SDK for the graph with a selected parent and assert both batch counts and individual
+captures. To compare early imports, put the same independent owner in an individual build and
+a traversal. Keep its props in its own directory and verify both package and generated sources.
 Keep co-located selected projects in a different directory from co-located dependencies.
 For custom imports, give each condition its own library, then include a consumer of both
 libraries. Only the two ordinary peers should enter the batch.
@@ -348,6 +356,9 @@ stops at the first invalid approval, before compiling the baseline.
 Run repository comparisons through the validator entry point with a fresh console per invocation.
 Each comparison still creates real Git snapshots and starts its own SDK processes. Keep executable
 tests for help, success, findings and check errors so the exit codes and output streams stay covered.
+For file-based scripts, a legacy call shared by the shebang baseline and the commented revision
+proves both were compiled. Check the new script call and the newly included file separately.
+Use the same locked self-comparison for existing findings and generated debug documents.
 The `path-policy` host runs the compiler and [repository scan](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryPathPolicyTests.cs)
 collections on the two existing xUnit threads. The `native-consumer` host runs
 [local evidence tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs)
@@ -355,6 +366,10 @@ that need exclusive access to process state. These fixtures can share a successf
 identity only when their local [SDK pin](https://github.com/forge-trust/AppSurface/blob/main/global.json), launcher, environment and command options
 match. Changes to the pin or SDK search paths require live queries. Recheck binary hashes, Git
 state and configuration on every capture.
+When a test only advances the comparison ref, copy the template's empty child commit with
+the repository. Update the private ref from the expected baseline without checking out another
+branch. For queue tests, create the archive and receipt once, then check their bytes after
+cancellation or refusal. Exercise reuse while the producer slots are occupied.
 
 Within a [local evidence workflow test](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/LocalEvidenceWorkflowTests.cs),
 use a verified replacement pass as the baseline for the next input change. Change one input

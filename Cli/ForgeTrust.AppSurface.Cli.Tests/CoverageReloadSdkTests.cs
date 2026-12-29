@@ -25,27 +25,18 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
 
     /// <summary>Checks both frameworks and the launch environment with each real coverage driver.</summary>
     [Theory]
-    [InlineData("Collector")]
-    [InlineData("Msbuild")]
-    public async Task RunAsync_PreservesPerFrameworkSettingsAndChildEnvironment(string driverName)
+    [InlineData("Collector", "explicit", "web")]
+    [InlineData("Msbuild", "web-on", "on")]
+    public async Task RunAsync_PreservesPerFrameworkSettingsAndChildEnvironment(
+        string driverName, string preservedScenario, string replacement)
     {
         _fixture.RequireAvailable();
         var driver = Enum.Parse<CoverageRunDriver>(driverName);
         var originalDotNet = Environment.GetEnvironmentVariable(SdkFixture.DotNetKey);
         var originalWeb = Environment.GetEnvironmentVariable(SdkFixture.WebKey);
 
-        // An explicit build must see the original environment. The test invocation adds just the inline leaf.
-        await _fixture.PrepareMultiTargetAsync();
-        var unset = await _fixture.RunAsync(driver, "unset", build: true, noRestore: true);
-        Assert.Single(unset.Runner.Commands, command => command[0] == "build");
-        var unsetTest = Assert.Single(unset.Runner.Commands, command => command[0] == "test");
-        AssertLaunchArguments(unsetTest, driver, inline: true);
-        _fixture.AssertHost(unset.ObservationDirectory, "first", "false", null);
-        _fixture.AssertHost(unset.ObservationDirectory, "second", "false", null);
-        _fixture.AssertBuildEnvironment(unset.ObservationDirectory, expectRestore: false);
-
-        // A mixed implicit build runs separately. VSTest applies the second target's explicit value
-        // after the child-only default, and the sibling variable survives both settings paths.
+        // Restore both targets in the mixed build even if a path test last restored just one.
+        // VSTest applies the second target's explicit value after the child-only default.
         var mixed = await _fixture.RunAsync(driver, "mixed");
         Assert.Single(mixed.Runner.Commands, command => command[0] == "build");
         var mixedTest = Assert.Single(mixed.Runner.Commands, command => command[0] == "test");
@@ -56,34 +47,40 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         _fixture.AssertHost(mixed.ObservationDirectory, "second", "true", null);
         _fixture.AssertBuildEnvironment(mixed.ObservationDirectory, expectRestore: true);
 
-        foreach (var scenario in new[] { "explicit", "web-on" })
-        {
-            var preserved = await _fixture.RunAsync(driver, scenario, noBuild: true);
-            var test = Assert.Single(preserved.Runner.Commands, command => command[0] == "test");
-            AssertLaunchArguments(test, driver, inline: false);
-            Assert.DoesNotContain(preserved.Runner.Commands, command => command[0] == "build");
-            _fixture.AssertHost(preserved.ObservationDirectory, "first",
-                scenario == "explicit" ? "true" : null, scenario == "explicit" ? null : "true");
-            _fixture.AssertHost(preserved.ObservationDirectory, "second", scenario == "explicit" ? "false" : "true", null);
-        }
+        // An explicit build must see the original environment. The test invocation adds just the inline leaf.
+        var unset = await _fixture.RunAsync(driver, "unset", build: true, noRestore: true);
+        Assert.Single(unset.Runner.Commands, command => command[0] == "build");
+        var unsetTest = Assert.Single(unset.Runner.Commands, command => command[0] == "test");
+        AssertLaunchArguments(unsetTest, driver, inline: true);
+        _fixture.AssertHost(unset.ObservationDirectory, "first", "false", null);
+        _fixture.AssertHost(unset.ObservationDirectory, "second", "false", null);
+        _fixture.AssertBuildEnvironment(unset.ObservationDirectory, expectRestore: false);
 
-        var selected = await _fixture.RunAsync(driver, "web-unset", framework: "net10.0");
-        _fixture.AssertHost(selected.ObservationDirectory, "first", null, "true");
-        Assert.False(File.Exists(TestPathUtils.PathUnder(selected.ObservationDirectory, "second.json")));
-        _fixture.AssertBuildEnvironment(selected.ObservationDirectory, expectRestore: true);
+        // Exercise each no-build settings pair once with real hosts. The driver matrix lives
+        // in CoverageRunTests.Reload_UniformOrExplicit_PreservesOneInvocation.
+        var preserved = await _fixture.RunAsync(driver, preservedScenario, noBuild: true);
+        var test = Assert.Single(preserved.Runner.Commands, command => command[0] == "test");
+        AssertLaunchArguments(test, driver, inline: false);
+        Assert.DoesNotContain(preserved.Runner.Commands, command => command[0] == "build");
+        var explicitPair = preservedScenario == "explicit";
+        _fixture.AssertHost(preserved.ObservationDirectory, "first", explicitPair ? "true" : null, explicitPair ? null : "true");
+        _fixture.AssertHost(preserved.ObservationDirectory, "second", explicitPair ? "false" : "true", null);
 
-        // Rebuild the same target against the preceding restore. The build itself changes the file.
+        // Start unset every time. Build replaces the selected target's settings while the
+        // other target stays unset. With a web-only replacement, including both would fail.
         File.Copy(TestPathUtils.PathUnder(_fixture.Root, "Probe", "unset.runsettings"),
             TestPathUtils.PathUnder(_fixture.Root, "Probe", "rewritten.runsettings"), overwrite: true);
-        var rewritten = await _fixture.RunAsync(driver, "rewritten", noRestore: true, framework: "net10.0");
+        var rewritten = await _fixture.RunAsync(driver, "rewrite-" + replacement, noRestore: true, framework: "net10.0");
         var build = Assert.Single(rewritten.Runner.Commands, command => command[0] == "build");
         Assert.Contains("--framework", build);
         Assert.Contains("--no-restore", build);
         _fixture.AssertBuildEnvironment(rewritten.ObservationDirectory, expectRestore: false);
         var launched = Assert.Single(rewritten.Runner.Commands, command => command[0] == "test");
         Assert.Contains("--no-build", launched);
+        AssertLaunchArguments(launched, driver, inline: false);
         Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, launched);
-        _fixture.AssertHost(rewritten.ObservationDirectory, "first", "true", null);
+        _fixture.AssertHost(rewritten.ObservationDirectory, "first", replacement == "on" ? "true" : null, replacement == "web" ? "true" : null);
+        Assert.False(File.Exists(TestPathUtils.PathUnder(rewritten.ObservationDirectory, "second.json")));
 
         Assert.Equal(originalDotNet, Environment.GetEnvironmentVariable(SdkFixture.DotNetKey));
         Assert.Equal(originalWeb, Environment.GetEnvironmentVariable(SdkFixture.WebKey));
@@ -197,7 +194,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         internal const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
         private readonly TestDirectory _directory = TestDirectory.Create();
         private string? _unavailable;
-        private bool _restoreRequired;
         internal string Root => _directory.Path;
         internal string Project => TestPathUtils.PathUnder(_directory.Path, "Probe", "Probe.csproj");
 
@@ -252,6 +248,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 }
                 throw new InvalidOperationException("The disposable SDK project could not restore: " + restore.Output);
             }
+
+            Assert.Equal(["dotnet=", "web="], File.ReadAllLines(TestPathUtils.PathUnder(Root, "setup-observations", "restore.txt")));
         }
 
         /// <summary>Deletes only the fixture's private directory and package cache.</summary>
@@ -307,8 +305,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             CoverageRunDriver driver, string scenario, bool build = false,
             bool noRestore = false, string? framework = null, bool noBuild = false, string[]? settingsArguments = null)
         {
-            // Only a run that can restore can replace the graph created during fixture initialization.
-            if (!noRestore && !noBuild) _restoreRequired = true;
             var run = CreateRun(driver, scenario, build, noRestore, framework, settingsArguments);
             using var console = run.Console;
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -347,18 +343,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             if (expectRestore) Assert.Equal(["dotnet=", "web="], File.ReadAllLines(restore));
         }
 
-        /// <summary>Restores both targets after a driver or path case may have replaced the graph.</summary>
-        internal async Task PrepareMultiTargetAsync()
-        {
-            if (_restoreRequired)
-            {
-                var result = await RestoreAsync();
-                Assert.True(result.ExitCode == 0, result.Output);
-                _restoreRequired = false;
-            }
-            Assert.Equal(["dotnet=", "web="], File.ReadAllLines(TestPathUtils.PathUnder(_directory.Path, "setup-observations", "restore.txt")));
-        }
-
         private async Task<(int ExitCode, string Output)> RestoreAsync()
         {
             var observations = TestPathUtils.PathUnder(_directory.Path, "setup-observations");
@@ -394,7 +378,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                     <RunSettingsFilePath Condition="('$(T5_CASE)' == 'web-on' or '$(T5_CASE)' == 'web-unset') and '$(TargetFramework)' == 'net10.0'">$(MSBuildProjectDirectory)/web.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'web-on' and '$(TargetFramework)' == '$(SecondFramework)'">$(MSBuildProjectDirectory)/on.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-file'">probe.runsettings</RunSettingsFilePath>
-                    <RunSettingsFilePath Condition="'$(T5_CASE)' == 'rewritten'">rewritten.runsettings</RunSettingsFilePath>
+                    <ReplacementSettings Condition="'$(T5_CASE)' == 'rewrite-on'">on.runsettings</ReplacementSettings>
+                    <ReplacementSettings Condition="'$(T5_CASE)' == 'rewrite-web'">web.runsettings</ReplacementSettings>
+                    <RunSettingsFilePath Condition="'$(ReplacementSettings)' != '' and '$(TargetFramework)' == 'net10.0'">rewritten.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-output' and '$(_CommandLineDefinedOutputPath)' == 'true' and '$(OutputPath)' != ''">probe.runsettings</RunSettingsFilePath>
                     <RunSettingsFilePath Condition="'$(T5_CASE)' == 'paths-parent'">../probe.runsettings</RunSettingsFilePath>
                     <VSTestSetting Condition="'$(T5_CASE)' == 'paths-vstest' or '$(T5_CASE)' == 'paths-cli'">probe.runsettings</VSTestSetting>
@@ -409,7 +395,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                       Lines="dotnet=$([System.Environment]::GetEnvironmentVariable('DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE'));web=$([System.Environment]::GetEnvironmentVariable('ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE'))" />
                   </Target>
                   <Target Name="RecordBuild" BeforeTargets="Build" Condition="'$(T5_OBSERVATIONS)' != ''">
-                    <Copy Condition="'$(T5_CASE)' == 'rewritten'" SourceFiles="on.runsettings" DestinationFiles="rewritten.runsettings" />
+                    <Copy Condition="'$(ReplacementSettings)' != ''" SourceFiles="$(ReplacementSettings)" DestinationFiles="rewritten.runsettings" />
                     <MakeDir Directories="$(T5_OBSERVATIONS)" />
                     <WriteLinesToFile File="$(T5_OBSERVATIONS)/build-$(TargetFramework).txt" Overwrite="true"
                       Lines="dotnet=$([System.Environment]::GetEnvironmentVariable('DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE'));web=$([System.Environment]::GetEnvironmentVariable('ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE'))" />

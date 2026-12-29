@@ -432,22 +432,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("base Release: scanning 1 compiler contexts, 1 distinct files", result.StandardOutput, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task Operation_ReleaseSelfComparisonChecksTheHeadOnceAndPairsExistingFindings()
-    {
-        var files = SolutionFixtureFiles();
-        files["app/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
-        await repository.RestoreSolutionLockedAsync();
-
-        var result = await repository.RunBuildSolutionAsync("HEAD");
-
-        AssertExitCode(result, 0);
-        Assert.Contains("head Release: scanning 1 compiler contexts, 1 distinct files", result.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("comparison completed with 0 violations", result.StandardOutput, StringComparison.Ordinal);
-        Assert.DoesNotContain("materializing base snapshot", result.StandardOutput, StringComparison.Ordinal);
-    }
-
     [Theory]
     [InlineData("PathPolicyRules.cs", true)]
     [InlineData("PathPolicyRules.md", false)]
@@ -573,9 +557,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_BuildSolutionKeepsGeneratedDebugDocumentsUnderTheOwningProject()
+    public async Task Operation_ReleaseSelfComparisonPairsExistingFindingsAndKeepsGeneratedDocumentsUnderTheOwner()
     {
         var files = SolutionFixtureFiles();
+        files["app/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
         files["app/Patterns.cs"] = """
             using System.Text.RegularExpressions;
             public static partial class Patterns
@@ -590,6 +575,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var result = await repository.RunBuildSolutionAsync("HEAD");
 
         AssertExitCode(result, 0);
+        Assert.Contains("head Release: scanning 2 compiler contexts, 2 distinct files", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("comparison completed with 0 violations", result.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("materializing base snapshot", result.StandardOutput, StringComparison.Ordinal);
+
         var pdb = TestPathUtils.PathUnder(repository.Root, "app", "bin", "Release", "net10.0", "App.pdb");
         using var stream = File.OpenRead(pdb);
         using var provider = MetadataReaderProvider.FromPortablePdbStream(stream);
@@ -727,7 +716,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_ReportsReleaseOnlyPathsAndPairsUnchangedOccurrences()
+    public async Task Operation_ReportsReleaseOnlyPathsAndUnapprovedCopiesOfShiftedOccurrences()
     {
         const string existingPath = "src/ReleaseOnlyExistingPaths.cs";
         const string existingSource = """
@@ -743,8 +732,18 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             """;
         await using var repository = await PathPolicyRepository.CreateAsync(additionalBaseFiles:
             new Dictionary<string, string>(StringComparer.Ordinal) { [existingPath] = existingSource });
+        // Both files have the same Release owner. Pair the unchanged conditional call and
+        // approve the shifted legacy call while requiring a finding for each new occurrence.
+        var sourceRoot = CSharpSyntaxTree.ParseText(PathPolicyRepository.LegacyProductionSource).GetRoot();
+        var source = Assert.Single(sourceRoot.DescendantNodes().OfType<InvocationExpressionSyntax>());
+        var key = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/ExistingPaths.cs", source);
         await repository.CreateBranchAsync("release-only-path-policy", new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            ["src/ExistingPaths.cs"] = "// shifted legacy occurrence\n" + PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n").Replace(
+                "        return existing;\n    }\n}",
+                "        return existing;\n    }\n\n    public static string Copied(string root, string child) => Path.Combine(root, child);\n}",
+                StringComparison.Ordinal),
+            [PathPolicyExceptions.RepositoryPath] = PathPolicyRepository.Allowlist(key),
             [existingPath] = existingSource.Replace("original", "revised", StringComparison.Ordinal),
             ["src/ReleaseOnlyNewPaths.cs"] = """
                 using System.IO;
@@ -764,13 +763,16 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         var result = await repository.RunPullRequestAsync();
 
-        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
-        Assert.StartsWith("Path policy: src/ReleaseOnlyNewPaths.cs:", diagnostic, StringComparison.Ordinal);
-        Assert.Contains("HandBuiltPath.Interpolation", diagnostic, StringComparison.Ordinal);
+        const string added = "src/ReleaseOnlyNewPaths.cs";
+        AssertProductionDiagnostics(result, [added, "src/ExistingPaths.cs"],
+            path => path == added ? "HandBuiltPath.Interpolation" : "Path.Combine");
+        var diagnostics = result.StandardError.Split("Path policy: ", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Contains(diagnostics, entry => entry.StartsWith("src/ExistingPaths.cs:14:", StringComparison.Ordinal));
+        var diagnostic = Assert.Single(diagnostics, entry => entry.StartsWith(added + ":", StringComparison.Ordinal));
         Assert.Contains("Filesystem path argument at line", diagnostic, StringComparison.Ordinal);
         Assert.Contains("Owner: src/ForgeTrust.Production.csproj|", diagnostic, StringComparison.Ordinal);
         Assert.Contains("|Release", diagnostic, StringComparison.Ordinal);
-        Assert.DoesNotContain("|Debug", diagnostic, StringComparison.Ordinal);
+        Assert.DoesNotContain("|Debug", result.StandardError, StringComparison.Ordinal);
         Assert.DoesNotContain(existingPath, result.StandardError, StringComparison.Ordinal);
     }
 
@@ -838,29 +840,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Equal("x", minimalPath.Path);
         var exception = Assert.Throws<InvalidOperationException>(() => PathPolicyExceptions.Parse(Document(key, "c:/src/Paths.cs")));
         Assert.Contains("normalized repository-relative path", exception.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Operation_ExceptionForShiftedOccurrenceDoesNotCoverItsCopy()
-    {
-        await using var repository = await PathPolicyRepository.CreateAsync();
-        var sourceRoot = CSharpSyntaxTree.ParseText(PathPolicyRepository.LegacyProductionSource).GetRoot();
-        var source = Assert.Single(sourceRoot.DescendantNodes().OfType<InvocationExpressionSyntax>());
-        var key = PathPolicyExceptions.Key("DynamicUnderBasePath", "src/ExistingPaths.cs", source);
-        var candidate = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["src/ExistingPaths.cs"] = "// shifted legacy occurrence\n" + PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n").Replace(
-                "        return existing;\n    }\n}",
-                "        return existing;\n    }\n\n    public static string Copied(string root, string child) => Path.Combine(root, child);\n}",
-                StringComparison.Ordinal),
-            ["tests/ForgeTrust.AppSurface.Testing/path-policy-allowlist.yml"] = PathPolicyRepository.Allowlist(key),
-        };
-
-        await repository.CreateBranchAsync("copied-exception", candidate);
-        var result = await repository.RunPullRequestAsync();
-
-        AssertExitCode(result, 1);
-        Assert.Contains("src/ExistingPaths.cs:14:", result.Output, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -2147,54 +2126,31 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_RecognizesShebangFileBasedSourcesAsOwners()
+    public async Task Operation_PairsAShebangScriptWithItsCommentedHeadAndExpandsANewInclude()
     {
-        const string path = "scripts/ShebangPaths.cs";
+        const string script = "scripts/Entry.cs";
+        const string included = "scripts/lib/Included.cs";
+        // Pairing the legacy call requires a real owner in the shebang baseline. At the
+        // head the SDK must find the directives past the leading comment and bind both files.
         const string original = """
             #!/usr/bin/env dotnet
             #:property TargetFramework=net10.0
-            using System;
-
-            Console.WriteLine("baseline file-based source");
+            using System.IO;
+            System.Console.WriteLine(Path.Combine(args[0], "existing.txt"));
             """;
         const string updated = """
-            #!/usr/bin/env dotnet
-            #:property TargetFramework=net10.0
-            using System;
-            using System.IO;
-
-            var path = Path.Combine(args[0], args[1]);
-            Console.WriteLine(path);
-            """;
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
-            new Dictionary<string, string>(StringComparer.Ordinal) { [path] = original });
-        await repository.CreateBranchAsync("shebang-file-based-source", new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            [path] = updated,
-        });
-
-        var result = await repository.RunPullRequestAsync();
-
-        AssertExitCode(result, 1);
-        Assert.Contains(path + ":", result.StandardError, StringComparison.Ordinal);
-        Assert.Contains("Path.Combine", result.StandardError, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Operation_ExpandsAFileBasedOwnerAfterALeadingBlockComment()
-    {
-        const string script = "scripts/CommentedEntry.cs";
-        const string included = "scripts/lib/Included.cs";
-        const string entry = """
             /* An authored title
                for the file-based entry point. */
             #:property TargetFramework=net10.0
-            System.Console.WriteLine("entry point");
+            #:include lib/Included.cs
+            using System.IO;
+            System.Console.WriteLine(Path.Combine(args[0], "existing.txt"));
+            System.Console.WriteLine(Path.Combine(args[0], "added.txt"));
             """;
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                [script] = entry,
+                [script] = original,
                 [included] = """
                     using System.IO;
                     internal static class Included
@@ -2203,7 +2159,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                     }
                     """,
             });
-        var updated = entry.Replace("System.Console", "#:include lib/Included.cs\nSystem.Console", StringComparison.Ordinal);
         await repository.CreateBranchAsync("commented-file-based-owner", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [script] = updated,
@@ -2212,8 +2167,16 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var result = await repository.RunPullRequestAsync();
 
         AssertExitCode(result, 1);
-        Assert.Contains(included + ":", result.StandardError, StringComparison.Ordinal);
-        Assert.Contains("Owner: " + script, result.StandardError, StringComparison.Ordinal);
+        var findings = result.StandardError.Split('\n')
+            .Where(line => line.StartsWith("Path policy: ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(2, findings.Length);
+        Assert.Contains(findings, line => line.StartsWith($"Path policy: {script}:7:", StringComparison.Ordinal));
+        Assert.Contains(findings, line => line.StartsWith($"Path policy: {included}:4:", StringComparison.Ordinal));
+        Assert.All(findings, line =>
+        {
+            Assert.Contains("Path.Combine", line, StringComparison.Ordinal);
+            Assert.Contains("Owner: " + script + "|", line, StringComparison.Ordinal);
+        });
     }
 
     [Fact]

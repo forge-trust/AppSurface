@@ -146,7 +146,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
         var runCalls = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (options, cancellationToken, execution) =>
+        var workflow = fixture.CreateWorkflow(async (options, cancellationToken, execution) =>
         {
             runCalls++;
             Assert.Equal(RepositoryEvidenceOperation.Run, options.Operation);
@@ -177,7 +177,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var output = request.Output!;
         var proof = TestPathUtils.PathUnder(output, "proof");
         var summary = TestPathUtils.PathUnder(proof, "evidence-summary.md");
-        var workflow = new LocalEvidenceWorkflow(workflow: async (options, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (options, token, _) =>
         {
             var result = await BuildCompleteProofAsync(options, token);
             Directory.Move(output, TestPathUtils.PathUnder(_root, "moved-output"));
@@ -206,7 +206,7 @@ public sealed class LocalEvidenceWorkflowTests(
             File.Copy(runOptions.Policy!, externalPolicy);
             runOptions = runOptions with { Policy = externalPolicy };
         }
-        var workflow = new LocalEvidenceWorkflow(workflow: async (options, cancellationToken, _) =>
+        var workflow = fixture.CreateWorkflow(async (options, cancellationToken, _) =>
         {
             var result = await BuildCompleteProofAsync(options, cancellationToken);
             if (summaryUnavailable)
@@ -330,7 +330,7 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
-        var workflow = new LocalEvidenceWorkflow(workflow: (_, _, _) => throw new InvalidOperationException("producer startup failed"));
+        var workflow = fixture.CreateWorkflow((_, _, _) => throw new InvalidOperationException("producer startup failed"));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             workflow.RunAsync(Options(fixture, scope: "coverage"), CancellationToken.None));
@@ -455,7 +455,6 @@ public sealed class LocalEvidenceWorkflowTests(
         Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token)
         {
             Assert.False(packed, "Source drift must stop the second coverage probe.");
-            if (request.Arguments is ["--info"]) return fixture.SharedSdkProbe(request, token);
             if (request.Arguments is ["msbuild", ..]) coverageProbed = true;
             return fixture.ProbeAsync(request, token);
         }
@@ -1369,7 +1368,11 @@ public sealed class LocalEvidenceWorkflowTests(
         var ignored = await GitAsync(fixture.Root, "check-ignore", binProject, objProject);
         Assert.Contains(binProject, ignored, StringComparison.Ordinal);
         Assert.Contains(objProject, ignored, StringComparison.Ordinal);
-        var afterBuild = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        // Only project bytes change below. Share this inventory for the digest assertions.
+        // Each real workflow still asks Git which build directories are ignored.
+        var ignoredBuildDirectories = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var afterBuild = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(
+            fixture.Root, CancellationToken.None, ignoredBuildDirectories);
         Assert.True(afterBuild.IsCaptured);
         Assert.Equal(original.Digest, afterBuild.Digest);
         await AssertReusedRunAsync(workflow, options);
@@ -1377,7 +1380,8 @@ public sealed class LocalEvidenceWorkflowTests(
         foreach (var project in new[] { tracked, untracked })
         {
             await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
-            var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+            var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(
+                fixture.Root, CancellationToken.None, ignoredBuildDirectories);
             Assert.True(changed.IsCaptured);
             Assert.NotEqual(original.Digest, changed.Digest);
             await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
@@ -1680,9 +1684,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(1, runs);
 
         // Move the comparison without changing HEAD, source bytes or the merge base.
-        await GitAsync(fixture.Root, "checkout", "--quiet", "comparison");
-        await GitAsync(fixture.Root, "commit", "--allow-empty", "--quiet", "-m", "comparison advanced");
-        await GitAsync(fixture.Root, "checkout", "--quiet", "--detach", fixture.Head);
+        await GitAsync(fixture.Root, "update-ref", "refs/heads/comparison", repositoryTemplate.ComparisonTip, fixture.Head);
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
         await AssertReusedRunAsync(workflow, options);
         Assert.Equal(2, runs);
@@ -2542,8 +2544,10 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         var bypassOptions = ManagedOptions(bypass, scope: "coverage");
         var bypassWorkflow = bypass.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(workflow, options);
-        await VerifyInitialReuseAsync(bypassWorkflow, bypassOptions);
+        // Exercise the bypass hit while both slots are occupied. The cancelled run below
+        // must leave the other freshly verified archive and its receipt byte-for-byte intact.
+        await CreateInitialPassAsync(workflow, options);
+        await CreateInitialPassAsync(bypassWorkflow, bypassOptions);
 
         var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
         var results = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
@@ -2634,25 +2638,16 @@ public sealed class LocalEvidenceWorkflowTests(
 
     private const string ComparisonRef = "refs/heads/evidence-base";
 
-    private static async Task PrepareMovingComparisonAsync(Fixture fixture)
-    {
-        // Updating the comparison later leaves HEAD, the merge base and every source byte unchanged.
-        await GitAsync(fixture.Root, "commit", "--allow-empty", "-qm", "new comparison tip");
-        await GitAsync(fixture.Root, "branch", "later-comparison");
-        await GitAsync(fixture.Root, "checkout", "--detach", "--quiet", fixture.Head);
-        await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
-    }
-
     [Fact]
     public async Task ProducerQueue_FetchDuringProductionPreservesPinnedProofWithoutReusingItForTheNewTip()
     {
         var fixture = await CreateFixtureAsync();
-        await PrepareMovingComparisonAsync(fixture);
+        await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
         await ChangeAsync(fixture, "src/change.cs", "class Change { }");
         var options = ManagedOptions(fixture, scope: "coverage") with { Base = ComparisonRef };
         var workflow = fixture.CreateWorkflow(async (run, token, execution) =>
         {
-            await GitAsync(fixture.Root, "update-ref", ComparisonRef, "refs/heads/later-comparison");
+            await GitAsync(fixture.Root, "update-ref", ComparisonRef, repositoryTemplate.ComparisonTip, fixture.Head);
             await execution.VerifySourceAsync(token);
             return await BuildCompleteProofAsync(run, token);
         });
@@ -2677,12 +2672,13 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         var foreignMarker = change == "marker";
         if (change == "base")
-            await PrepareMovingComparisonAsync(fixture);
+            await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
         await ChangeAsync(fixture, "src/change.cs", "class Change { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         if (change == "base") options = options with { Base = ComparisonRef };
         var initial = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(initial, options);
+        // The waiter forces a fresh run. Its only baseline is the verified archive and receipt.
+        await CreateInitialPassAsync(initial, options);
         if (change == "explicit-plan") options = Options(fixture, scope: "coverage");
         var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
         var marker = TestPathUtils.PathUnder(control, "run.pending-cleanup");
@@ -2712,7 +2708,7 @@ public sealed class LocalEvidenceWorkflowTests(
             else if (options.Output is { } output)
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(output, "plan", "evidence-plan.json"), "caller edit", deadline.Token);
             else if (change == "base")
-                await GitAsync(fixture.Root, "update-ref", ComparisonRef, "refs/heads/later-comparison");
+                await GitAsync(fixture.Root, "update-ref", ComparisonRef, repositoryTemplate.ComparisonTip, fixture.Head);
             else
                 await ChangeAsync(fixture, "src/change.cs", "class Change { int Updated; }");
 
@@ -3037,22 +3033,19 @@ public sealed class LocalEvidenceWorkflowTests(
             Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null,
             bool probeEverySdkRead = false)
         {
-            var runner = new EvidenceCommandRunner();
-            return new(workflow: workflow, probeCommand: (request, token) => request.Arguments switch
-            {
-                ["--info"] when probeEverySdkRead => runner.RunAsync(request, token),
-                ["--info"] => SharedSdkProbe(request, token),
-                _ => ProbeAsync(request, token, evaluate),
-            });
+            return new(workflow: workflow, probeCommand: (request, token) =>
+                probeEverySdkRead && request.Arguments is ["--info"]
+                    ? new EvidenceCommandRunner().RunAsync(request, token)
+                    : ProbeAsync(request, token, evaluate));
         }
 
-        /// <summary>Runs the SDK probe and simulates the fixture's solution and MSBuild evaluations.</summary>
+        /// <summary>Uses the template SDK identity when eligible and models solution and MSBuild responses.</summary>
         internal Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token,
             Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null)
         {
             return request.Arguments switch
             {
-                ["--info"] => new EvidenceCommandRunner().RunAsync(request, token),
+                ["--info"] => SharedSdkProbe(request, token),
                 ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, NuGetConfigPath + "\n", string.Empty, 0)),
                 ["sln", _, "list"] => Task.FromResult(Evaluate(request)),
                 ["msbuild", ..] => evaluate is null ? Task.FromResult(Evaluate(request)) : evaluate(request, token),
@@ -3086,6 +3079,10 @@ public sealed class LocalEvidenceWorkflowTests(
         internal string Root => _root ?? throw new InvalidOperationException("Repository template was not initialized.");
         /// <summary>Commit shared by the copies before each case changes its local inputs.</summary>
         internal string Head { get; private set; } = string.Empty;
+
+        /// <summary>Child of the baseline with the same tree, copied as a Git object without moving any ref.</summary>
+        /// <remarks>Advance a comparison in a private copy with update-ref. HEAD and the merge base stay fixed.</remarks>
+        internal string ComparisonTip { get; private set; } = string.Empty;
 
         /// <summary>Shares a successful SDK identity report across unchanged copies of the template's SDK pin.</summary>
         /// <remarks>Only the parsed toolchain identity is consumed. The reported global.json path belongs to the
@@ -3157,6 +3154,7 @@ public sealed class LocalEvidenceWorkflowTests(
                     File.Copy(TestPathUtils.PathUnder(checkout, ".github", "evidence.policy.json"), policy);
                 });
                 Head = repository.Head;
+                ComparisonTip = (await GitAsync(root, "commit-tree", "HEAD^{tree}", "-p", Head, "-m", "new comparison tip")).Trim();
                 // Relative SDK search paths could select different installations in identical copies.
                 var pin = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(root, "global.json"));
                 using var configuration = JsonDocument.Parse(pin);
