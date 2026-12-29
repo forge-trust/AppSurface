@@ -82,7 +82,9 @@ inspection before retry. Never discover approvals from colliding names or recrea
 
 The [combined observer](../combined_acceptance.py) accepts independent inputs from the operators.
 Use the [one-time rehearsal](../integrated-host/README.md#one-time-operator) to test the private handoff.
-The live authorization and exclusive owner are separate prerequisites. Its
+The [native synthetic rehearsal](../integrated-host/README.md#what-the-native-rehearsal-checks) uses
+the real macOS ARM64 lease around a private JSON backup and isolated restore. The live authorization,
+exclusive owner and a tested H2 restore remain separate prerequisites. The
 [controlled caller](../test_combined_acceptance.py) shows the provisional Python dictionaries and exact
 field casing. Retain full original receipts privately and hash only nonsecret projections.
 
@@ -98,7 +100,11 @@ field casing. Retain full original receipts privately and hash only nonsecret pr
 At integration, use the [compiled public host](../integrated-host/README.md#public-host-and-observer) with `DatabaseName = "school_portal"`, explicit persistent volume,
 required identity seed, no scaffold users and the reviewed Google binding. Use a 60 s local seed timeout for
 the observer run. Keep the existing 25 s checkpoint waits and one shared 30 s shutdown deadline. The [integrated driver](../integrated-host/IntegratedDriver.cs)
-registers the adopted profile and inspected launcher in the same process as the inspection.
+registers the adopted profile and inspected launcher in the same process as the inspection. Await its
+[consumer callback](../integrated-host/README.md#public-host-and-observer) under the original plan lifetime.
+Supply the same independently reviewed `imageReviewInputs` fields at the top level of the observer's
+`review`. Compare the registration's `inputImages` and `theme` as well as the inspection, config,
+manifest, ordered layers, capture policy and runtime update policy. Keep the host trust decision separate.
 
 1. Build `CombinedObserver(execution_run_root, owner, review, transfer, inspection, candidate=manifest, observe_launch=inventory)`
    with the new owner and the exact [receipt snapshot](../replay_environment.py). The callback must read the
@@ -125,6 +131,6 @@ registers the adopted profile and inspected launcher in the same process as the 
 
 The [public host and controlled operator](../integrated-host/README.md) now exercise registration and the
 [observer protocol](../test_combined_inventory.py) offline. The live owner and approved operator run, real
-image, browser and native image results remain pending.
+image launch, browser and full platform qualification still require their own evidence.
 Record their exact revisions and receipt hashes alongside the stock inventory. Repeat with the
 [authorized published pair](README.md#first-use-and-release-gates) before handing off to the consumer.

@@ -210,6 +210,22 @@ class CombinedTests(CombinedFixture):
             with patch.dict(self.transfer, update), self.assertRaises(ValueError):
                 self.observer()
 
+    def test_matching_but_invalid_operator_inputs_never_release_startup(self):
+        """protects=review invariants fails_when=matching invalid receipts pass no_claim=real lease or restore"""
+        identity = self.review['identity']
+        for key, value in (('Inode', True), ('Inode', 0), ('BirthSeconds', 0), ('BirthNanoseconds', -1),
+                           ('BirthNanoseconds', 10**9), ('DeviceMajor', 2**32), ('DeviceMinor', -1)):
+            with self.subTest(key=key, value=value), patch.dict(identity['volume']['Root'], {key: value}), \
+                    patch.dict(self.transfer, before=identity, after=identity), self.assertRaisesRegex(ValueError, 'identity'):
+                self.observer()
+        for key, value in (('note', identity['ids']['attribute']), ('subject', '../subject'), ('broker', '')):
+            with self.subTest(key=key), patch.dict(identity['ids'], {key: value}), \
+                    patch.dict(self.transfer, before=identity, after=identity), self.assertRaisesRegex(ValueError, 'identity'):
+                self.observer()
+        identical = dict(restoreProofSha256=self.review['backupSha256'])
+        with patch.dict(self.review, identical), patch.dict(self.transfer, identical), self.assertRaisesRegex(ValueError, 'restore'):
+            self.observer()
+
     def test_worker_requires_the_reviewed_declaration_and_google_observation(self):
         path = self.state / 'worker-result.json'
         worker = json.loads(path.read_bytes())

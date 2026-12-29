@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Aspire.Hosting;
 using ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 using ForgeTrust.AppSurface.Auth.Keycloak;
@@ -22,6 +23,10 @@ foreach (var creator in new[] { null, new string('a', 32) })
     var options = new AppSurfaceKeycloakOptions();
     IntegratedHost.Configure(options, request, new(), null);
     var desired = options.CreateDesiredConfiguration();
+    // Stock registration has no mounted theme. Check the entire projection with the reviewed theme name.
+    if (creator is null && !JsonElement.DeepEquals(JsonSerializer.SerializeToElement(ReviewedProfile.Initial()),
+            JsonSerializer.SerializeToElement(desired with { LoginThemeName = "harbor" })))
+        throw new InvalidDataException("Initial declaration differs from the operator fixture.");
     var count = creator is null ? 7 : 5;
     if (!projection.RequireClientSecret || projection.Authority != "https://localhost:8443/realms/skoolit"
         || projection.ClientId != "skoolit-web" || desired.ClientMode != KeycloakClientMode.Confidential
@@ -35,6 +40,49 @@ foreach (var creator in new[] { null, new string('a', 32) })
             .All(name => builder.Resources.Count(resource => resource.Name == name) == 1))
         throw new InvalidDataException("Public supervised graph changed.");
 }
-Console.WriteLine("Controlled confidential registration passed for PostgreSQL creation and reuse.");
+CheckImageComparison();
+Console.WriteLine("Controlled confidential registration and synthetic image comparison passed.");
 
 static string Unavailable() => throw new InvalidOperationException("Registration resolved a secret.");
+
+// protects=the independent image review and exact display reference before releasing registration
+// fails_when=changed inspection, reference, ordered layers, policy or repair identities pass comparison
+// no_claim=real image capture, inspection, trusted history, authorization or server launch
+static void CheckImageComparison()
+{
+    var manifest = "sha256:" + new string('a', 64);
+    var config = "sha256:" + new string('b', 64);
+    var reference = "registry.example/harbor/keycloak:26.8.2@" + manifest;
+    var inspection = new string('c', 64);
+    var image = new KeycloakInspectionImage(manifest, config, "linux/arm64", [manifest, config]);
+    var repair = new { OriginalSha256 = "original", PristineSha256 = "pristine", DerivedSha256 = "derived" };
+    var reviewed = JsonSerializer.SerializeToElement(new
+    {
+        inspectionSha256 = inspection,
+        image,
+        repair,
+        policyDigest = "capture",
+        updatePolicySha256 = "update"
+    });
+    var observed = new { owner = "excluded", image, repair, policyDigest = "capture", updatePolicySha256 = "update" };
+    var registration = JsonSerializer.SerializeToElement(observed);
+    IntegratedDriver.RequireImageReview(reviewed, registration, inspection, reference);
+    Reject(registration, new string('d', 64), reference);
+    Reject(registration, inspection, reference.Replace(manifest, config, StringComparison.Ordinal));
+    Reject(JsonSerializer.SerializeToElement(observed with { image = image with { DiffIds = [config, manifest] } }), inspection, reference);
+    Reject(JsonSerializer.SerializeToElement(observed with { policyDigest = "update" }), inspection, reference);
+    Reject(JsonSerializer.SerializeToElement(observed with { repair = repair with { DerivedSha256 = "pristine" } }), inspection, reference);
+
+    void Reject(JsonElement changed, string hash, string label)
+    {
+        try
+        {
+            IntegratedDriver.RequireImageReview(reviewed, changed, hash, label);
+        }
+        catch (InvalidDataException)
+        {
+            return;
+        }
+        throw new InvalidDataException("Substituted launch input passed comparison.");
+    }
+}

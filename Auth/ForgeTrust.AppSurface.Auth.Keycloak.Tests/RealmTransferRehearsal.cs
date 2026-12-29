@@ -55,8 +55,9 @@ internal interface IRealmTransferOwner
     /// Reject absent, expired, previously dispatched or uncertain authority, including across process loss.</summary>
     Task<bool> ConsumeApprovalAsync(TransferReview review, CancellationToken token);
 
-    /// <summary>Stop only this owner's workloads, verify stopped inventory and recheck the same physical volume.</summary>
-    Task<bool> StopAndVerifyAsync(CancellationToken token);
+    /// <summary>Stop this owner's workloads even on failure. Recheck inventory and the physical volume
+    /// within the supplied deadline. Retain the marker if dispatch began without verified readback.</summary>
+    Task<bool> StopAndVerifyAsync(bool transferVerified, CancellationToken token);
 }
 
 /// <summary>One-shot test operator for an unmarked confidential realm with two mappers and one Google broker.</summary>
@@ -77,6 +78,7 @@ internal sealed class RealmTransferRehearsal(IRealmTransferOwner owner)
     {
         if (Interlocked.Exchange(ref started, 1) != 0) throw new InvalidOperationException("Review already attempted.");
         var stage = "review";
+        var transferVerified = false;
         bool stopped;
         JsonElement receipt;
         try
@@ -117,6 +119,7 @@ internal sealed class RealmTransferRehearsal(IRealmTransferOwner owner)
                 && result.RealmId == plan.RealmId && result.ClientInternalId == plan.ClientInternalId
                 && IsHash(result.DesiredDeclarationSha256));
             var after = await ObserveAsync(review, token);
+            token.ThrowIfCancellationRequested();
             receipt = JsonSerializer.SerializeToElement(new
             {
                 sourceCommit = review.SourceCommit,
@@ -134,6 +137,7 @@ internal sealed class RealmTransferRehearsal(IRealmTransferOwner owner)
                 providerAssurance = result.ProviderAssurance,
                 stopped = true
             });
+            transferVerified = true;
         }
         catch (Exception)
         {
@@ -145,7 +149,8 @@ internal sealed class RealmTransferRehearsal(IRealmTransferOwner owner)
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             try
             {
-                stopped = await owner.StopAndVerifyAsync(deadline.Token) && !deadline.IsCancellationRequested;
+                stopped = await owner.StopAndVerifyAsync(transferVerified, deadline.Token)
+                    .WaitAsync(deadline.Token) && !deadline.IsCancellationRequested;
             }
             catch (Exception)
             {
@@ -172,7 +177,9 @@ internal sealed class RealmTransferRehearsal(IRealmTransferOwner owner)
         if (!condition) throw new InvalidDataException();
     }
 
-    private static void ValidateReview(TransferReview review, RealmAdoptionPlan plan, RealmReconcileCredentials bindings)
+    /// <summary>Check the named operator, nonsecret pins, original addresses and private admin binding
+    /// before cold preparation. Repeat immediately before preflight. This check grants no authority.</summary>
+    internal static void ValidateReview(TransferReview review, RealmAdoptionPlan plan, RealmReconcileCredentials bindings)
     {
         var original = review.Original;
         var ids = original.Ids;

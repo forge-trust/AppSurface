@@ -47,7 +47,9 @@ remain independent.
 
 The [test-only operator and non-friend AppHost](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/README.md)
 exercise separate authority boundaries. The operator requires a named independent authorization and an
-exclusive owner for a reviewed transfer. Only synthetic owner controls are supplied. The public host uses
+exclusive owner for a reviewed transfer. The [offline operator tests](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/integrated-host/README.md#what-the-native-rehearsal-checks)
+exercise the native lease, private JSON restore, one-use dispatch and stopped handoff with synthetic data.
+Live authority and H2 restoration remain separate gates. The public host uses
 ordinary reconciliation with an inspected image and a separate PostgreSQL volume. The
 [combined checkpoints](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/package-consumer/acceptance.md#combined-barriers)
 require independent observations before seeding and web startup.

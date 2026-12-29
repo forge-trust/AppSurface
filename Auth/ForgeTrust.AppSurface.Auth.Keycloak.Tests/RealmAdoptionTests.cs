@@ -1,5 +1,3 @@
-using System.Net;
-using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using static ForgeTrust.AppSurface.Auth.Keycloak.Tests.RealmAdoptionFixture;
 
@@ -568,88 +566,5 @@ public sealed partial class RealmAdoptionTests
         Assert.Single(server.Writes);
     }
 
-    /// <summary>Stateful synthetic Admin API with explicit fault points before and after a transfer.</summary>
-    private sealed class LegacyRealm : HttpMessageHandler
-    {
-        private const string Models = RealmPath + "/clients/client-id/protocol-mappers/models";
-        internal readonly JsonObject CurrentRealm = Realm();
-        internal readonly JsonObject ClientData = Client();
-        internal readonly JsonArray Mappers = [Mapper(false), Mapper(true)];
-        internal readonly JsonArray Brokers = [Google()];
-        internal readonly List<string> Writes = [];
-        internal string? ClientSecret = Credentials.ClientSecret;
-        internal int Requests { get; private set; }
-        internal int RejectAt { get; init; }
-        internal int UncertainAt { get; init; }
-        internal bool Applied { get; init; }
-        internal Action<int>? AfterPut { get; set; }
-
-        internal LegacyRealm()
-        {
-            CurrentRealm["id"] = "realm-id";
-            ClientData["id"] = "client-id";
-            Mappers[0]!["id"] = "attribute-id";
-            Mappers[1]!["id"] = "session-id";
-            Mappers[0]!["consentRequired"] = false;
-            Mappers[0]!["config"]!["introspection.token.claim"] = "true";
-            Brokers[0]!["internalId"] = "broker-id";
-            Brokers[0]!["config"]!["clientSecret"] = "**********";
-        }
-
-        internal HttpClient Connect() => new(this, disposeHandler: false) { BaseAddress = OriginUri };
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
-        {
-            Requests++;
-            var path = request.RequestUri!.PathAndQuery.TrimStart('/');
-            if (path == "realms/master/protocol/openid-connect/token" && request.Method == HttpMethod.Post)
-                return Json(new JsonObject { ["access_token"] = NewSecret() });
-            if (request.Method == HttpMethod.Get)
-            {
-                return path switch
-                {
-                    RealmPath => Json(CurrentRealm),
-                    ClientQuery => Json(new JsonArray(ClientData.DeepClone())),
-                    RealmPath + "/clients/client-id/client-secret" => Json(new JsonObject { ["value"] = ClientSecret }),
-                    Models => Json(Mappers),
-                    Providers => Json(Brokers),
-                    "realms/migration/.well-known/openid-configuration" =>
-                        Json(new JsonObject { ["issuer"] = Declaration.Authority }),
-                    _ when path.StartsWith("realms/migration/protocol/openid-connect/auth?", StringComparison.Ordinal) =>
-                        new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("kc-form-login") },
-                    _ => throw new InvalidOperationException()
-                };
-            }
-            Writes.Add(path);
-            if (path == Providers + "/google" && request.Method == HttpMethod.Delete)
-            {
-                Brokers.Clear();
-                return new HttpResponseMessage(HttpStatusCode.NoContent);
-            }
-            if (Writes.Count == RejectAt) return new HttpResponseMessage(HttpStatusCode.BadRequest);
-            var uncertain = Writes.Count == UncertainAt;
-            if (uncertain && !Applied) throw new HttpRequestException();
-            if (request.Method != HttpMethod.Put) throw new InvalidOperationException();
-            var patch = (await request.Content!.ReadFromJsonAsync<JsonObject>(token))!;
-            switch (path)
-            {
-                case Models + "/attribute-id": Mappers[0] = patch; break;
-                case Models + "/session-id": Mappers[1] = patch; break;
-                case Providers + "/google":
-                    if (patch["config"]!["clientSecret"]!.GetValue<string>() != Credentials.BrokerSecrets!["google"])
-                        throw new InvalidOperationException();
-                    patch["config"]!["clientSecret"] = "**********";
-                    if (!patch.ContainsKey("internalId")) patch["internalId"] = Brokers[0]!["internalId"]!.DeepClone();
-                    Brokers[0] = patch;
-                    break;
-                default: throw new InvalidOperationException();
-            }
-            AfterPut?.Invoke(Writes.Count);
-            if (uncertain) throw new HttpRequestException();
-            return new HttpResponseMessage(HttpStatusCode.NoContent);
-        }
-
-        private static HttpResponseMessage Json(JsonNode value) =>
-            new(HttpStatusCode.OK) { Content = new StringContent(value.ToJsonString()) };
-    }
+    private sealed class LegacyRealm() : SyntheticRealm(Declaration, Credentials);
 }
