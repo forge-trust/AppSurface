@@ -12,11 +12,16 @@ internal sealed class LinuxWorkerSettlement(SupervisionWorkerLifetime lifetime, 
     private int _physicallySettled;
     private SupervisionOutputReceipt? _output;
 
-    /// <summary>Gets or sets the original exit task under the process lock before startup joins.</summary>
-    internal Task<LinuxUnitProperties>? Monitor { get; set; }
+    /// <summary>Gets the original exit task retained before startup joins.</summary>
+    internal Task<LinuxUnitProperties>? Monitor { get; private set; }
 
-    /// <summary>Gets or sets the natural terminal observation made before the monitor returns.</summary>
-    internal LinuxUnitProperties? NaturalTerminal { get; set; }
+    /// <summary>Gets the natural terminal observation published after the identity check.</summary>
+    internal LinuxUnitProperties? NaturalTerminal { get; private set; }
+
+#if EVIDENCE_PRIVATE_N11
+    /// <summary>Gets the monotonic time the original exit monitor failed, before quarantine.</summary>
+    internal long? MonitorFailedAt { get; private set; }
+#endif
 
     /// <summary>Gets whether final native joins and closes completed.</summary>
     internal bool PhysicallySettled => Volatile.Read(ref _physicallySettled) != 0;
@@ -28,6 +33,41 @@ internal sealed class LinuxWorkerSettlement(SupervisionWorkerLifetime lifetime, 
         {
             if (!lifetime.StopJoined || !PhysicallySettled) throw LinuxSystemdBackend.InvalidControl();
             return _output;
+        }
+    }
+
+    /// <summary>Retains the exit monitor and records natural exit only after the owner confirms its identity.</summary>
+    /// <remarks>Call once under the process lock. Release dispatch after leaving the lock.
+    /// The monitor faults with a closed control error after quarantine on observation or identity failure.
+    /// A terminal sample alone establishes neither physical settlement nor custody.</remarks>
+    /// <param name="dispatch">Released outside the ownership lock after retaining this monitor.</param>
+    /// <param name="observeExit">Waits for the selected worker under the native input and output checks.</param>
+    /// <param name="requireIdentity">Rechecks the retained owner before publication.</param>
+    /// <param name="token">The worker's original job deadline.</param>
+    internal void StartExitMonitor(Task dispatch,
+        Func<CancellationToken, Task<LinuxUnitProperties>> observeExit,
+        Action<CancellationToken> requireIdentity, CancellationToken token)
+    {
+        Monitor = ObserveAsync();
+
+        async Task<LinuxUnitProperties> ObserveAsync()
+        {
+            await dispatch.ConfigureAwait(false);
+            try
+            {
+                var facts = await observeExit(token).ConfigureAwait(false);
+                requireIdentity(token);
+                NaturalTerminal = facts;
+                return facts;
+            }
+            catch
+            {
+#if EVIDENCE_PRIVATE_N11
+                MonitorFailedAt = TimeProvider.System.GetTimestamp();
+#endif
+                Fail();
+                throw LinuxSystemdBackend.InvalidControl();
+            }
         }
     }
 

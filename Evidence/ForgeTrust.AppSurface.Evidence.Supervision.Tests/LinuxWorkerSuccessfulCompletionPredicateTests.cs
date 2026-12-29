@@ -20,16 +20,86 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         await lifetime.StartAsync(_ => Task.CompletedTask, default);
         if (missing != "stop") await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
         if (missing != "pending") await pending.StopAsync(_ => Task.CompletedTask, default);
-        var terminal = Terminal(1, 0);
-        state.Monitor = missing == "monitor"
-            ? new TaskCompletionSource<LinuxUnitProperties>(TaskCreationOptions.RunContinuationsAsynchronously).Task
-            : Task.FromResult(terminal);
-        state.NaturalTerminal = terminal;
+        var exit = new TaskCompletionSource<LinuxUnitProperties>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var monitor = StartMonitor(state, exit.Task);
+        if (missing != "monitor") await CompleteMonitorAsync();
         if (missing != "output") state.ObserveOutput(await SuccessfulOutput());
         if (missing != "physical") state.FinishJoins(true);
 
         var failure = Assert.Throws<EvidenceAdmissionException>(() => state.RequireCustodyJoins(pending.Snapshot));
         Assert.Equal("ASEVD410", failure.Code);
+
+        if (missing == "monitor")
+        {
+            await CompleteMonitorAsync();
+            state.RequireCustodyJoins(pending.Snapshot);
+        }
+
+        async Task CompleteMonitorAsync()
+        {
+            exit.SetResult(Terminal(1, 0));
+            await monitor.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Fact]
+    public async Task ExitMonitorWaitsForDispatchAndChecksIdentityBeforePublishingTheOriginalSample()
+    {
+        var state = new LinuxWorkerSettlement(new SupervisionWorkerLifetime(), () => Assert.Fail("Unexpected quarantine"));
+        var dispatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource();
+        var terminal = Terminal(1, 0);
+        var calls = new List<string>();
+
+        state.StartExitMonitor(dispatch.Task, token =>
+        {
+            Assert.Equal(deadline.Token, token);
+            calls.Add("observe");
+            return Task.FromResult(terminal);
+        }, token =>
+        {
+            Assert.Equal(deadline.Token, token);
+            Assert.Null(state.NaturalTerminal);
+            calls.Add("identity");
+        }, deadline.Token);
+
+        Assert.Empty(calls);
+        Assert.NotNull(state.Monitor);
+        Assert.False(state.Monitor.IsCompleted);
+        dispatch.SetResult();
+        Assert.Same(terminal, await state.Monitor.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(["observe", "identity"], calls);
+        Assert.Same(terminal, state.NaturalTerminal);
+        Assert.False(state.PhysicallySettled);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExitMonitorQuarantinesAndRejectsWithoutPublishingOnReadOrIdentityFailure(bool readFails)
+    {
+        var calls = new List<string>();
+        var state = new LinuxWorkerSettlement(new SupervisionWorkerLifetime(), () => calls.Add("quarantine"));
+        var fault = new IOException("private monitor failure");
+        state.StartExitMonitor(Task.CompletedTask, _ =>
+        {
+            calls.Add("observe");
+            return readFails ? Task.FromException<LinuxUnitProperties>(fault) : Task.FromResult(Terminal(1, 0));
+        }, _ =>
+        {
+            calls.Add("identity");
+            throw fault;
+        }, default);
+
+        Assert.NotNull(state.Monitor);
+        var error = await Assert.ThrowsAsync<EvidenceAdmissionException>(() => state.Monitor);
+        Assert.Equal("ASEVD410", error.Code);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain(fault.Message, error.Message);
+        Assert.Equal(readFails ? ["observe", "quarantine"] : ["observe", "identity", "quarantine"], calls);
+        Assert.Null(state.NaturalTerminal);
+        Assert.False(state.PhysicallySettled);
+        Assert.Throws<EvidenceAdmissionException>(state.RequireActive);
     }
 
     [Fact]
@@ -95,11 +165,13 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         await pending.StopAsync(_ => Task.CompletedTask, default);
         RejectCustody();
         var exit = new TaskCompletionSource<LinuxUnitProperties>(TaskCreationOptions.RunContinuationsAsynchronously);
-        state.Monitor = exit.Task;
-        Assert.Same(exit.Task, state.RequireMonitor());
+        var monitor = StartMonitor(state, exit.Task);
+        Assert.Same(monitor, state.RequireMonitor());
         RejectCustody();
-        exit.SetResult(Terminal(1, 0));
-        state.NaturalTerminal = await state.RequireMonitor();
+        var terminal = Terminal(1, 0);
+        exit.SetResult(terminal);
+        Assert.Same(terminal, await state.RequireMonitor().WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Same(terminal, state.NaturalTerminal);
         RejectCustody();
         Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
 
@@ -162,7 +234,7 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         var state = new LinuxWorkerSettlement(lifetime, () => { });
         await lifetime.StartAsync(_ => Task.CompletedTask, default);
         await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
-        state.NaturalTerminal = Terminal(1, 0);
+        await StartMonitor(state, Task.FromResult(Terminal(1, 0)));
         state.ObserveOutput(await SuccessfulOutput());
         state.FinishJoins(true);
         var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -187,7 +259,7 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
                 state.FinishJoins(true);
                 return Task.CompletedTask;
             }));
-        state.NaturalTerminal = Terminal(1, 0);
+        await StartMonitor(state, Task.FromResult(Terminal(1, 0)));
         state.ObserveOutput(await SuccessfulOutput());
 
         Assert.True(state.PhysicallySettled);
@@ -204,9 +276,7 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         await lifetime.StartAsync(_ => Task.CompletedTask, default);
         await lifetime.StopAsync(() => Task.CompletedTask, () => Task.CompletedTask);
         await pending.StopAsync(_ => Task.CompletedTask, default);
-        var terminal = Terminal(1, 0);
-        state.Monitor = Task.FromResult(terminal);
-        state.NaturalTerminal = terminal;
+        await StartMonitor(state, Task.FromResult(Terminal(1, 0)));
         using var stdout = new MemoryStream([1, 2]);
         using var stderr = new MemoryStream();
         var output = await new SupervisionOutputCollector(receivedByteLimit: 1, prefixByteLimit: 0)
@@ -218,6 +288,13 @@ public sealed class LinuxWorkerSuccessfulCompletionPredicateTests
         Assert.Same(output, state.JoinedOutput);
         Assert.Throws<EvidenceAdmissionException>(() => state.RequireCustodyJoins(pending.Snapshot));
         Assert.Throws<EvidenceAdmissionException>(state.RequireSuccessfulExit);
+    }
+
+    private static Task<LinuxUnitProperties> StartMonitor(LinuxWorkerSettlement state, Task<LinuxUnitProperties> exit)
+    {
+        state.StartExitMonitor(Task.CompletedTask, _ => exit, _ => { }, default);
+        Assert.NotNull(state.Monitor);
+        return state.Monitor;
     }
 
     private static async Task<SupervisionOutputReceipt> SuccessfulOutput()

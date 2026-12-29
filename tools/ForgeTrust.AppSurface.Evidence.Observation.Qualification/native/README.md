@@ -10,8 +10,10 @@ Separate jobs exercise [occupied and symlinked slots](procedures/slot/README.md#
 in private N05 and N06 builds. Private N07 exercises [parent substitution](procedures/slot/README.md#protected-allocation-lifecycle)
 after descriptor sealing and before READY reaches the worker. Private N08 and N09
 exercise [cancellation before allocation and activation](procedures/slot/README.md#protected-allocation-lifecycle).
+[N10–N12](procedures/slot/README.md#protected-worker-shutdown) exercise a pending start, a stalled callback
+and a descendant that keeps the output pipes open after the leader exits.
 Only the `None` baseline supplies a coverage replay. [#779](https://github.com/forge-trust/AppSurface/issues/779)
-still requires N10–N16. N04–N09 define protected procedures. Review source-bound
+still requires N13–N16. N04–N12 define protected procedures. Review source-bound
 receipts for the exact revision before claiming qualification.
 
 The workflow checks out the exact source commit with credential persistence
@@ -47,7 +49,7 @@ test, prepared plan, or coverage report cannot close the native qualification.
    existing deadlines.
 
 The driver uses the following interface. Use `None` for the ordinary
-baseline and `N04` through `N09` only with the matching private build receipt. Preparation and native output paths must be fresh. The workflow
+baseline and `N04` through `N12` only with the matching private build receipt. Preparation and native output paths must be fresh. The workflow
 owns invocation of the protected driver.
 
 ```text
@@ -96,11 +98,11 @@ fresh output after a preparation failure.
 
 ## Native coverage and the Build gate
 
-[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) invokes this workflow for N01–N09 on every pull request.
+[Build](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) invokes this workflow for N01–N12 on every pull request.
 It passes the plan's solution coverage decision as the required boolean
 `requires_solution_coverage`. A scoped or coverage-free plan still runs all
-seven qualification jobs and retains their receipts. Only solution collection consumes a replay.
-The six private case jobs produce no coverage reports and cannot supply the `None` baseline receipt.
+ten qualification jobs and retains their receipts. Only solution collection consumes a replay.
+The nine private case jobs produce no coverage reports and cannot supply the `None` baseline receipt.
 
 When that input is true and qualification succeeds, the [coverage driver](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/observation-coverage.py)
 runs separate supervisor and worker replays of the same N01–N03 procedure.

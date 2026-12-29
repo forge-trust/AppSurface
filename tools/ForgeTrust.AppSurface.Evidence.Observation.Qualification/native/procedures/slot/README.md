@@ -1,7 +1,7 @@
 # Protected slot and peer fixtures
 
 The dispatcher runs the ordinary N01–N03 procedure with `None`. Each private build
-runs one broker replacement, collision, or allocation lifecycle case with the same entry and peer prerequisites. The bridge returns
+runs one broker replacement, collision, allocation lifecycle, or shutdown case with the same entry and peer prerequisites. The bridge returns
 only the selected rows after execution and retained-byte verification. It keeps the
 original Linux root and platform checks, source and build receipts, owned process joins, worker/peer protocol, original deadline,
 and post-run physical rechecks intact.
@@ -118,3 +118,30 @@ has no output root handle to close. N09 requires disposal of the retained slot
 handle. Both receipts must show that the original callback stopped and the
 same parent or slot identity remained empty after join. They also require root
 custody and account deletion. Neither case publishes a claim.
+
+## Protected worker shutdown
+
+Select one private image in [ObservationQualification.props](../../../ObservationQualification.props).
+The [supervisor](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxWorkerProcess.Shutdown.cs)
+records the original worker PID and start ticks, the two completed stops, the stopped unit,
+an empty process group and EOF on both output streams. [Readback](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/records-shutdown.py) compares
+the record with the live worker sample, run and build identities, account IDs and terminal result.
+A generic failure, an incomplete observation or a result from another build fails the job.
+
+- **N10** holds the actual systemd start reply inside the pending start until the first stop returns.
+  The original start must reject the late reply on its cancelled token, then join the second stop.
+  Neither a published worker descriptor nor an output slot may exist.
+- **N11** blocks the input callback before it returns a task. The worker must reach STOP and WAIT,
+  exhaust its existing stopping grace and terminate with the callback still active. The supervisor
+  checks the original worker diagnostic and termination status, rejects any disposer marker and
+  measures the elapsed time from READY dispatch to terminal observation. Neither N10 nor N11 may
+  publish a result. Both require empty output and raw results directories and quarantined accounts.
+- **N12** starts a [fixed child](../../../EvidenceN12.cs) after successful collection and before EXIT.
+  Its single announcement selects a candidate PID. After the leader exits successfully, the supervisor
+  checks that the child is alive under the original worker identity in the same populated group and
+  that output collection is still pending. Ordinary unit shutdown must close both pipes and empty the
+  group. The case also requires the three verified Observation files, the informational summary and
+  removal of the original accounts by name and numeric ID.
+
+Use the [worker acceptance matrix](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#worker-acceptance-matrix)
+to pair these observations with portable regressions. Only the N01–N03 baseline contributes coverage.

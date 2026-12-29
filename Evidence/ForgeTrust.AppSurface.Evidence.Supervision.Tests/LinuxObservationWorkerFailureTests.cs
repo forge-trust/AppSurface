@@ -6,6 +6,24 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class LinuxObservationWorkerFailureTests
 {
     [Fact]
+    public void StalledCallbackRequiresTheOriginalEntryAndGraceFailureWithoutDisposal()
+    {
+        const string entry = "ASEVDOBS-ENTERED:N11\n";
+        const string failure = "Process terminated. Owned Evidence callback or write remained active after its bounded grace.\n";
+        const string disposed = "ASEVDOBS-DISPOSED:N11";
+
+        Assert.True(Matches(entry + failure));
+        Assert.False(Matches(failure));
+        Assert.False(Matches("other\n" + entry + failure));
+        Assert.False(Matches(entry + "Process terminated. Evidence stopping budget exhausted.\n"));
+        Assert.False(Matches(entry + disposed + "\n" + failure));
+        Assert.False(Matches(entry + failure + disposed));
+
+        static bool Matches(string stderr) =>
+            LinuxObservationWorkerFailure.HasStalledCallbackDiagnostic(Encoding.UTF8.GetBytes(stderr));
+    }
+
+    [Fact]
     public void MarkerRequiresACompleteNonemptyPrefixWithinTheDiagnosticLimit()
     {
         const string marker = "ASEVDOBS:Collect:Io";
@@ -55,7 +73,7 @@ public sealed class LinuxObservationWorkerFailureTests
             null, null, lifetime, null, null);
         Assert.Empty(errors);
         Assert.True(borrowed.IsCancellationRequested);
-        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker, writer.WriteLineAsync, TimeProvider.System, budget);
+        await LinuxEmptyObservationExecution.ReportWorkerDiagnosticAsync(marker, writer.WriteLineAsync, TimeProvider.System, budget);
         Assert.Equal(["identity", "output"], operations);
         Assert.Equal(expected is null ? "" : expected + writer.NewLine, writer.ToString());
     }
@@ -73,7 +91,7 @@ public sealed class LinuxObservationWorkerFailureTests
         }
         var marker = LinuxEmptyObservationExecution.CaptureWorkerFailureMarker(_ => Step(),
             () => { Step(); return Receipt("ASEVDOBS:Collect:Io\n"); }, default);
-        await LinuxEmptyObservationExecution.ReportWorkerFailureAsync(marker,
+        await LinuxEmptyObservationExecution.ReportWorkerDiagnosticAsync(marker,
             (_, _) => { Step(); return Task.CompletedTask; }, TimeProvider.System, DiagnosticBudget());
         Assert.Equal(failAt, attempts);
     }
@@ -111,7 +129,7 @@ public sealed class LinuxObservationWorkerFailureTests
         var clock = new DiagnosticClock();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
-        var report = LinuxEmptyObservationExecution.ReportWorkerFailureAsync("ASEVDOBS:Collect:Io",
+        var report = LinuxEmptyObservationExecution.ReportWorkerDiagnosticAsync("ASEVDOBS:Collect:Io",
             (_, _) =>
             {
                 entered.TrySetResult();

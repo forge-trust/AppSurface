@@ -5,10 +5,12 @@ import hashlib
 import json
 import re
 
-from baseline_records import ARCHIVE_NAMES as BASELINE_NAMES, decode, require, validate_n03_archive
+from baseline_records import decode, require
 from check_slot_identity import require_slot_identity
+from private_records import ARCHIVE_NAMES, FIX, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
 
-ARCHIVE_NAMES = BASELINE_NAMES | {"negative-descriptor.json", "negative-account-ids.tsv"}
+__all__ = ("ARCHIVE_NAMES", "validate")
+
 SENTINEL = b"issue779-owned-slot-sentinel\n"
 SENTINEL_HASH = hashlib.sha256(SENTINEL).hexdigest()
 MARKER = b"ASEVDOBS:Allocate:Io\n"
@@ -16,33 +18,15 @@ CANCEL_MARKER = b"ASEVDOBS:Allocate:Cancelled\n"
 BROKER_MARKER = b"ASEVDOBS:Cleanup:Admission\n"
 COLLISIONS = ("N05", "N06")
 CANCELLATIONS = {"N08": ("BeforeAllocation", "None"), "N09": ("BeforeActivation", "Completed")}
-# Keep the readback contract independent of the script renderer.
-EXPECTED_RECEIPTS = {
-    "N04": ("broker", "quarantined", BROKER_MARKER),
-    **{case: ("collision", "quarantined", MARKER) for case in COLLISIONS},
-    "N07": ("lifecycle", "quarantined", MARKER),
-    **{case: ("lifecycle", "removed", CANCEL_MARKER) for case in CANCELLATIONS},
+EXPECTED_MARKERS = {
+    "N04": BROKER_MARKER,
+    **dict.fromkeys(COLLISIONS, MARKER),
+    "N07": MARKER,
+    **dict.fromkeys(CANCELLATIONS, CANCEL_MARKER),
 }
-FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
 WORKER_ERROR = b"ASEVD409: Fresh output allocation or activation failed." + FIX
-ROOT_ERROR = b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX
-# The selected worker must terminate before EXIT with this specific server failure.
-CONTROL_FAILURE = {"stage": "WorkerTerminalTaskCompleted", "operation": None,
-                   "error_kind": "Unknown", "diagnostic_code": None}
-ROOT_FAILURE = {"schema": "evidence-native-observation-failure-v4", "phase": "ServerRun",
-                "error_kind": "Admission", "diagnostic_code": "ASEVD410", "account_failure": None,
-                "control_failure": CONTROL_FAILURE, "custody_failure": None}
 ALLOCATION = {"schema": "evidence-allocation-failure-v1", "phase": "Allocation", "operation": "CreateSlot",
               "stageOutcome": "Failed", "terminalCode": "StageFailed", "errorClass": "Io", "nativeErrno": 17}
-
-
-def _accounts(raw):
-    require(len(raw) <= 128 and re.fullmatch(rb"[1-9][0-9]{0,9}(?:\t[1-9][0-9]{0,9}){4}\n", raw),
-            "slot-account-record")
-    ids = tuple(map(int, raw.split()))
-    require(max(ids) < 2**32 - 1 and ids[0] != ids[2] and len({ids[1], ids[3], ids[4]}) == 3,
-            "slot-account-identities")
-    return ids
 
 
 def _metadata(value, uid, gid, mode):
@@ -167,34 +151,6 @@ def _broker_observer(members, run, descriptor, stderr):
             and value["request_bytes"] == value["sent_bytes"] == 0, "slot-broker-identity")
 
 
-def _fixture_result(members, *, source, base, generation, case):
-    require(case in EXPECTED_RECEIPTS and members["logs/n01.stdout"] == b""
-            and not {"raw-evidence-plan.json", "raw-evidence-manifest.json", "raw-evidence-summary.json",
-                     "final-files.sha256"}.intersection(members), "slot-no-publication")
-    family, disposition, marker = EXPECTED_RECEIPTS[case]
-    result = decode(members["fixture-result.json"])
-    run, policy = result["generation"], result["policy_sha256"]
-    require(re.fullmatch("[0-9a-f]{32}", run) and re.fullmatch("[0-9a-f]{64}", policy)
-            and result == {
-                "schema": f"issue779-slot-{family}-v1", "control": case, "generation": run,
-                "input_generation": generation, "source_revision": source, "base_revision": base,
-                "policy_sha256": policy, "owner_unit": f"appsurface-evidence-owner-{run}.service",
-                "worker_unit": f"appsurface-evidence-worker-{run}.service", "root_exit": 1, "n02_exit": 1,
-                "n03_exit": 0, "n03_result_sha256": result["n03_result_sha256"], "account_disposition": disposition,
-                "owned_process_groups_joined": True, "trusted_enabled": False, "native_acceptance": False,
-            } and all(type(result[k]) is int for k in ("root_exit", "n02_exit", "n03_exit"))
-            and all(type(result[k]) is bool for k in ("owned_process_groups_joined", "trusted_enabled", "native_acceptance")),
-            "slot-result")
-    require(members["fixture-stdout.log"].endswith(f"{case}_SLOT_{family.upper()}_TERMINAL\n".encode()),
-            "slot-fixture-terminal")
-    policy_record = (f"  /run/appsurface-evidence-fixture/{run}/request.json\n"
-                     f"{policy}  /var/lib/appsurface-evidence-fixture/{run}/tool/fixture-policy.json\n").encode()
-    hashes = members["request-policy.sha256"]
-    require(re.fullmatch(rb"[0-9a-f]{64}", hashes[:64]) and hashes[64:] == policy_record, "slot-request-policy")
-    validate_n03_archive(members, source=source, expected_hash=result["n03_result_sha256"])
-    return run, policy, marker
-
-
 def _root_frames(raw, expected_marker):
     require(len(raw) <= 14336 and b"\r" not in raw, "slot-root-bound")
     lines = raw.splitlines(keepends=True)
@@ -208,9 +164,9 @@ def _root_frames(raw, expected_marker):
 def validate(members, *, source, base, generation, case, workflow, entry_sha256):
     """Require the original private fixture, account, worker and terminal facts to agree."""
     try:
-        run, policy, marker = _fixture_result(members, source=source, base=base, generation=generation, case=case)
-        ids = _accounts(members["negative-account-ids.tsv"])
-        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"], marker)
+        require(case in EXPECTED_MARKERS, "slot-case")
+        run, policy, ids = require_fixture_result(members, source=source, base=base, generation=generation, case=case)
+        before, after, kernel, worker = _root_frames(members["logs/n01.stderr"], EXPECTED_MARKERS[case])
         if case in COLLISIONS:
             _inspection(case, before, after, ids)
         else:
