@@ -40,7 +40,7 @@ public sealed class TailwindTaskResolverTests : IDisposable
     {
         var manifest = TaskInternal.TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath());
 
-        Assert.Equal("4.1.18", manifest.Version);
+        Assert.Equal("4.3.5", manifest.Version);
         Assert.Equal("https", manifest.BaseUri.Scheme);
         foreach (var rid in SupportedRids)
         {
@@ -443,8 +443,8 @@ public sealed class TailwindTaskResolverTests : IDisposable
 
     [Theory]
     [InlineData(null, (int)TaskInternal.TailwindCliResolutionFailure.MissingVersion)]
-    [InlineData("4.1.18-preview", (int)TaskInternal.TailwindCliResolutionFailure.InvalidVersion)]
-    [InlineData("4.1.19", (int)TaskInternal.TailwindCliResolutionFailure.InvalidVersion)]
+    [InlineData("4.3.5-preview", (int)TaskInternal.TailwindCliResolutionFailure.InvalidVersion)]
+    [InlineData("4.1.18", (int)TaskInternal.TailwindCliResolutionFailure.InvalidVersion)]
     public async Task Resolver_RejectsMissingOrMismatchedVersions(string? version, int expectedFailure)
     {
         var resolver = new TaskInternal.TailwindCliResolver(TaskInternal.TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath()));
@@ -462,7 +462,7 @@ public sealed class TailwindTaskResolverTests : IDisposable
         var resolver = new TaskInternal.TailwindCliResolver(TaskInternal.TailwindReleaseManifest.LoadFromFile(GetRepositoryManifestPath()));
 
         var exception = await Assert.ThrowsAsync<TaskInternal.TailwindCliResolutionException>(() => resolver.ResolveAsync(
-            new TaskInternal.TailwindCliResolverOptions(null, _tempRoot, Path.Join(_tempRoot, "cache"), "4.1.18", "unknown"),
+            new TaskInternal.TailwindCliResolverOptions(null, _tempRoot, TestPathUtils.PathUnder(_tempRoot, "cache"), "4.3.5", "unknown"),
             CancellationToken.None));
 
         Assert.Equal(TaskInternal.TailwindCliResolutionFailure.UnsupportedRid, exception.Failure);
@@ -482,7 +482,7 @@ public sealed class TailwindTaskResolverTests : IDisposable
             _ => null);
 
         var exception = await Assert.ThrowsAsync<TaskInternal.TailwindCliResolutionException>(() => resolver.ResolveAsync(
-            new TaskInternal.TailwindCliResolverOptions(null, _tempRoot, null, "4.1.18", "linux-x64"),
+            new TaskInternal.TailwindCliResolverOptions(null, _tempRoot, null, "4.3.5", "linux-x64"),
             CancellationToken.None));
 
         Assert.Equal(TaskInternal.TailwindCliResolutionFailure.NoCacheRoot, exception.Failure);

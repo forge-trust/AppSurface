@@ -106,7 +106,7 @@ Example CI configuration:
     </PropertyGroup>
 
 CI cache keys should include the manifest version and native build host, for example
-appsurface-tailwind-4.1.18-linux-x64. Release validation records native-host evidence
+appsurface-tailwind-4.3.5-linux-x64. Release validation records native-host evidence
 for all five supported mappings; a cross-RID executable simulation is not a substitute
 for native execution proof.
 

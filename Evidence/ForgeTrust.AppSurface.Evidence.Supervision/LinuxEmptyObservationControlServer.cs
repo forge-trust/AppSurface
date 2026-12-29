@@ -1,3 +1,7 @@
+#if EVIDENCE_PRIVATE_SLOT || EVIDENCE_PRIVATE_N11 || EVIDENCE_PRIVATE_N12
+#define OBSERVE_READY_DESCRIPTOR
+#endif
+
 using System.Runtime.ExceptionServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using static ForgeTrust.AppSurface.Evidence.Supervision.SupervisionCleanup;
@@ -33,14 +37,20 @@ internal sealed class LinuxEmptyObservationControlServer
     private readonly ControlFailureRecorder _failureRecorder;
     private int _ioJoined;
     private int _localOwnersClosed;
-#if EVIDENCE_PRIVATE_SLOT
-    private string? _negativeReadyDescriptorSha256;
+#if OBSERVE_READY_DESCRIPTOR
+    private string? _committedReadyDescriptorSha256;
+#endif
 #if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07 || EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
     /// <summary>Gets the original workspace observation only after the selected operation completed.</summary>
     internal byte[]? AllocationCheckpoint { get; private set; }
     /// <summary>Gets the successful pidfd signal number, or zero when the case sent no signal.</summary>
     internal int AllocationSignal { get; private set; }
 #endif
+#if EVIDENCE_PRIVATE_N11
+    /// <summary>Gets the original monotonic sample before the authenticated READY response.</summary>
+    internal long? ReadyStartedAt { get; private set; }
+    /// <summary>True only after the authenticated positive WAIT reply has committed on the original server.</summary>
+    internal bool StallWaitCommitted { get; private set; }
 #endif
     private readonly LinuxControlFailureLatch _failures = new();
 
@@ -115,14 +125,14 @@ internal sealed class LinuxEmptyObservationControlServer
         owner.RequireControlIdentity(token);
     }
 
-#if EVIDENCE_PRIVATE_SLOT
+#if OBSERVE_READY_DESCRIPTOR
     /// <summary>Returns the original descriptor digest after the original READY write and server drain.</summary>
     /// <remarks>The digest remains observation data only. It cannot replace the sealed-workspace comparison.</remarks>
-    internal string RequireNegativeReadyDescriptor(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
+    internal string RequireCommittedReadyDescriptor(EvidenceProtectedLaunchInput input, LinuxOwnerActivation owner,
         LinuxRunAccounts accounts, LinuxRunWorkspace workspace, LinuxWorkerProcess worker, CancellationToken token)
     {
         RequireCustodyOwner(input, owner, accounts, workspace, worker, token);
-        var digest = Volatile.Read(ref _negativeReadyDescriptorSha256);
+        var digest = Volatile.Read(ref _committedReadyDescriptorSha256);
         if (digest is null
             || !string.Equals(digest, _workspace.DescriptorSha256, StringComparison.Ordinal)) throw Rejected();
         owner.RequireControlIdentity(token);
@@ -324,7 +334,7 @@ internal sealed class LinuxEmptyObservationControlServer
         var isCleanupRequest = false;
         var stage = LinuxControlFailureStage.RequestLifetime;
         EvidenceControlOperation? operation = null;
-#if EVIDENCE_PRIVATE_SLOT
+#if OBSERVE_READY_DESCRIPTOR
         string? readyDescriptorSha256 = null;
 #endif
         try
@@ -381,9 +391,12 @@ internal sealed class LinuxEmptyObservationControlServer
                         await connection.WriteAdmissionStartAsync(io.Token).ConfigureAwait(false);
                         stage = LinuxControlFailureStage.ReadyClaim;
                         claim = _sequence.ClaimReady();
+#if EVIDENCE_PRIVATE_N11
+                        ReadyStartedAt = TimeProvider.System.GetTimestamp();
+#endif
                         stage = LinuxControlFailureStage.ReadyData;
                         response = _worker.CreateReadyData(io.Token).ReadyBytes;
-#if EVIDENCE_PRIVATE_SLOT
+#if OBSERVE_READY_DESCRIPTOR
                         readyDescriptorSha256 = _workspace.DescriptorSha256 ?? throw Rejected();
 #if EVIDENCE_PRIVATE_N04 || EVIDENCE_PRIVATE_N07
                         // Retain the empty parent before READY delivery. Only N07 changes it.
@@ -436,14 +449,17 @@ internal sealed class LinuxEmptyObservationControlServer
                 if (claim is not null)
                 {
                     stage = LinuxControlFailureStage.ReplyCommit;
-#if EVIDENCE_PRIVATE_SLOT
+#if OBSERVE_READY_DESCRIPTOR
                     var committedReady = claim.Operation == EvidenceControlOperation.Ready;
                     if (committedReady && readyDescriptorSha256 is null) throw Rejected();
 #endif
                     _sequence.CompleteWrite(claim, true);
-#if EVIDENCE_PRIVATE_SLOT
+#if EVIDENCE_PRIVATE_N11
+                    if (claim.Operation == EvidenceControlOperation.Wait && claim.Positive) StallWaitCommitted = true;
+#endif
+#if OBSERVE_READY_DESCRIPTOR
                     if (committedReady
-                        && Interlocked.CompareExchange(ref _negativeReadyDescriptorSha256, readyDescriptorSha256, null) is not null)
+                        && Interlocked.CompareExchange(ref _committedReadyDescriptorSha256, readyDescriptorSha256, null) is not null)
                         throw Rejected();
 #endif
                     committedExit = claim.Operation == EvidenceControlOperation.Exit;

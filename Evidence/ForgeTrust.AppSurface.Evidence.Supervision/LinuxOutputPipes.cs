@@ -48,7 +48,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
 {
     private readonly SafeFileHandle _stdoutWrite;
     private readonly SafeFileHandle _stderrWrite;
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12
     private readonly PipeReader? _stderrReader;
 #endif
     /// <summary>Gets the original paired pumps for account settlement after the stop attempt.</summary>
@@ -59,7 +59,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     {
         _stdoutWrite = stdoutWrite;
         _stderrWrite = stderrWrite;
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12
         _stderrReader = stderr as PipeReader;
 #endif
         Ownership = new(stdout, stderr, stdoutWrite, stderrWrite);
@@ -74,6 +74,19 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         reader.ObserveCancellationPhase(matcher);
         return matcher.Completion;
     }
+#endif
+
+#if EVIDENCE_PRIVATE_N12
+    /// <summary>Observe only the worker error stream before either output pump starts.</summary>
+    internal void ObserveDescendant()
+    {
+        if (_stderrReader is null || _stderrReader.Descendant is not null)
+            throw LinuxSystemdBackend.InvalidControl();
+        _stderrReader.Descendant = new LinuxDescendantFrame();
+    }
+
+    /// <summary>Gets the candidate PID from the single charged stderr reader. Root verifies the kernel identity separately.</summary>
+    internal Task<uint> DescendantPid => _stderrReader?.Descendant?.Completion ?? throw LinuxSystemdBackend.InvalidControl();
 #endif
 
     /// <summary>Gets the borrowed stdout write handle for typed D-Bus WriteVariantHandle serialization.</summary>
@@ -181,6 +194,10 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         }
 #endif
 
+#if EVIDENCE_PRIVATE_N12
+        internal LinuxDescendantFrame? Descendant { get; set; }
+#endif
+
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
             ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
@@ -189,6 +206,8 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
             var read = ReadPipeAsync(buffer, cancellationToken);
 #if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
             if (_cancellationPhase is { } matcher) return matcher.ObserveReadAsync(read, buffer);
+#elif EVIDENCE_PRIVATE_N12
+            if (Descendant is { } matcher) return matcher.ObserveReadAsync(read, buffer);
 #endif
             return read;
         }
