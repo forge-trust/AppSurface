@@ -3,12 +3,20 @@
 set -eu
 umask 077
 : "${ROOT:?absent physical output outside the checkout}" "${NUGET_PACKAGES:?shared producer cache}"
-case "$ROOT" in /*) ;; *) exit 2 ;; esac
-repo=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
+case "$ROOT" in */|*/.|*/..|*//*) exit 2 ;; /*) ;; *) exit 2 ;; esac
+repo=$(CDPATH='' cd -P "$(dirname "$0")/../../.." && pwd -P)
+parent=${ROOT%/*}
+parent=${parent:-/}
+physical=$(CDPATH='' cd -P "$parent" && pwd -P) || exit 2
+test "$physical" = "$parent" || exit 2
+# Check directory identity too, including differently cased aliases on macOS.
+while test "$parent" != /; do
+    if test "$parent" -ef "$repo"; then exit 2; fi
+    parent=$(dirname "$parent")
+done
 cd "$repo"
 mkdir "$ROOT"
-test "$(cd "$ROOT" && pwd -P)" = "$ROOT"
-case "$ROOT/" in "$repo/"*) exit 2 ;; esac
+sh tests/keycloak-identity-feasibility/recovery-consumer/check-root.sh "$ROOT"
 export FEED="$ROOT/feed" OUT="$ROOT/host" VERSION=0.0.0-local.1093
 project=Auth/ForgeTrust.AppSurface.Auth.Keycloak
 dotnet pack "$project" -c Release -m:1 --disable-build-servers -p:RestoreLockedMode=true -p:Version="$VERSION" \
