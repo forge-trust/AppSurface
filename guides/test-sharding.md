@@ -238,6 +238,27 @@ Keep the service providers independent so the final collection check can detect 
 model need a small sidebar source tree even when startup harvesting is disabled. Rendering the
 layout can still start a harvest.
 
+The [read-only evaluator cases](../Web/ForgeTrust.AppSurface.Docs.Tests/RepositoryAppSurfaceEvaluatorDocsTests.cs)
+share one index for the same Markdown inputs and sanitizer. Keep independent caches when testing
+invalidation, changing harvesters or [measuring a cold generation](../Web/ForgeTrust.AppSurface.Docs.Tests/RepositoryRecommendationResourceMeasurements.cs).
+The [repository link checks](../Web/ForgeTrust.AppSurface.Docs.Tests/DocAggregatorTests.cs)
+share sanitized output only for the same immutable HTML string. Markdown-only and combined C#
+harvests still build separate route maps, and rewritten strings go through the sanitizer again.
+Each [LikeC4 source build](../Web/ForgeTrust.AppSurface.Docs.Tests/AppSurfaceDocsLikeC4SourceTreeBuildTests.cs)
+restores and builds in one MSBuild invocation. Pass the isolated layout properties to both phases.
+An explicit restore property set replaces the build properties during restore.
+
+In [RazorWire loading tests](../Web/ForgeTrust.RazorWire.IntegrationTests/RazorWireFormLoadingPlaywrightTests.cs),
+hold the request while asserting pending state. Once released, the MVC action can run without
+the sample's demonstration delay. Use the browser clock for JavaScript timers. Browser navigation
+deadlines and server delays still run in real time.
+
+[PackageIndex timing tests](../tools/ForgeTrust.AppSurface.PackageIndex.Tests/DurableTemplateTimingWorkflowTests.cs)
+expand the immutable template once per runner. Write fresh inputs into each sample and let its
+restore or test command produce assets. The [simulated PostgreSQL runtime](../tools/ForgeTrust.AppSurface.PackageIndex.Tests/DurableTemplateNativePostgreSqlTests.cs)
+advances its own clock between cleanup probes. Keep real processes on system time so a late
+postmaster or an open listener blocks cleanup for the full observation window.
+
 The [test producer fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/TestEvidenceProducerProcessTests.cs)
 shares one successful SDK evaluation, restore and build across four sequential filters of one
 unchanged project. Each filter runs discovery, and each nonempty selection runs the tests again.

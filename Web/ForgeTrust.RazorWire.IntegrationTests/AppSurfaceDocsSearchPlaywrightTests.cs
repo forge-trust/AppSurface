@@ -932,6 +932,7 @@ public sealed class AppSurfaceDocsSearchPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
+        await page.Clock.InstallAsync();
         var runtimeRequests = 0;
 
         await page.RouteAsync(
@@ -954,6 +955,10 @@ public sealed class AppSurfaceDocsSearchPlaywrightTests
             });
 
         await page.GotoAsync($"{_fixture.DocsUrl}/search");
+        // The deferred script finished loading without installing MiniSearch. Exercise
+        // the client's full availability timeout before retrying the real runtime.
+        Assert.Equal(1, await page.EvaluateAsync<int>("() => window.__rwMiniSearchRuntimeIntercept"));
+        await page.Clock.RunForAsync(10_000);
         await page.WaitForSelectorAsync("#docs-search-page-failure", new PageWaitForSelectorOptions
         {
             Timeout = 30_000,

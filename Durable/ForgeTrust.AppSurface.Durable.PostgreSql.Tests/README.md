@@ -8,6 +8,13 @@ It records the role and function OIDs before commit. Each [handoff case](Postgre
 uses the store ID returned when its own epoch was initialized. Reread the database when checking
 state after a mutation.
 
+Each [process-loss case](PostgreSqlDurableWorkExecutionProcessTests.cs) reads the work, admission
+markers and provider ledger in one scoped snapshot after the child exits and another after recovery.
+Keep those reads separate so a stale result cannot hide a duplicate effect. The
+[health scale test](PostgreSqlScaleIntegrationTests.cs) configures one plan capture session for
+each distribution. Clear the notices before every surface mask and release the session before
+measuring latency.
+
 ## Select and discover the cohorts
 
 Run from the repository root with the SDK pinned by [global.json](../../global.json). Discovery needs no database.

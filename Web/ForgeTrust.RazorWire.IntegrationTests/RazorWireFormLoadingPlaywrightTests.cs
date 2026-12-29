@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Playwright;
 
 namespace ForgeTrust.RazorWire.IntegrationTests;
@@ -7,6 +8,7 @@ namespace ForgeTrust.RazorWire.IntegrationTests;
 [Trait("Category", "Integration")]
 public sealed class RazorWireFormLoadingPlaywrightTests
 {
+    private const string SubmitFormRoute = "**/Reactivity/SubmitFormLoading**";
     private readonly RazorWireMvcPlaywrightFixture _fixture;
 
     public RazorWireFormLoadingPlaywrightTests(RazorWireMvcPlaywrightFixture fixture)
@@ -19,6 +21,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
+        await page.RouteAsync(SubmitFormRoute, ContinueWithoutDemoDelayAsync);
         var posts = new ConcurrentQueue<string>();
         var requests = new ConcurrentQueue<string>();
         var tokenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -208,11 +211,11 @@ public sealed class RazorWireFormLoadingPlaywrightTests
         Assert.Equal("true", await page.Locator("#loading-fallback-form").GetAttributeAsync("data-rw-loading"));
         var postStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             postStarted.TrySetResult();
             await releasePost.Task;
-            await route.ContinueAsync();
+            await ContinueWithoutDemoDelayAsync(route);
         });
         var pageContentTop = await page.EvaluateAsync<double>(
             "() => document.querySelector('#form-loading-result').getBoundingClientRect().top + scrollY");
@@ -257,6 +260,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync(new BrowserNewContextOptions { JavaScriptEnabled = false });
         var page = await context.NewPageAsync();
+        await page.RouteAsync(SubmitFormRoute, ContinueWithoutDemoDelayAsync);
         await page.GotoAsync($"{_fixture.BaseUrl}/Reactivity/FormLoading");
 
         var response = await page.RunAndWaitForResponseAsync(
@@ -275,11 +279,11 @@ public sealed class RazorWireFormLoadingPlaywrightTests
 
         var postStarted = new TaskCompletionSource<IRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             postStarted.TrySetResult(route.Request);
             await releasePost.Task;
-            await route.ContinueAsync();
+            await ContinueWithoutDemoDelayAsync(route);
         });
 
         try
@@ -323,9 +327,10 @@ public sealed class RazorWireFormLoadingPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
+        await page.Clock.InstallAsync();
         var postStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             postStarted.TrySetResult();
             await releasePost.Task;
@@ -345,7 +350,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
             var indicator = page.Locator("section[data-rw-loading-boundary]:has(#loading-site-form) > [data-rw-loading-indicator]");
             await Assertions.Expect(indicator).ToBeVisibleAsync();
 
-            await Task.Delay(TimeSpan.FromSeconds(10));
+            await page.Clock.RunForAsync(10_000);
             await Assertions.Expect(indicator).ToBeVisibleAsync();
             Assert.Equal("pending", await page.Locator("#loading-site-form").GetAttributeAsync("data-rw-loading-state"));
             Assert.True(await page.Locator("#loading-site-form button").IsDisabledAsync());
@@ -367,7 +372,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
         var page = await context.NewPageAsync();
         var postStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseAbort = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             postStarted.TrySetResult();
             await releaseAbort.Task;
@@ -444,6 +449,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
+        await page.RouteAsync(SubmitFormRoute, ContinueWithoutDemoDelayAsync);
         var tokenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseToken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var posts = 0;
@@ -518,6 +524,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
+        await page.RouteAsync(SubmitFormRoute, ContinueWithoutDemoDelayAsync);
         var tokenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseToken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await page.RouteAsync("**/_rw/antiforgery/token", async route =>
@@ -561,7 +568,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
         var releasePost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var visitStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseVisit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             postStarted.TrySetResult();
             await releasePost.Task;
@@ -629,7 +636,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
         var page = await context.NewPageAsync();
         var postStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             postStarted.TrySetResult();
             await releasePost.Task;
@@ -713,7 +720,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
         var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await page.RouteAsync("**/Reactivity/SubmitFormLoading**", async route =>
+        await page.RouteAsync(SubmitFormRoute, async route =>
         {
             if (route.Request.Url.Contains("delayMs=2000", StringComparison.Ordinal))
             {
@@ -726,7 +733,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
                 await releaseFirst.Task;
             }
 
-            await route.ContinueAsync();
+            await ContinueWithoutDemoDelayAsync(route);
         });
 
         try
@@ -778,6 +785,7 @@ public sealed class RazorWireFormLoadingPlaywrightTests
     {
         await using var context = await _fixture.Browser.NewContextAsync();
         var page = await context.NewPageAsync();
+        await page.RouteAsync(SubmitFormRoute, ContinueWithoutDemoDelayAsync);
         var tokenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseToken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await page.RouteAsync("**/_rw/antiforgery/token", async route =>
@@ -853,5 +861,19 @@ public sealed class RazorWireFormLoadingPlaywrightTests
         {
             releaseToken.TrySetResult();
         }
+    }
+
+    // Use only when a route or token gate already controls the pending state, or
+    // when checking the response alone. Preserve the real MVC action, headers and body.
+    private static Task ContinueWithoutDemoDelayAsync(IRoute route)
+    {
+        var url = new Uri(route.Request.Url);
+        return route.ContinueAsync(new RouteContinueOptions
+        {
+            Url = QueryHelpers.AddQueryString(
+                url.GetLeftPart(UriPartial.Path),
+                QueryHelpers.ParseQuery(url.Query)
+                    .Where(pair => !pair.Key.Equals("delayMs", StringComparison.OrdinalIgnoreCase)))
+        });
     }
 }

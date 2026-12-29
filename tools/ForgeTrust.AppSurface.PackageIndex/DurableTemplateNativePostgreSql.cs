@@ -648,15 +648,17 @@ internal sealed class DurableTemplateNativePostgreSql : IAsyncDisposable
                 $"Native PostgreSQL initdb process termination could not be verified; the owned root was retained at '{_rootDirectory}'.");
         }
 
-        var deadline = Stopwatch.StartNew();
+        var clock = _runtime.CleanupClock;
+        var started = clock.GetTimestamp();
+        long ElapsedMilliseconds() => clock.GetElapsedTime(started).Ticks / TimeSpan.TicksPerMillisecond;
         var absentSinceMilliseconds = -1L;
         var stopAttemptedForProcessId = -1;
 
-        while (deadline.ElapsedMilliseconds < cleanupTimeoutMilliseconds)
+        while (ElapsedMilliseconds() < cleanupTimeoutMilliseconds)
         {
             RequireOwnedRoot(_rootDirectory, _ownerMarkerPath, _ownerToken);
             RequireNoReparsePointsWithin(_rootDirectory);
-            var remaining = cleanupTimeoutMilliseconds - checked((int)deadline.ElapsedMilliseconds);
+            var remaining = cleanupTimeoutMilliseconds - checked((int)ElapsedMilliseconds());
             var process = _runtime.FindOwnedPostmaster(_dataDirectory, _postgresPath, _port);
             if (process is not null)
             {
@@ -698,9 +700,9 @@ internal sealed class DurableTemplateNativePostgreSql : IAsyncDisposable
                     else
                     {
                         absentSinceMilliseconds = absentSinceMilliseconds < 0
-                            ? deadline.ElapsedMilliseconds
+                            ? ElapsedMilliseconds()
                             : absentSinceMilliseconds;
-                        var stableAbsence = deadline.ElapsedMilliseconds - absentSinceMilliseconds;
+                        var stableAbsence = ElapsedMilliseconds() - absentSinceMilliseconds;
                         var lateStartWaitComplete = !allowLateStart || !_startCommandTimedOut
                             ? stableAbsence >= 500
                             : stableAbsence >= cleanupTimeoutMilliseconds;
@@ -712,7 +714,7 @@ internal sealed class DurableTemplateNativePostgreSql : IAsyncDisposable
                 }
             }
 
-            await Task.Delay(Math.Min(100, Math.Max(1, remaining)));
+            await _runtime.WaitForCleanupProbeAsync(TimeSpan.FromMilliseconds(Math.Clamp(remaining, 1, 100)));
         }
 
         var finalProcess = _runtime.FindOwnedPostmaster(_dataDirectory, _postgresPath, _port);
@@ -729,7 +731,7 @@ internal sealed class DurableTemplateNativePostgreSql : IAsyncDisposable
         }
 
         if (_startCommandIssued && allowLateStart && _startCommandTimedOut
-            && deadline.ElapsedMilliseconds >= cleanupTimeoutMilliseconds - 500)
+            && ElapsedMilliseconds() >= cleanupTimeoutMilliseconds - 500)
         {
             // The full cleanup window was spent observing a timed-out pg_ctl start for a late postmaster.
             // A root is removable only when no owned PID, matching process, or authenticated listener remains.
@@ -1619,6 +1621,17 @@ internal sealed record NativePostgreSqlProcessIdentity(int ProcessId, long Start
 /// <summary>Injectable OS boundary for root/TTY checks, ephemeral ports, and postmaster ownership verification.</summary>
 internal interface INativePostgreSqlRuntime
 {
+    /// <summary>
+    /// Monotonic clock for the postmaster stop and stable-absence probes. Real processes always use
+    /// system time. Simulated runtimes must advance this clock when waiting between probes.
+    /// </summary>
+    TimeProvider CleanupClock => TimeProvider.System;
+
+    /// <summary>Waits between ownership checks without resetting the shared cleanup allowance.</summary>
+    /// <param name="delay">Positive interval of at most 100 ms, bounded by the remaining observation window.</param>
+    /// <returns>A task completing after the interval on <see cref="CleanupClock"/>.</returns>
+    Task WaitForCleanupProbeAsync(TimeSpan delay) => Task.Delay(delay, CleanupClock);
+
     /// <summary>Whether the current Unix effective user is root.</summary>
     bool IsRunningAsRoot { get; }
 
