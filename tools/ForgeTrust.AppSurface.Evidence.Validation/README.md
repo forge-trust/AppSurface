@@ -1579,14 +1579,14 @@ A matching revision alone cannot detect uncommitted edits. Rebuild after changes
 | `neutral` | Fresh destination and the exact CLI archive via `--package` | Four neutral libraries |
 | `extend-neutral` | Existing neutral feed, omit `--package` | Four additional libraries |
 
-On Windows and macOS the [build workflow](../../.github/workflows/build.yml) uses the locked restore
+On Windows and macOS the [build workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/build.yml) uses the locked restore
 of the [Aspire test graph](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj).
 Building the [CLI](../../Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj) and running
 the [validator](./ForgeTrust.AppSurface.Evidence.Validation.csproj) builds all eight libraries.
 Use `--mode reuse` to pack those outputs on the same runner. The coverage collector builds
 the selected test projects before starting the two test hosts.
 
-The [native acceptance workflow](../../.github/workflows/native-evidence-validation.yml) reuses the Release outputs of its validator and CLI builds. It uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
+The [native acceptance workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml) reuses the Release outputs of its validator and CLI builds. It uses `neutral` to prepare the CLI and four coverage libraries (Core, Evidence.Contracts, Evidence.Coverage and Coverage), then `extend-neutral` to add four reuse libraries to that same feed after the neutral consumer proof. In either fresh mode, `--package` supplies the existing CLI archive for the requested version. The [candidate package catalog](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/PackedCandidatePackages.cs) supplies the exact archive IDs for both feed preparation and reuse admission. The consumer proofs independently verify the package contents and provenance.
 
 In a fresh `reuse` feed built from source, [feed preparation](./PackedCandidateFeed.cs) orders packs by
 build dependency independently of the [admission catalog](./PackedCandidatePackages.cs). The CLI packs first.
