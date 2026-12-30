@@ -7,7 +7,8 @@ import re
 from baseline_records import decode, require
 from check_slot_identity import (FIXTURE_SECONDS, MAX_PID, MAX_STREAM_BYTES, UINT64_MAX,
                                  require_live_worker, require_worker_descriptor)
-from private_records import ARCHIVE_NAMES, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
+from private_records import (ARCHIVE_NAMES, ROOT_ERROR, ROOT_FAILURE, require_descriptor_source, require_exact,
+                             require_fixture_result, require_positive)
 
 __all__ = ("ARCHIVE_NAMES", "validate")
 
@@ -16,22 +17,12 @@ def _digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _exact(actual, expected, category):
-    # Python equality alone treats True, 1 and 1.0 as the same value.
-    require(json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True), category)
-
-
-def _positive(value, limit):
-    require(type(value) is int and 0 < value <= limit, "shutdown-number")
-    return value
-
-
 def _publication(members):
     summary = dict(ClaimKind="ObservationOnly", CleanupCompleted=True, Eligibility="Informational",
                    ExecutionVerdict="Passed", Mode="Observation")
     raw = members["logs/n01.stdout"]
     require(0 < len(raw) <= 4096, "shutdown-summary")
-    _exact(decode(raw), summary, "shutdown-summary")
+    require_exact(decode(raw), summary, "shutdown-summary")
     hashes = b""
     for name in ("evidence-plan.json", "evidence-manifest.json", "evidence-summary.json"):
         raw = members["raw-" + name]
@@ -59,7 +50,7 @@ def _root(members, case):
         expected = ROOT_FAILURE if case == "N11" else dict(
             ROOT_FAILURE, phase="WorkerStart", error_kind="Cancelled", diagnostic_code=None, control_failure=None)
         require(lf and error == ROOT_ERROR, "shutdown-error")
-        _exact(decode(failure), expected, "shutdown-reason")
+        require_exact(decode(failure), expected, "shutdown-reason")
     return decode(frame)
 
 
@@ -83,9 +74,9 @@ def _observation(case, frame, group):
                 and type(elapsed) is int and elapsed >= grace * 1000, "shutdown-stall")
         return dict(callback="resolve", grace_seconds=grace, ready_to_terminal_ms=elapsed,
                     wait_committed=True, disposer_invoked=False)
-    child = _positive(observation["child_pid"], MAX_PID)
-    ticks = _positive(observation["child_ticks"], UINT64_MAX)
-    inode = _positive(observation["group_inode"], UINT64_MAX)
+    child = require_positive(observation["child_pid"], MAX_PID)
+    ticks = require_positive(observation["child_ticks"], UINT64_MAX)
+    inode = require_positive(observation["group_inode"], UINT64_MAX)
     error = f"ASEVDOBS-CHILD:{child}\n".encode()
     require((code, status) == (1, 0) and child != frame["pid"] and ticks >= frame["ticks"]
             and length == len(error) and digest == _digest(error), "shutdown-descendant")
@@ -97,13 +88,14 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
     """Bind shutdown, worker identity, account disposition and the case-specific terminal result."""
     try:
         require(case in ("N10", "N11", "N12"), "shutdown-case")
-        run, policy, ids = require_fixture_result(members, source=source, base=base, generation=generation, case=case)
+        run, policy, ids, _ = require_fixture_result(
+            members, source=source, base=base, generation=generation, case=case)
         require(run != "0" * 32, "shutdown-generation")
         frame = _root(members, case)
         unit = f"appsurface-evidence-worker-{run}.service"
         group = "/system.slice/" + unit
-        pid = _positive(frame["pid"], MAX_PID)
-        ticks = _positive(frame["ticks"], UINT64_MAX)
+        pid = require_positive(frame["pid"], MAX_PID)
+        ticks = require_positive(frame["ticks"], UINT64_MAX)
         live = members["worker-live.json"]
         require(0 < len(live) <= 4096, "shutdown-live-size")
         require_live_worker(decode(live), pid=pid, ticks=ticks, group=group, worker_uid=ids[0], worker_gid=ids[1])
@@ -113,12 +105,12 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
         else:
             raw = members["negative-descriptor.json"]
             descriptor = require_worker_descriptor(raw, run, policy, ids)
-            require(descriptor["worker_pid"] == pid and descriptor["subject_revision"] == source
-                    and descriptor["base_revision"] == base and descriptor["entry_sha256"] == entry_sha256
-                    and descriptor["workflow_identity"] == workflow, "shutdown-descriptor")
+            require(descriptor["worker_pid"] == pid, "shutdown-descriptor")
+            require_descriptor_source(descriptor, source=source, base=base, workflow=workflow,
+                                      entry_sha256=entry_sha256, category="shutdown-descriptor")
             descriptor_hash = _digest(raw)
         require(frame["stopped"] in ("inactive", "failed"), "shutdown-stopped")
-        _exact(frame, dict(schema="issue779-shutdown-v1", control=case, generation=run, source=source, base=base,
+        require_exact(frame, dict(schema="issue779-shutdown-v1", control=case, generation=run, source=source, base=base,
                            workflow=workflow, entry_sha256=entry_sha256, policy_sha256=policy,
                            descriptor_sha256=descriptor_hash, accounts=list(ids), pid=pid, ticks=ticks, unit=unit,
                            status=frame["status"], code=frame["code"], stopped=frame["stopped"], stops=2,

@@ -18,7 +18,7 @@ from procedures.slot import bridge
 
 from . import REPOSITORY, ROOT, load_script
 from .fixture_test_support import CapturedProcedures, peer_members, retained_archive, write_command_receipts
-from .slot_test_support import SHUTDOWN, shutdown_members, slot_identity
+from .slot_test_support import OWNERS, SHUTDOWN, owner_members, shutdown_members, slot_identity
 
 
 MARKER = b"ASEVDOBS:Allocate:Io\n"
@@ -105,7 +105,7 @@ def replace_frame(members, index, raw):
 # stand in for host tools and cannot establish a protected Linux result.
 LIFECYCLE_CONTROLS = r"""
 set -euo pipefail
-private=$1; log=$private; observed=0; launch_pid=; n01=1; defect=$2; fixture_case=$3
+private=$1; log=$private; observed=0; launch_pid=; observer_pid=; n01=1; defect=$2; fixture_case=$3
 if [[ $fixture_case == N12 ]]; then n01=0; fi
 worker_live_stdout=$log/observer.stdout; worker_live_stderr=$log/observer.stderr
 names=(worker subject results)
@@ -139,7 +139,10 @@ bounded() {
    esac ;;
   dd) cp "$descriptor" "$private/negative-descriptor.json" ;;
   find)
-   if [[ $fixture_case == N12 && $3 == "$workspace/output/evidence" ]]; then
+   if [[ ($fixture_case == N13 || $fixture_case == N14) && $3 == "$workspace/output" ]]; then
+    printf x
+    if [[ $defect == occupied-output ]]; then printf x; fi
+   elif [[ $fixture_case == N12 && $3 == "$workspace/output/evidence" ]]; then
     for _ in "$3"/*; do printf x; done
    elif [[ $defect == occupied-* && $3 == "$workspace/${defect#occupied-}" ]]; then printf x; fi ;;
   stat)
@@ -186,22 +189,25 @@ LIFECYCLE_FAILURES = {
     "N11": {"occupied-output": "shutdown-publication", "occupied-raw-results": "shutdown-publication"},
     "N12": {"reused": "descendant-nss", "extra-file": "final-file-set",
             "bad-summary": "N01-summary", "occupied-raw-results": "final-workspace"},
+    **{case: {"occupied-output": "owner-publication", "occupied-output/evidence": "owner-publication",
+              "occupied-raw-results": "owner-publication"} for case in ("N13", "N14")},
+    "N15": {"occupied-output": "owner-publication", "descriptor": "pending-descriptor"},
 }
 
 
 def prepare_lifecycle_workspace(root, case, members):
     for name in ("worker", "output", "raw-results", "output-original"):
         (root / name).mkdir()
-    if case in ("N09", "N12"):
+    if case in ("N09", "N12", "N13", "N14"):
         (root / "output/evidence").mkdir()
     if case == "N12":
         (root / "n01.stdout").write_bytes(members["logs/n01.stdout"])
         for name in ("evidence-plan.json", "evidence-manifest.json", "evidence-summary.json"):
             (root / "output/evidence" / name).write_bytes(members["raw-" + name])
-    if case == "N04":
+    if case == "N04" or case in OWNERS:
         for name in ("observer.stdout", "observer.stderr"):
             (root / name).write_bytes(members["logs/" + name])
-    if case != "N10":
+    if case not in ("N10", "N15"):
         (root / "worker/worker-control.json").write_bytes(members["negative-descriptor.json"])
     (root / "worker-live.json").write_bytes(members["worker-live.json"])
     (root / "n01.stderr").write_bytes(members["logs/n01.stderr"])
@@ -237,7 +243,7 @@ class SlotCollisionTests(CapturedProcedures):
 
     def members(self, case):
         script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
-        data = slot_identity() if case in SHUTDOWN else slot_identity(worker_stderr(case))
+        data = slot_identity() if case in SHUTDOWN or case in OWNERS else slot_identity(worker_stderr(case))
         descriptor = json.loads(data["descriptor_raw"])
         source = descriptor["subject_revision"]
         base = descriptor["base_revision"]
@@ -262,6 +268,8 @@ class SlotCollisionTests(CapturedProcedures):
                    "negative-account-ids.tsv": ("\t".join(map(str, data["account_ids"])) + "\n").encode()}
         if case in SHUTDOWN:
             shutdown_members(case, members, data, descriptor)
+        elif case in OWNERS:
+            owner_members(case, members, descriptor)
         else:
             members["logs/n01.stderr"] = supervisor_stderr(case, data)
         if case == "N04":
@@ -294,6 +302,10 @@ class SlotCollisionTests(CapturedProcedures):
                     self.assertIn(b"if ((n01 != 0)); then", script)
                     self.assertIn(b"fail final-file-custody", script)
                     self.assertIn(b"fail descendant-nss", script)
+                elif case in OWNERS:
+                    self.assertIn(b"if ((n01 != 1 && n01 != 137", script)
+                    self.assertIn(b"RuntimeMaxSec=120s", script)
+                    self.assertIn(b"fail owner-publication", script)
                 else:
                     self.assertIn(b"if ((n01 != 1)); then", script)
                     self.assertEqual(1, script.count(b"fail slot-worker-outcome"))
@@ -332,7 +344,7 @@ class SlotCollisionTests(CapturedProcedures):
                 self.assertEqual(bridge.verify_packet(context, deadline=self.deadline), [
                     dict(case=case, passed=True, skipped=False, procedure_sha256=bridge.sha(script),
                          evidence_sha256=bridge.sha(bridge.canonical(packet)))])
-                evidence = "worker-live.json" if case == "N10" else "negative-descriptor.json"
+                evidence = "worker-live.json" if case in ("N10", "N15") else "negative-descriptor.json"
                 (path / "retained" / evidence).write_bytes(b"{}")
                 with self.assertRaisesRegex(ValueError, "packet-retained-bytes"):
                     bridge.verify_packet(context, deadline=self.deadline)
@@ -408,18 +420,22 @@ class SlotCollisionTests(CapturedProcedures):
             with self.assertRaises(ValueError):
                 records.validate(replace_frame(members, TERMINAL, b""), **identity)
 
-    def test_only_n04_embeds_the_captured_observer_in_the_existing_shell(self):
-        source = (ROOT / "procedures/slot/observe-broker.py").read_bytes()
+    def test_only_peer_and_owner_cases_embed_their_captured_observer_in_the_existing_shell(self):
         for case in bridge.CASE_SETS:
             script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
             self.assertEqual(case == "N04", b"N04_PEER" in script)
-            if case == "N04":
+            self.assertEqual(case in OWNERS, b"OWNER_CASE" in script)
+            if case == "N04" or case in OWNERS:
+                kind, marker = ("broker", b"N04_PEER") if case == "N04" else ("owner", b"OWNER_CASE")
+                source = (ROOT / f"procedures/slot/observe-{kind}.py").read_bytes()
                 quoted = script.split(b"\"$(remaining)\" bash -c ", 1)[1].split(b"' -- \"$work_end\"", 1)[0] + b"'"
                 (command,) = shlex.split(quoted.decode())
                 body = command.encode()
                 subprocess.run(["bash", "-n"], input=body, check=True, timeout=5)
                 self.assertIn(b"   /usr/bin/python3.12 -I -S -B - ", body)
-                self.assertEqual(source, body.split(b"<<\\N04_PEER\n", 1)[1].split(b"N04_PEER\n", 1)[0])
+                if case in OWNERS:
+                    self.assertIn(b' - ' + case.encode() + b' "$end" "$control" ', body)
+                self.assertEqual(source, body.split(b"<<\\" + marker + b"\n", 1)[1].split(marker + b"\n", 1)[0])
 
     def test_broker_observer_requires_matching_worker_and_immediate_eof(self):
         observer = load_script("procedures/slot/observe-broker.py")
@@ -578,7 +594,7 @@ class SlotCollisionTests(CapturedProcedures):
                     records.validate({**members, "logs/n01.stderr": bad}, **identity)
 
     def test_lifecycle_shell_reaches_shared_peer_checks_only_after_terminal_verification(self):
-        for case in (*CHECKPOINTS, *SHUTDOWN):
+        for case in (*CHECKPOINTS, *SHUTDOWN, *OWNERS):
             script, members, _ = self.members(case)
             verifier = lifecycle_verifier(script)
             for defect, expected in (("none", None), *LIFECYCLE_FAILURES[case].items()):
@@ -607,6 +623,101 @@ class SlotCollisionTests(CapturedProcedures):
                             self.assertEqual(members[name], (root / name).read_bytes())
                         else:
                             self.assertFalse((root / name).exists())
+
+    def test_rehashed_descriptor_must_still_match_the_selected_source(self):
+        substitutions = dict(subject_revision="e" * 40, base_revision="f" * 40,
+                             workflow_identity="another-workflow", entry_sha256="f" * 64)
+        for case, category in (("N05", "slot-source-identity"), ("N11", "shutdown-descriptor"),
+                               ("N13", "owner-descriptor")):
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            original = members["negative-descriptor.json"]
+            phase = members["logs/n01.stderr"]
+            for field, value in substitutions.items():
+                with self.subTest(case=case, field=field), self.assert_rejected(category):
+                    descriptor = bridge.canonical({**json.loads(original), field: value}).removesuffix(b"\n")
+                    updated = phase.replace(bridge.sha(original).encode(), bridge.sha(descriptor).encode())
+                    self.assertNotEqual(phase, updated)
+                    changed = {**members, "negative-descriptor.json": descriptor, "logs/n01.stderr": updated}
+                    if case in OWNERS:
+                        terminal = json.loads(members["logs/observer.stdout"])
+                        terminal["phase_sha256"] = bridge.sha(updated)
+                        changed["logs/observer.stdout"] = bridge.canonical(terminal)
+                    records.validate(changed, **identity)
+
+    def test_launcher_exit_requires_an_allowed_integer_for_every_family(self):
+        for case, invalid in (("N04", 137), ("N05", 0), ("N09", 0), ("N12", 1), ("N13", 143),
+                              ("N14", 0), ("N15", 143)):
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            receipt = json.loads(members["fixture-result.json"])
+            for code in (invalid, bool(receipt["root_exit"]), float(receipt["root_exit"])):
+                with self.subTest(case=case, code=code), self.assert_rejected("owner-launch", "slot-result"):
+                    raw = bridge.canonical({**receipt, "root_exit": code})
+                    records.validate({**members, "fixture-result.json": raw}, **identity)
+
+    def test_owner_readback_binds_each_phase_and_terminal_to_the_original_run(self):
+        for case in OWNERS:
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            owner = json.loads(members["logs/n01.stderr"])
+            terminal = json.loads(members["logs/observer.stdout"])
+            for field, value in dict(source="0"*40, base="0"*40, generation="0"*32, control="N16",
+                                     accounts=[], phase="ready", worker_pid=999, worker_ticks=987655, owner_pid=123,
+                                     owner_ticks=987655, workflow="other", policy_sha256="d"*64, entry_sha256="b"*64,
+                                     descriptor_sha256="c"*64, pending_job="/job/5", extra=False).items():
+                with self.subTest(case=case, phase=field), self.assertRaises(ValueError):
+                    raw = bridge.canonical({**owner, field: value})
+                    update = {**terminal, "phase_sha256": bridge.sha(raw)}
+                    records.validate({**members, "logs/n01.stderr": raw,
+                                      "logs/observer.stdout": bridge.canonical(update)}, **identity)
+            for field, value in dict(phase_sha256="f"*64, generation="0"*32, worker_pid=124, owner_ticks=1,
+                                     owner_pid=False, worker_ticks=0, owner_unit="other", worker_unit="other",
+                                     guard_inode=0, binds_to=1, after=False, groups_empty=False, code=1, status=0,
+                                     signal=15, signal_us=9_000_000, joined_us=135_000_001, worker_exit_us=11,
+                                     native_authority=True, unexpected=1, result="success").items():
+                with self.subTest(case=case, terminal=field), self.assertRaises(ValueError):
+                    raw = bridge.canonical({**terminal, field: value})
+                    records.validate({**members, "logs/observer.stdout": raw}, **identity)
+            for name in ("negative-descriptor.json", "worker-live.json", "negative-account-ids.tsv",
+                         "logs/observer.stderr", "logs/n01.stdout", "final-files.sha256"):
+                with self.subTest(case=case, member=name), self.assertRaises(ValueError):
+                    records.validate({**members, name: b"{}\n"}, **identity)
+
+    def test_suspension_requires_original_runtime_and_stop_deadline_even_for_sigkill(self):
+        _, members, identity = self.members("N14")
+        records = bridge.load_records("N14", self.capture, REPOSITORY, deadline=self.deadline)
+        original = json.loads(members["logs/observer.stdout"])
+
+        def check(**changes):
+            raw = bridge.canonical({**original, **changes})
+            records.validate({**members, "logs/observer.stdout": raw}, **identity)
+
+        check(owner_exit_us=135_000_000, joined_us=135_000_000, status=9)
+        receipt = json.loads(members["fixture-result.json"])
+        for code, status in ((137, 9), (143, 15)):
+            with self.subTest(code=code):
+                launched = {**members, "fixture-result.json": bridge.canonical({**receipt, "root_exit": code})}
+                terminal = bridge.canonical({**original, "status": status})
+                records.validate({**launched, "logs/observer.stdout": terminal}, **identity)
+                wrong = bridge.canonical({**original, "status": 9 if status == 15 else 15})
+                with self.assert_rejected("owner-launch-status"):
+                    records.validate({**launched, "logs/observer.stdout": wrong}, **identity)
+        for changes in (dict(owner_exit_us=129_999_999), dict(joined_us=135_000_001),
+                        dict(suspended_us=128_999_999), dict(suspended_us=None),
+                        dict(worker_exit_us=128_000_000), dict(result="signal"), dict(status=15.0)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check(**changes)
+
+    def test_pending_owner_requires_fresh_condition_check_without_reactivation(self):
+        _, members, identity = self.members("N15")
+        records = bridge.load_records("N15", self.capture, REPOSITORY, deadline=self.deadline)
+        terminal = json.loads(members["logs/observer.stdout"])
+        for field, value in dict(before_us=10_000_001, after_us=15_499_999, condition=True, new_exec=True).items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                retry = {**terminal["retry"], field: value}
+                raw = bridge.canonical({**terminal, "retry": retry})
+                records.validate({**members, "logs/observer.stdout": raw}, **identity)
 
     def test_shutdown_requires_original_join_terminal_observation_and_live_identity(self):
         defects = {

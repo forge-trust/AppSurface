@@ -8,6 +8,7 @@ The Linux workflow runs the empty Observation worker for N01–N03. A separate p
 post-READY broker replacement in N04. Other private jobs check occupied and symlinked artifact slots
 in N05 and N06, parent substitution in N07, and cancellation before allocation or activation in N08 and N09.
 [N10–N12](#protected-worker-shutdown) check startup cancellation, callback timeout and descendant cleanup.
+[N13–N15](#protected-owner-lifecycle) check worker shutdown after owner loss or suspension.
 Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
 maps N01–N16 to the current regressions and outstanding checks. Consult the in-tree
 [native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
@@ -163,7 +164,8 @@ The default `EvidencePrivateQualification=None` builds the N01–N03 workload. P
 [broker replacement case](#protected-broker-replacement). Private builds `N05` and `N06` each compile the
 [slot collision fixture](LinuxRunWorkspace.SlotNegative.cs). Private builds `N07` through `N09` compile the
 [allocation checkpoint fixture](LinuxRunWorkspace.AllocationCheckpoint.cs). Private builds `N10` through `N12`
-compile the [worker shutdown observations](LinuxWorkerProcess.Shutdown.cs).
+compile the [worker shutdown observations](LinuxWorkerProcess.Shutdown.cs). Private builds `N13` through `N15`
+compile the [owner lifecycle observations](LinuxWorkerProcess.Owner.cs).
 Workers that reach allocation use the usual [allocator](Worker/EvidenceLinuxArtifactRoot.cs). A request cannot select a fixture.
 Only the ordinary build supplies coverage replays when Build selects solution coverage. Neither project is packable.
 
@@ -176,11 +178,11 @@ checkpoint acceptance.
 Use this matrix to identify the regression to run and the protected evidence to
 inspect for the empty Observation worker in [#779](https://github.com/forge-trust/AppSurface/issues/779).
 The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
-runs **N01–N12** in ten independent jobs. The `None` baseline runs N01–N03 and is the only job that supplies a coverage replay.
-Each private build from N04 through N12 runs its fixed case in one dedicated job. For a particular revision, check the
+runs **N01–N15** in thirteen independent jobs. The `None` baseline runs N01–N03 and is the only job that supplies a coverage replay.
+Each private build from N04 through N15 runs its fixed case in one dedicated job. For a particular revision, check the
 [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
 from that run. Verify source-bound retained records for the exact revision before claiming a protected result.
-**N13–N16 remain outstanding.**
+**N16 still needs a protected procedure.**
 
 ### What the worker can claim
 
@@ -254,18 +256,22 @@ the ordinary informational result, verified files and account deletion.
 | N11 · Stalled callback | [Block before or after the first await](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceWorkerExecutionPortableTests.cs) | The input callback stays active through STOP and WAIT. The original stopping grace expires and terminates the worker before any disposer runs. |
 | N12 · Surviving descendant | [Check the process group](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitTests.cs) and [join output](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | A child holds the original output pipes open after the leader exits. The supervisor observes it alive in the worker unit, stops the unit, then verifies EOF and an empty group. |
 
-### Protected cases still outstanding
+### Protected owner lifecycle
 
-Each regression below exercises part of the required behavior. Some use copied
-process data or controlled tasks. The [artifact tests](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceLinuxArtifactRootTests.cs)
-use real files on Linux x64. None of those tests establishes what a privileged
-supervisor observed on a particular run.
+The [independent observer](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/README.md#protected-owner-lifecycle)
+checks both original process identities and their systemd units. Each job requires empty process groups,
+quarantined accounts and no published evidence.
+
+| Case | Regression to run | What the protected procedure checks |
+| --- | --- | --- |
+| N13 · Owner killed | [Reject a dead owner](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxProcessIdentityTests.cs) and [detect PID reuse](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitRecoveryTests.cs) | The worker has activated an empty output slot. Terminating the owner stops that worker. |
+| N14 · Owner suspended | [Check the runtime and stop reserve](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationDeadlineTests.cs) | Systemd enforces the original runtime on the suspended owner. Both units stop within the original deadline and stop reserve. |
+| N15 · Owner lost during start | [Reject a changed marker](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationTests.cs) and [reject a second start](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | The owner exits before descriptor publication. Systemd rechecks the consumed guard on retry and starts neither process. |
+
+### Protected case still outstanding
 
 | Case | Regression to run | What the protected procedure still needs to show |
 | --- | --- | --- |
-| N13 · Owner killed | [Reject a dead owner](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxProcessIdentityTests.cs) and [detect PID reuse](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerUnitRecoveryTests.cs) | Killing the owner stops its dependent worker. Observe the original identities and final group state. |
-| N14 · Owner suspended | [Check the runtime and stop reserve](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationDeadlineTests.cs) | Suspending the owner cannot renew its deadline. Observe systemd enforcing the original timeout and terminating dependent work. |
-| N15 · Owner lost during start | [Reject a changed marker](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationTests.cs) and [reject a second start](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | After owner death with startup pending, the consumed guard remains in place and a second activation fails. |
 | N16 · Work accepted before STOP | [Drain work and controls](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/SupervisionControlSequenceTests.cs) and [handle a failed close](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxEmptyObservationControlServerFailureTests.cs) | An authenticated request overlaps STOP and WAIT. WAIT can succeed only after STOP joins pending starts, accepted work and output. All handlers must drain before final custody. |
 
 Run the [Supervision tests](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/ForgeTrust.AppSurface.Evidence.Supervision.Tests.csproj)

@@ -16,6 +16,9 @@ PRIVATE_CASES = {
     "N10": ("shutdown", "quarantined"),
     "N11": ("shutdown", "quarantined"),
     "N12": ("shutdown", "removed"),
+    "N13": ("owner", "quarantined"),
+    "N14": ("owner", "quarantined"),
+    "N15": ("owner", "quarantined"),
 }
 SELECTORS = ("None", *PRIVATE_CASES)
 TEMPLATE = "procedures/slot/checkpoint-none.sh.in"
@@ -123,6 +126,14 @@ def _quarantine(outcome, descriptor_template, read_pinned_source):
     return _replace(quarantine, b"@SLOT_OUTCOME@\n", outcome)
 
 
+def _verify_owner(case, read_pinned_source):
+    template = read_pinned_source("procedures/slot/verify-owner.sh")
+    descriptor = None if case == "N15" else read_pinned_source("procedures/slot/verify-descriptor.sh")
+    checks = _quarantine(b"", descriptor, read_pinned_source)
+    template = _replace(template, b"@OWNER_QUARANTINE@\n", checks)
+    return _replace(template, b"@OWNER_ACTIVATED@", b"no" if case == "N15" else b"yes")
+
+
 def _verify_failure(case, family, disposition, read_pinned_source):
     verify = read_pinned_source("procedures/slot/verify-outcome.sh")
     descriptor_template = None if case == "N10" else read_pinned_source("procedures/slot/verify-descriptor.sh")
@@ -147,7 +158,7 @@ def _slot_fragments(case, read_pinned_source):
     if case == "None":
         return (read_pinned_source("procedures/slot/result-none.sh"),
                 _verify_success(read_pinned_source, descendant=False),
-                "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES", b"0")
+                "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES", (0,))
 
     family, disposition = PRIVATE_CASES[case]
     result = read_pinned_source("procedures/slot/result-allocation.sh")
@@ -157,21 +168,28 @@ def _slot_fragments(case, read_pinned_source):
 
     terminal = f"{case}_SLOT_{family.upper()}_TERMINAL"
     if case == "N12":
-        return result, _verify_success(read_pinned_source, descendant=True), terminal, b"0"
-    return result, _verify_failure(case, family, disposition, read_pinned_source), terminal, b"1"
+        return result, _verify_success(read_pinned_source, descendant=True), terminal, (0,)
+    if family == "owner":
+        return result, _verify_owner(case, read_pinned_source), terminal, (1, 137, 143) if case == "N14" else (1, 137)
+    return result, _verify_failure(case, family, disposition, read_pinned_source), terminal, (1,)
 
 
-def _broker_observer(case, read_pinned_source):
-    """Run the fixed N04 peer inside the observer's already timed and joined process group."""
-    if case != "N04":
+def _private_observer(case, read_pinned_source):
+    """Add one captured observer inside the existing timed and joined observer group."""
+    if case == "N04":
+        source = read_pinned_source("procedures/slot/observe-broker.py")
+        marker = b"N04_PEER"
+        args = b'"$control" "$pid" "${us[0]}" "${gs[0]}"'
+    elif case in ("N13", "N14", "N15"):
+        source = read_pinned_source("procedures/slot/observe-owner.py")
+        marker = b"OWNER_CASE"
+        args = case.encode("ascii") + b' "$end" "$control" "$host" "$managed" "$pid" "${us[0]}" "${gs[0]}"'
+    else:
         return b""
-    # The live observer runs inside a single-quoted bash -c command. Quote the
-    # fixed source for that outer shell and disable expansion in its here-document.
-    source = read_pinned_source("procedures/slot/observe-broker.py")
-    _need(source.endswith(b"\n") and b"\nN04_PEER\n" not in source, "checkpoint-broker-source")
-    return (b'   left >/dev/null\n'
-            b'   /usr/bin/python3.12 -I -S -B - "$control" "$pid" "${us[0]}" "${gs[0]}" <<\\N04_PEER\n'
-            + source.replace(b"'", b"'\\''") + b"N04_PEER\n")
+    # The observer runs inside a single-quoted bash -c. Disable expansion in the here-document.
+    _need(source.endswith(b"\n") and marker not in source.splitlines(), "checkpoint-observer-source")
+    return (b"   left >/dev/null\n   /usr/bin/python3.12 -I -S -B - " + args + b" <<\\" + marker + b"\n"
+            + source.replace(b"'", b"'\\''") + marker + b"\n")
 
 
 def materialize(case, read_pinned_source):
@@ -185,14 +203,17 @@ def materialize(case, read_pinned_source):
     # The shared launcher never receives a case argument. Pin the case and expected
     # exit in its rendered bytes and use the corresponding compile-selected image.
     template = read_pinned_source(TEMPLATE)
-    result, verify, terminal, expected_exit = _slot_fragments(case, read_pinned_source)
+    result, verify, terminal, exits = _slot_fragments(case, read_pinned_source)
     template = _replace(template, b"@SLOT_RESULT@\n", result)
     template = _replace(template, b"@SLOT_VERIFY@\n", verify)
     template = _replace(template, b"@SLOT_TERMINAL@", terminal.encode("ascii"))
     template = _replace(template, b"@SLOT_SELECTOR@", case.encode("ascii"))
     template = _expand_fragments(template, FRAGMENTS_BEFORE_MANIFEST, read_pinned_source)
-    template = _replace(template, b"@N04_OBSERVER@\n", _broker_observer(case, read_pinned_source))
-    template = _replace(template, b"@SLOT_EXIT@", expected_exit)
+    template = _replace(template, b"@PRIVATE_OBSERVER@\n", _private_observer(case, read_pinned_source))
+    runtime = b"120" if case in ("N13", "N14", "N15") else b"240"
+    template = _replace(template, b"@OWNER_RUNTIME@", runtime)
+    mismatch = b" && ".join(b"n01 != %d" % status for status in exits)
+    template = _replace(template, b"@SLOT_EXIT_MISMATCH@", mismatch)
     cases = json.loads(read_pinned_source(MANIFEST).decode("utf-8"), object_pairs_hook=_unique)
     _need(type(cases) is dict and set(cases) == set(SELECTORS), "checkpoint-template-cases")
     data = cases[case]

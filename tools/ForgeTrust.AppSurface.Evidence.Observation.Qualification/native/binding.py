@@ -34,6 +34,9 @@ CASE_SETS = {
     "N10": ("N10",),
     "N11": ("N11",),
     "N12": ("N12",),
+    "N13": ("N13",),
+    "N14": ("N14",),
+    "N15": ("N15",),
 }
 SELECTORS = tuple(CASE_SETS)
 FIXED_ENVIRONMENT = (

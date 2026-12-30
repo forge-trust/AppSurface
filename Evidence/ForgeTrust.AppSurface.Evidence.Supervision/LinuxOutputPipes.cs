@@ -1,3 +1,7 @@
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N13 || EVIDENCE_PRIVATE_N14
+#define OBSERVE_WORKER_PHASE
+#endif
+
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -48,7 +52,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
 {
     private readonly SafeFileHandle _stdoutWrite;
     private readonly SafeFileHandle _stderrWrite;
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12
+#if OBSERVE_WORKER_PHASE || EVIDENCE_PRIVATE_N12
     private readonly PipeReader? _stderrReader;
 #endif
     /// <summary>Gets the original paired pumps for account settlement after the stop attempt.</summary>
@@ -59,19 +63,19 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     {
         _stdoutWrite = stdoutWrite;
         _stderrWrite = stderrWrite;
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12
+#if OBSERVE_WORKER_PHASE || EVIDENCE_PRIVATE_N12
         _stderrReader = stderr as PipeReader;
 #endif
         Ownership = new(stdout, stderr, stdoutWrite, stderrWrite);
     }
 
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
+#if OBSERVE_WORKER_PHASE
     /// <summary>Arms only the worker's original stderr pump before starting its collector.</summary>
-    internal Task<bool> ObserveCancellationPhase()
+    internal Task<bool> ObserveWorkerPhase(ReadOnlySpan<byte> expected)
     {
         var reader = _stderrReader ?? throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
-        var matcher = new LinuxCancellationPhaseMatcher(LinuxAllocationCancellation.PhaseFrame(LinuxRunWorkspace.SlotCase));
-        reader.ObserveCancellationPhase(matcher);
+        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        reader.ObserveWorkerPhase(matcher);
         return matcher.Completion;
     }
 #endif
@@ -183,14 +187,14 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     /// <remarks>The paired collector exclusively uses asynchronous reads. FileStream retains descriptor ownership.</remarks>
     private sealed class PipeReader(SafeFileHandle handle) : FileStream(handle, FileAccess.Read, bufferSize: 1)
     {
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
-        private LinuxCancellationPhaseMatcher? _cancellationPhase;
+#if OBSERVE_WORKER_PHASE
+        private LinuxCancellationPhaseMatcher? _workerPhase;
 
         /// <summary>Registers the one worker-only phase check before the first read.</summary>
-        internal void ObserveCancellationPhase(LinuxCancellationPhaseMatcher matcher)
+        internal void ObserveWorkerPhase(LinuxCancellationPhaseMatcher matcher)
         {
-            if (_cancellationPhase is not null) throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidSequence);
-            _cancellationPhase = matcher;
+            if (_workerPhase is not null) throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidSequence);
+            _workerPhase = matcher;
         }
 #endif
 
@@ -204,8 +208,8 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             var read = ReadPipeAsync(buffer, cancellationToken);
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
-            if (_cancellationPhase is { } matcher) return matcher.ObserveReadAsync(read, buffer);
+#if OBSERVE_WORKER_PHASE
+            if (_workerPhase is { } matcher) return matcher.ObserveReadAsync(read, buffer);
 #elif EVIDENCE_PRIVATE_N12
             if (Descendant is { } matcher) return matcher.ObserveReadAsync(read, buffer);
 #endif
