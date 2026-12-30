@@ -42,6 +42,10 @@
 
   <ItemGroup>
     <Compile Include="../../examples/auth-aspire-keycloak-web/AppSurfaceKeycloakWebOidcConfiguration.cs" Link="AppSurfaceKeycloakWebOidcConfiguration.cs" />
+    <Compile Include="../ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmAdoptionFixture.cs" Link="RealmAdoptionFixture.cs" />
+    <Compile Include="../ForgeTrust.AppSurface.Auth.Keycloak.Tests/RealmTransferRehearsal.cs" Link="RealmTransferRehearsal.cs" />
+    <Compile Include="../ForgeTrust.AppSurface.Auth.Keycloak.Tests/SyntheticRealm.cs" Link="SyntheticRealm.cs" />
+    <Compile Include="../../tests/keycloak-identity-feasibility/integrated-host/ReviewedProfile.cs" Link="ReviewedProfile.cs" />
     <Using Include="ForgeTrust.AppSurface.Testing" />
     <Using Include="Xunit" />
   </ItemGroup>

@@ -91,7 +91,7 @@ def check_registration(review, registration, inspection):
             and isinstance(review['databaseCreator'], str) and re.fullmatch('[0-9a-f]{32}', review['databaseCreator'])
             and review['theme'] == 'harbor' and is_hash(review['launchDigest'])
             and all(registration[key] == review[key] for key in
-                    ('image', 'recipeDigest', 'policyDigest', 'templateBaselineSha256', 'entrypoint',
+                    ('image', 'inputImages', 'theme', 'recipeDigest', 'policyDigest', 'templateBaselineSha256', 'entrypoint',
                      'repair', 'launchDigest')),
             'unreviewed registration')
     repair = registration['repair']
@@ -100,10 +100,18 @@ def check_registration(review, registration, inspection):
             'incomplete repair')
 
 
+def valid_subject_ids(ids):
+    """Require all six immutable addresses with distinct mapper IDs on review and live readback."""
+    return (set(ids) == {'realm', 'client', 'attribute', 'note', 'broker', 'subject'}
+            and all(isinstance(value, str) and re.fullmatch('[a-zA-Z0-9_-]{1,128}', value) for value in ids.values())
+            and ids['attribute'] != ids['note'])
+
+
 def verify_transfer(review, transfer):
     """Require a reviewed stopped handoff from the operator. A disposable stock fixture cannot supply it."""
-    require(all(is_hash(transfer[key]) and transfer[key] == review[key]
-                for key in ('backupSha256', 'restoreProofSha256', 'adoptionPlanSha256')),
+    require(transfer['backupSha256'] != transfer['restoreProofSha256']
+            and all(is_hash(transfer[key]) and transfer[key] == review[key]
+                    for key in ('backupSha256', 'restoreProofSha256', 'adoptionPlanSha256')),
             'missing backup, isolated restore or adoption plan')
     require(transfer['collision'] == 'UnmanagedCollision' and transfer['preflight'] == 'AdoptionPreflightPassed'
             and all(type(transfer[key]) is int and transfer[key] == 0
@@ -113,8 +121,15 @@ def verify_transfer(review, transfer):
             and is_hash(transfer['managedSha256']) and transfer['managedSha256'] == review['adoptedDeclarationSha256'],
             'unverified adoption')
     volume = review['identity']['volume']
-    require(review['identity']['daemon'] and volume['CreatedAt'] and volume['Name']
-            and volume['Mountpoint'].startswith('/') and volume['Root']['Inode'] > 0
+    root = volume['Root']
+    ids = review['identity']['ids']
+    require(all(isinstance(value, str) and value.strip()
+                for value in (review['identity']['daemon'], volume['CreatedAt'], volume['Name']))
+            and volume['Mountpoint'].startswith('/')
+            and all(type(root[key]) is int and lower <= root[key] < upper for key, lower, upper in (
+                ('DeviceMajor', 0, 2**32), ('DeviceMinor', 0, 2**32), ('Inode', 1, 2**64),
+                ('BirthSeconds', 1, 2**63), ('BirthNanoseconds', 0, 10**9)))
+            and valid_subject_ids(ids)
             and review['identity']['applicationSubject'] == 'skoolit-proof-app-user'
             and is_hash(review['identity']['unrelatedStateSha256']), 'incomplete reviewed identity')
     require(observer.same_state(transfer['before'], review['identity'])
@@ -140,8 +155,7 @@ def subject_identity(state):
                   attribute=state['mappers']['skoolit app user id']['id'],
                   note=state['mappers']['skoolit identity provider alias']['id'],
                   broker=state['brokers']['google']['internalId'], subject=state['seed']['id'])
-    require(all(isinstance(value, str) and re.fullmatch('[a-zA-Z0-9_-]{1,128}', value) for value in result.values())
-            and result['attribute'] != result['note'], 'ambiguous identity')
+    require(valid_subject_ids(result), 'ambiguous identity')
     return result
 
 

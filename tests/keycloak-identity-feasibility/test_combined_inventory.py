@@ -52,7 +52,7 @@ class InventoryTests(CombinedFixture):
         kc = deepcopy(identity['volume'])
         root = kc.pop('Root')
         self.registration = self.root / 'registration.json'
-        fields = ('image', 'sourceImage', 'entrypoint', 'planDigest', 'recipeDigest', 'policyDigest', 'repair', 'launchDigest',
+        fields = ('image', 'inputImages', 'theme', 'sourceImage', 'entrypoint', 'planDigest', 'recipeDigest', 'policyDigest', 'repair', 'launchDigest',
                   'wrapperSha256', 'templateBaselineSha256', 'updatePolicySha256', 'resolutionSha256', 'contextDigest')
         self.plan = dict(owner=self.owner, databaseCreator=self.owner, volume=dict(DaemonId='local', **kc, **root),
                          issuer=identity['issuer'], webPort=8080, **{key: self.review[key] for key in fields})
@@ -218,9 +218,11 @@ class InventoryTests(CombinedFixture):
         self.assertFalse(self.commands)
 
     def test_reject_ambiguous_or_incomplete_inputs(self):
+        """protects=live projection fails_when=an input can be omitted no_claim=real inspection"""
         self.review['databaseCreator'] = self.owner
         acceptance.check_registration(self.review, self.plan, self.snapshot)
-        for key in ('recipeDigest', 'repair', 'sourceImage', 'resolutionSha256', 'volume', 'launchDigest',
+        for key in ('recipeDigest', 'policyDigest', 'updatePolicySha256', 'inputImages', 'theme', 'image', 'repair',
+                    'sourceImage', 'resolutionSha256', 'volume', 'launchDigest',
                     'databaseCreator', 'issuer', 'contextDigest', 'templateBaselineSha256'):
             with self.subTest(key=key), patch.dict(self.plan, {key: None}), self.assertRaises(ValueError):
                 acceptance.check_registration(self.review, self.plan, self.snapshot)
