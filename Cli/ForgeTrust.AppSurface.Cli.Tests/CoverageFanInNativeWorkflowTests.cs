@@ -8,11 +8,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-native")]
-public sealed class CoverageFanInNativeWorkflowTests(
-    CoverageFanInNativeWorkflowTests.ConsumerTemplate template,
-    CoverageFanInNativeWorkflowTests.DependencyTemplate dependency)
-    : IClassFixture<CoverageFanInNativeWorkflowTests.ConsumerTemplate>,
-      IClassFixture<CoverageFanInNativeWorkflowTests.DependencyTemplate>
+public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflowTests.ConsumerTemplate template)
+    : IClassFixture<CoverageFanInNativeWorkflowTests.ConsumerTemplate>
 {
     [Theory]
     [InlineData("--assume-unchanged")]
@@ -23,11 +20,10 @@ public sealed class CoverageFanInNativeWorkflowTests(
     [InlineData("replaced-submodule-tree")]
     public async Task CollectChecksSourceEvenWhenGitHidesChanges(string setting)
     {
-        using var fixture = await Fixture.CreateAsync(template, restore: false);
-        if (setting is "ignored-submodule" or "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule" or "replaced-submodule-tree")
-            await fixture.PrepareSubmoduleAsync(dependency, setting);
-        else
-            await fixture.HideTrackedEditAsync(setting);
+        var submodule = setting is "ignored-submodule" or "hidden-edit-in-submodule"
+            or "hidden-edit-in-inactive-submodule" or "replaced-submodule-tree";
+        using var fixture = await Fixture.CreateAsync(template, restore: false, submoduleSetting: submodule ? setting : null);
+        if (!submodule) await fixture.HideTrackedEditAsync(setting);
         var policy = await fixture.PolicyAsync();
         using var progress = new StringWriter();
 
@@ -141,8 +137,7 @@ public sealed class CoverageFanInNativeWorkflowTests(
     [Fact]
     public async Task CollectAcceptsCleanInactiveSubmoduleAndRejectsStaleConsumerBinariesAfterEdit()
     {
-        using var fixture = await Fixture.CreateAsync(template);
-        await fixture.PrepareSubmoduleAsync(dependency, "clean-inactive-submodule");
+        using var fixture = await Fixture.CreateAsync(template, submoduleSetting: "clean-inactive-submodule");
         var healthyPolicy = await fixture.PolicyAsync();
         using var primaryProgress = new StringWriter();
         var primary = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
@@ -371,19 +366,46 @@ public sealed class CoverageFanInNativeWorkflowTests(
     public sealed class DependencyTemplate() : CoverageFanInTestRepository(
         [("dependency.txt", "pinned source")], ("dependency.txt", "replacement source"));
 
-    /// <summary>Owns the immutable two-commit consumer before restores, submodules and index mutations.</summary>
+    /// <summary>Owns the immutable two-commit consumer and a second history with a pinned gitlink.</summary>
     public sealed class ConsumerTemplate : IAsyncLifetime
     {
         private readonly TestDirectory _root = TestDirectory.Create();
+        private Task<string>? _pinned;
 
         /// <summary>Clean consumer history. Only use as the source of a private copy.</summary>
-        internal string Repository => _root.Path;
+        internal string Repository => TestPathUtils.PathUnder(_root.Path, "consumer");
+
+        /// <summary>Local remote with the pinned commit and a different tip for replacement tests.</summary>
+        internal DependencyTemplate Dependency { get; } = new();
+
+        /// <summary>Commits the same submodule declaration once for the serial cases that need it.</summary>
+        /// <remarks>Leave the submodule uninitialized. Git must clone it in each case's final location.</remarks>
+        internal Task<string> PinnedRepositoryAsync() => _pinned ??= PinDependencyAsync();
+
+        private async Task<string> PinDependencyAsync()
+        {
+            await Dependency.IdentityAsync();
+            var pinned = Assert.IsType<string>(Dependency.BaseCommit);
+            var repository = TestPathUtils.PathUnder(_root.Path, "pinned");
+            TestGitCommandRunner.CopyFixtureRepository(Repository, repository);
+            await EvidenceGitTestRunner.RunAsync(repository, "config", "-f", ".gitmodules", "submodule.dependency.path", "dependency");
+            await EvidenceGitTestRunner.RunAsync(repository, "config", "-f", ".gitmodules", "submodule.dependency.url", Dependency.Repository);
+            await EvidenceGitTestRunner.RunAsync(repository, "config", "-f", ".gitmodules", "submodule.dependency.ignore", "all");
+            await EvidenceGitTestRunner.RunAsync(repository, "add", ".gitmodules");
+            await EvidenceGitTestRunner.RunAsync(repository, "update-index", "--add", "--cacheinfo", $"160000,{pinned},dependency");
+            await EvidenceGitTestRunner.RunIdentityFixtureAsync(repository, "commit", "-m", "pin dependency and ignore submodule changes");
+            return repository;
+        }
 
         /// <inheritdoc />
         public Task InitializeAsync() => Fixture.CreateTemplateAsync(Repository);
 
         /// <inheritdoc />
-        public Task DisposeAsync() => _root.DisposeAsync().AsTask();
+        public Task DisposeAsync()
+        {
+            Dependency.Dispose();
+            return _root.DisposeAsync().AsTask();
+        }
     }
 
     private sealed class Fixture : CoverageFanInFixture
@@ -406,13 +428,20 @@ public sealed class CoverageFanInNativeWorkflowTests(
         /// <summary>Creates a private two-commit repository with optional SDK restore.</summary>
         /// <param name="template">The clean checkout, including Git objects and the index.</param>
         /// <param name="restore">Disable for pre-collection refusals or when the case performs its own restore.</param>
-        internal static Task<Fixture> CreateAsync(ConsumerTemplate template, bool restore = true) =>
+        /// <summary>Copies an unrestored history and optionally initializes its dependency before restore.</summary>
+        /// <param name="template">Immutable consumer histories shared by this class.</param>
+        /// <param name="restore">Restore the solution in place only for cases that execute it.</param>
+        /// <param name="submoduleSetting">Private submodule state to exercise, or null for the plain history.</param>
+        internal static Task<Fixture> CreateAsync(ConsumerTemplate template, bool restore = true, string? submoduleSetting = null) =>
             PrepareAsync(new Fixture(), async fixture =>
             {
-                TestGitCommandRunner.CopyFixtureRepository(template.Repository, fixture.Repository);
+                var repository = submoduleSetting is null ? template.Repository : await template.PinnedRepositoryAsync();
+                TestGitCommandRunner.CopyFixtureRepository(repository, fixture.Repository);
+                if (submoduleSetting is not null)
+                    await fixture.PrepareSubmoduleAsync(template.Dependency, submoduleSetting);
                 if (restore)
                     await Command(fixture.Repository, "dotnet", "restore", "Consumer.slnx", "--ignore-failed-sources");
-                Assert.Equal(string.Empty, await Command(fixture.Repository, "git", "status", "--porcelain"));
+                Assert.Equal(string.Empty, await Command(fixture.Repository, "git", "status", "--porcelain", "--untracked-files=all"));
             });
 
         /// <summary>Commits the baseline and measurable change once, without any absolute SDK restore paths.</summary>
@@ -525,18 +554,14 @@ public sealed class CoverageFanInNativeWorkflowTests(
             Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
         }
 
-        internal async Task PrepareSubmoduleAsync(DependencyTemplate dependency, string setting)
+        private async Task PrepareSubmoduleAsync(DependencyTemplate dependency, string setting)
         {
             var different = (await dependency.IdentityAsync()).Commit;
             var pinned = dependency.BaseCommit;
             Assert.NotNull(pinned);
-            await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "add", "--name", "dependency", "--", dependency.Repository, "dependency");
+            await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout", "--", "dependency");
             var submodule = TestPathUtils.PathUnder(Repository, "dependency");
-            await Command(submodule, "git", "checkout", "--detach", pinned);
-            await Command(Repository, "git", "config", "-f", ".gitmodules", "submodule.dependency.ignore", "all");
-            await Command(Repository, "git", "add", ".gitmodules");
-            await Command(Repository, "git", "update-index", "--cacheinfo", $"160000,{pinned},dependency");
-            await CommitAsync("pin dependency and ignore submodule changes");
+            Assert.Equal(pinned, await Command(submodule, "git", "rev-parse", "HEAD"));
             if (setting is "hidden-edit-in-inactive-submodule" or "clean-inactive-submodule")
                 await Command(Repository, "git", "config", "submodule.dependency.active", "false");
             if (setting is "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule")
@@ -559,7 +584,7 @@ public sealed class CoverageFanInNativeWorkflowTests(
                 Assert.Contains("dependency", await Command(Repository, "git", "status", "--porcelain", "--ignore-submodules=none"),
                     StringComparison.Ordinal);
             }
-            Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
+            // The caller checks the final superproject status after any restore.
         }
 
         internal async Task AddFailingNativeTestAsync()

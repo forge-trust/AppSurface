@@ -893,6 +893,9 @@ public sealed class CoverageFanInApplicabilityTests(
     {
         private Task<string>? _patchHash;
 
+        /// <summary>Setup-only identity queries for the immutable source edit.</summary>
+        internal CoverageFanInFixtureQueries RejectionQueries { get; } = new();
+
         /// <summary>Computes the expected hash once for the fixed source edit in this history.</summary>
         /// <remarks>Callers with another base or checkout must read their own patch.</remarks>
         internal async Task<string> ReadPatchHashAsync(CoverageFanInPolicy policy)
@@ -957,6 +960,7 @@ public sealed class CoverageFanInApplicabilityTests(
     internal sealed class Fixture(string? repository = null) : CoverageFanInFixture(repository)
     {
         private SourcePatch? _sourcePatch;
+        private CoverageFanInFixtureQueries _rejectionQueries = new();
 
         internal string PrimaryReport => Path.Join(Temp.Path, "producer", "primary.xml");
         internal string NativeReport => Path.Join(Temp.Path, "producer", "native.xml");
@@ -976,6 +980,7 @@ public sealed class CoverageFanInApplicabilityTests(
             PrepareAsync(new Fixture(copyWorker ? null : history.Repository), row =>
             {
                 if (copyWorker) TestGitCommandRunner.CopyFixtureRepository(history.Repository, row.Repository);
+                else row._rejectionQueries = history._rejectionQueries;
                 row.InitializePolicy(history.Policy.Source, history.BaseCommit);
                 row.WorkerCommit = copyWorker ? history.Policy.Source.Commit : history.WorkerCommit;
                 return Task.CompletedTask;
@@ -987,6 +992,7 @@ public sealed class CoverageFanInApplicabilityTests(
             {
                 var identity = await source.IdentityAsync();
                 fixture._sourcePatch = source;
+                fixture._rejectionQueries = source.RejectionQueries;
                 fixture.InitializePolicy(identity, Assert.IsType<string>(source.BaseCommit));
             });
 
@@ -1251,7 +1257,7 @@ public sealed class CoverageFanInApplicabilityTests(
             if (nativeReport is not null) File.WriteAllText(NativeReport, nativeReport);
             CoverageFanInEngineRequest? native = supplement is null ? null : new(expected, Repository,
                 NativeCapture, supplement.Id, CoveragePath: NativeReport, RawCoveragePath: NativeReport);
-            await CoverageFanInFixtureQueries.PrepareRejectionAsync(new(expected, Repository,
+            await _rejectionQueries.PrepareRejectionAsync(new(expected, Repository,
                 PrimaryCapture, CoveragePath: PrimaryReport, TimingsPath: Timings), Composed, native);
         }
 

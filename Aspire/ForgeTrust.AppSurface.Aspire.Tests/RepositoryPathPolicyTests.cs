@@ -78,9 +78,10 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_RescansDocsConsumersAfterAnEditToTheDocsProject()
+    public async Task Operation_RescansOrdinaryAndOverlayConsumersAfterAnEditToTheDocsProject()
     {
         const string docsProject = "Web/ForgeTrust.AppSurface.Docs/ForgeTrust.AppSurface.Docs.csproj";
+        const string ordinarySource = "client/ReferencedCaller.cs";
         const string directSource = "tests/fixtures/docs-native-consumer/Direct/Caller.cs";
         const string transitiveSource = "tests/fixtures/docs-native-consumer/Transitive/Caller.cs";
         const string project = """
@@ -120,9 +121,18 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                   <ItemGroup><ProjectReference Include="../Bridge/DocsNativeBridge.csproj" /></ItemGroup>
                 </Project>
                 """,
+            // Keep the plain reference outside both the changed subtree and the Docs overlay.
+            // Only the project graph can bring its unchanged caller into this comparison.
+            ["client/Client.csproj"] = $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><ProjectReference Include="../{docsProject}" /></ItemGroup>
+                </Project>
+                """,
             [docsProject] = project,
             ["Web/ForgeTrust.AppSurface.Docs/ConditionalDeclaration.cs"] = """
                 namespace ReferencedBinding;
+                public sealed class Anchor { }
                 #if INCLUDE_SHADOW
                 public static class Path
                 {
@@ -130,6 +140,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 }
                 #endif
                 """,
+            [ordinarySource] = caller,
             [directSource] = caller,
             [transitiveSource] = caller,
         });
@@ -141,8 +152,19 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var violation = await repository.RunLocalAsync("main");
 
         AssertExitCode(violation, 1);
-        Assert.Contains(directSource + ":", violation.StandardError, StringComparison.Ordinal);
-        Assert.Contains(transitiveSource + ":", violation.StandardError, StringComparison.Ordinal);
+        var diagnostics = violation.StandardError.Split('\n')
+            .Where(line => line.StartsWith("Path policy: ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(3, diagnostics.Length);
+        AssertCaller(ordinarySource, "client/Client.csproj");
+        AssertCaller(directSource, "tests/fixtures/docs-native-consumer/Direct/DocsNativeDirect.csproj");
+        AssertCaller(transitiveSource, "tests/fixtures/docs-native-consumer/Transitive/DocsNativeTransitive.csproj");
+
+        void AssertCaller(string path, string owner)
+        {
+            var diagnostic = Assert.Single(diagnostics, line => line.StartsWith($"Path policy: {path}:", StringComparison.Ordinal));
+            Assert.Contains("Path.Combine", diagnostic, StringComparison.Ordinal);
+            Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -1378,7 +1400,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_UsesCompilerOwnershipForBroadChangesAndNewlyLinkedSources()
+    public async Task Operation_UsesCompilerOwnershipForBroadChangesAndUnownedSources()
     {
         // Only the production owner sees the alias. The all-source-kinds test separately
         // exercises nested, test and file-based owners, each of which needs its own SDK work.
@@ -1391,7 +1413,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             ["src/ShadowedPath.cs"] = PathPolicyRepository.ShadowedPathSource,
             ["shared/LinkedPaths.cs"] = PathPolicyRepository.LegacyLinkedSource,
             ["unowned/LoosePaths.cs"] = PathPolicyRepository.UnownedSource,
-            ["unowned/NewlyLinkedPaths.cs"] = PathPolicyRepository.NewlyLinkedSource,
         });
 
         await repository.CreateBranchAsync("root-props-change", new Dictionary<string, string>(StringComparer.Ordinal)
@@ -1417,23 +1438,14 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         AssertExitCode(changedUnowned, 2);
         Assert.Contains("Path policy could not obtain a C# context for 'unowned/LoosePaths.cs'.",
             changedUnowned.StandardError, StringComparison.Ordinal);
-
-        await repository.CreateBranchAsync("new-project-owner", new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["src/ForgeTrust.Production.csproj"] = PathPolicyRepository.ClassLibraryProject(
-                linkedSources: ["../shared/LinkedPaths.cs", "../unowned/NewlyLinkedPaths.cs"]),
-        });
-        var newlyLinked = await repository.RunPullRequestAsync();
-        AssertExitCode(newlyLinked, 1);
-        Assert.Contains("unowned/NewlyLinkedPaths.cs:", newlyLinked.Output, StringComparison.Ordinal);
-        Assert.Contains("Owner: src/ForgeTrust.Production.csproj", newlyLinked.Output, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task Operation_ProjectChangeReportsANewViolationInALinkedSourceWithAnException()
+    public async Task Operation_ProjectEditChecksNewAndExistingLinksWithoutExtendingAnException()
     {
         const string path = "shared/LinkedWithException.cs";
-        const string owner = "owner/LinkedOwner.csproj";
+        const string newlyLinked = "unowned/NewlyLinkedPaths.cs";
+        const string owner = "src/ForgeTrust.Production.csproj";
         const string source = """
             using System.IO;
 
@@ -1445,12 +1457,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             #endif
             }
             """;
-        const string project = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup><Compile Include="../shared/LinkedWithException.cs" /></ItemGroup>
-            </Project>
-            """;
+        // Both sources are unchanged. One gains its first owner and the other gains a second
+        // active call alongside an approved one, all from a single edit to that owner's project.
+        const string existingLink = "../" + path;
         var approvedCall = CSharpSyntaxTree.ParseText(source).GetRoot()
             .DescendantNodes().OfType<InvocationExpressionSyntax>().Single();
         var key = PathPolicyExceptions.Key("Path.Join", path, approvedCall);
@@ -1458,7 +1467,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 [path] = source,
-                [owner] = project,
+                [newlyLinked] = PathPolicyRepository.NewlyLinkedSource,
+                [owner] = PathPolicyRepository.ClassLibraryProject(linkedSources: [existingLink]),
                 [PathPolicyExceptions.RepositoryPath] = $$"""
                     entries:
                       - key: {{key}}
@@ -1469,16 +1479,16 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             });
         await repository.CreateBranchAsync("project-enables-another-fixture-path", new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [owner] = project.Replace("</PropertyGroup>", "<DefineConstants>ADD_FIXTURE</DefineConstants></PropertyGroup>",
-                StringComparison.Ordinal),
+            [owner] = PathPolicyRepository.ClassLibraryProject(linkedSources: [existingLink, "../" + newlyLinked])
+                .Replace("</PropertyGroup>", "<DefineConstants>ADD_FIXTURE</DefineConstants></PropertyGroup>", StringComparison.Ordinal),
         });
 
         var result = await repository.RunPullRequestAsync();
 
-        var diagnostic = AssertSinglePathPolicyDiagnostic(result);
-        Assert.Contains($"{path}:7:", diagnostic, StringComparison.Ordinal);
-        Assert.Contains("newly-bound.txt", diagnostic, StringComparison.Ordinal);
-        Assert.Contains($"Owner: {owner}|", diagnostic, StringComparison.Ordinal);
+        AssertProductionDiagnostics(result, [path, newlyLinked], file => file == path ? "Path.Join" : "Path.Combine");
+        Assert.Contains($"{path}:7:", result.StandardError, StringComparison.Ordinal);
+        Assert.Contains("newly-bound.txt", result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("approved.txt", result.StandardError, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -2006,57 +2016,6 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         await repository.CreateBranchAsync("disable-conditional-shadow", new Dictionary<string, string>
         {
             [declarationPath] = declaration.Replace("#if true", "#if false", StringComparison.Ordinal)
-        });
-
-        var result = await repository.RunPullRequestAsync();
-        AssertExitCode(result, 1);
-        Assert.Contains(callerPath + ":", result.StandardError, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Operation_RescansUnchangedReferencingProjectAfterProjectEdit()
-    {
-        const string callerPath = "client/ReferencedCaller.cs";
-        const string declarationProject = "dependency/Dependency.csproj";
-        const string project = """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net10.0</TargetFramework>
-                <DefineConstants>INCLUDE_SHADOW</DefineConstants>
-              </PropertyGroup>
-            </Project>
-            """;
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(new Dictionary<string, string>
-        {
-            [declarationProject] = project,
-            ["dependency/ConditionalDeclaration.cs"] = """
-                namespace ReferencedBinding;
-                public sealed class Anchor { }
-                #if INCLUDE_SHADOW
-                public static class Path
-                {
-                    public static string Combine(string root, string child) => child;
-                }
-                #endif
-                """,
-            ["client/Client.csproj"] = """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-                  <ItemGroup><ProjectReference Include="../dependency/Dependency.csproj" /></ItemGroup>
-                </Project>
-                """,
-            [callerPath] = """
-                using System.IO;
-                namespace ReferencedBinding;
-                internal static class Caller
-                {
-                    internal static string Read(string root, string child) => Path.Combine(root, child);
-                }
-                """
-        });
-        await repository.CreateBranchAsync("remove-compiler-symbol", new Dictionary<string, string>
-        {
-            [declarationProject] = project.Replace("<DefineConstants>INCLUDE_SHADOW</DefineConstants>", "", StringComparison.Ordinal)
         });
 
         var result = await repository.RunPullRequestAsync();

@@ -552,8 +552,12 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
             Assert.NotEqual(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.VerifyAsync(verify)).Outcome);
             Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
             File.WriteAllBytes(retainedCollector, original);
-            AssertSuccess(await CoverageFanIn.VerifyAsync(verify));
+            Assert.Equal(original, File.ReadAllBytes(retainedCollector));
         }
+
+        // Both producer mutations were rejected independently. One clean verification after both exact restores
+        // proves the accepted composition remains valid without repeating the same full verification pass.
+        AssertSuccess(await CoverageFanIn.VerifyAsync(verify));
     }
 
     [Theory]
@@ -730,24 +734,36 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
         Assert.False(Directory.Exists(fixture.Receiving));
     }
 
-    [Theory]
-    [InlineData("changed-raw")]
-    [InlineData("changed-projection")]
-    [InlineData("duplicate-project")]
-    public async Task InvalidImportedReplacementPreservesThePriorOwnedGeneration(string fault)
+    [Fact]
+    public async Task InvalidImportedReplacementsPreserveThePriorOwnedGeneration()
     {
         using var fixture = await source.CreateImportAsync();
-        var transported = fixture.Transport();
-        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.Import(transported)));
+        var clean = fixture.Transport();
+        var imported = await CoverageFanIn.CaptureAsync(fixture.Import(clean));
+        AssertSuccess(imported);
+        Assert.True(imported.Effects.Imported);
         var before = Snapshot(fixture.Receiving);
-        Mutate(transported, fault);
-        RefreshHashes(transported);
 
-        var result = await CoverageFanIn.CaptureAsync(fixture.Import(transported) with { OutputMode = CoverageOutputMode.ReplaceOwned });
+        // Each attempt must leave exactly the same generation for the next one. Make a fresh
+        // transport per fault so that the first rejection cannot mask a later corruption.
+        foreach (var fault in new[] { "changed-raw", "changed-projection", "duplicate-project" })
+        {
+            var damaged = fixture.Transport();
+            Mutate(damaged, fault);
+            RefreshHashes(damaged);
 
-        Assert.NotEqual(CoverageOperationOutcome.Succeeded, result.Outcome);
-        Assert.False(result.Effects.GenerationCommitted);
-        Assert.Equal(before, Snapshot(fixture.Receiving));
+            var result = await CoverageFanIn.CaptureAsync(fixture.Import(damaged) with { OutputMode = CoverageOutputMode.ReplaceOwned });
+
+            Assert.True(result.Outcome != CoverageOperationOutcome.Succeeded, fault);
+            Assert.False(result.Effects.GenerationCommitted, fault);
+            Assert.Equal(before, Snapshot(fixture.Receiving));
+        }
+
+        // Check the receiver still admits a valid replacement, including its ownership marker.
+        var replaced = await CoverageFanIn.CaptureAsync(fixture.Import(clean) with { OutputMode = CoverageOutputMode.ReplaceOwned });
+        AssertSuccess(replaced);
+        Assert.True(replaced.Effects.Imported);
+        Assert.NotEqual(imported.Effects.Generation, replaced.Effects.Generation);
     }
 
     private static void Mutate(string directory, string fault)

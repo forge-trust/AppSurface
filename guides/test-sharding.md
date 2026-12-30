@@ -154,10 +154,13 @@ capture before changing any bytes. Run the clean verification before the source-
 on the same accepted generation and check its files after each read.
 
 The [platform parity tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInParityTests.cs)
-capture the primary and import all three supplements once for composition fault cases. Compose
-once for cases that need a valid report to modify. The receipt binds the policy and input manifest
-hashes, so publish those exact payloads in a fresh store with new generation markers and the
-original import status. Check that the republished composition passes acceptance and verification.
+share the payloads from the original successful capture, three imports, composition, acceptance
+and verification. Run this sequence once on demand, even if a mutation runs first. Close the
+producer store before opening a case's private store. The receipt binds the policy and input
+manifest hashes, so publish those exact payloads with new generation markers and the original
+import status. Only copy the composition when the case needs it. Check that the republished
+composition passes acceptance and verification. For replacements, publish the primary separately
+from its producer inputs or give the sender and receiver independent copies of the first import.
 For raw collector tampering, reject a fresh damaged import first, then corrupt only the case's
 private copy of a valid import before composition.
 
@@ -165,9 +168,20 @@ The [native collection tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFan
 use one primary capture with two producers on the same platform. One declares its projects and
 one inherits the primary list. Check both inventories, imported bytes and replacement generations
 before accepting the combined result. Corrupt and restore each producer separately so verification
-must detect either change. To test the 10,000-entry discovery limit, move one directory from a
+must detect either change. Compare the restored bytes after each change and verify the complete
+result again after both repairs. To test the 10,000-entry discovery limit, move one directory from a
 single invocation to a second project and give it its own report. Both scans must fail for the
 cumulative entry count.
+
+For [native replacement failures](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeCollectionTests.cs),
+import a valid bundle once. Start each fault with a fresh transport and check every receiving file
+against the same snapshot after rejection. Finish with a valid replacement and check its new generation.
+
+The [coverage consumer tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInConsumerIntegrationTests.cs)
+can use the same primary capture, composition and patch plan for direct acceptance and delivery by
+the [EvidenceHost producer](../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/EvidenceCoverageFanInProducer.cs).
+Give each acceptance its own output. Verify the first result again after delivery, then refuse the
+same paths with a different patch hash. Keep aggregate-only acceptance on a separate policy.
 
 The [CLI evidence repository fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceTestRepository.cs)
 initializes Git once per test class. Use its empty checkout for tests that need untracked inputs.
@@ -192,11 +206,12 @@ deadline. Each case creates its own policy, reports and output store. For a diff
 then commit and verify a new Git identity. Stage new paths explicitly for additions and renames.
 Tracked replacements can use a single `git commit --all`.
 
-For screenshot and applicability rejection cases, finish all checkout edits before preparing
+For screenshot, applicability and aggregate-only rejection cases, finish all checkout edits before preparing
 the primary capture, optional synthetic supplement and composition.
 The [fixture query runner](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureQueries.cs)
-reuses successful Git and SDK identity responses within that setup. Its seven processes cover
-the Git version, configuration, repository metadata, HEAD, status, index and SDK version.
+runs seven processes per immutable history for the Git version, configuration, repository metadata,
+HEAD, status, index and SDK version. Each capture and composition must request all seven queries.
+Serial setups on the same history can reuse successful answers. Give a private copy its own runner.
 Keep each case's reports and published files outside the checkout. Run public acceptance and
 verification with live processes, and exercise the full public workflow in the success cases.
 Always use live processes for tests of checkout, environment or SDK changes.
@@ -205,8 +220,10 @@ The [native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanIn
 commit their two revisions once and [copy the repository](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#run-git-in-repository-fixtures)
 before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
 its own Git and SDK operations against the private tree when the scenario requires them.
-Submodule cases clone a common read-only remote. Keep the gitlink, replacement refs and index
-flags in each private checkout. Restore the pinned test project only after installing the submodule.
+Submodule cases can share a parent commit that pins a read-only remote. Copy the parent
+before initializing the submodule. Let Git clone it at the final location and check its HEAD
+before changing replacement refs, the active setting or index flags in that private checkout.
+Restore the pinned test project only after installing the submodule.
 Use the successful primary collection with a clean inactive submodule to supply the consumer
 binaries for the stale-build check. Commit a failing test in that checkout. Check that refusal
 of `--no-build` preserves the old assembly and that a forced rebuild replaces it, records the
@@ -300,7 +317,9 @@ for discovery or ordering. Keep `netstandard2.0` where the package-backed restor
 For reference overrides, give each caller a unique symbol in the shared library. Assert which
 call binds to the framework in Release so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
-projects. Give the two response files distinct symbols and check that neither reaches the batch.
+projects. Let the ancestor directory response select both frameworks for its nested project.
+Check its symbol in both compilations and give the other response file a distinct symbol.
+Neither symbol should reach the batch. Keep a separate check for a response above the snapshot.
 For nested builds, use independent parent globs. Put parent and child response files in
 different trees and check each owner's symbol before and after ordering restores through
 the query counts and final bindings. The ordinary projects should still share a batch.
@@ -316,7 +335,9 @@ For transitive dependencies, route both clients through the same bridge and chec
 assembly supplied the nested type. Check the flat graph and the graph with unselected nested
 projects against the [capture plan](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyCapturePlan.cs).
 Use the real SDK for the graph with a selected parent and assert both batch counts and individual
-captures. To compare early imports, put the same independent owner in an individual build and
+captures. Keep that parent free of response files so the overlap itself must order it ahead of
+the clients. An explicit reference can likewise order a caller without extra response-file queries.
+To compare early imports, put the same independent owner in an individual build and
 a traversal. Keep its props in its own directory and verify both package and generated sources.
 Keep co-located selected projects in a different directory from co-located dependencies.
 For custom imports, give each condition its own library, then include a consumer of both
@@ -341,8 +362,14 @@ Link each source from outside the edited directories and assert its own symbol, 
 Keep indirect includes in separate comparisons. Any edit can trigger all automatic files that
 contain an include. Give the safe alias comparison just the production and test projects. Keep
 the nested owner on both sides of the comparison that verifies multi-owner findings.
-Check warning delivery on the existing filtered baseline build. The compiler test that mixes
-solution and response-file owners runs without a progress observer so it also covers that path.
+
+When editing a [Docs project](../Web/ForgeTrust.AppSurface.Docs/README.md) symbol,
+include an ordinary project reference alongside the direct and transitive overlay callers. Check each unchanged caller's diagnostic and owner against the
+same Git comparison. A single project edit can add a link and enable another call in a file
+that already has an exception. Require exactly one diagnostic per file and check the approved
+call stays excluded. Check warning delivery on the existing filtered baseline build. The compiler
+test that mixes solution and response-file owners runs without a progress observer so it also
+covers that path.
 
 Change only one directory build input per comparison. Both `Directory.Build.props` and
 `Directory.Build.targets` can trigger a repository-wide scan. Test the linked source and an
@@ -381,13 +408,20 @@ filesystems preserve all three paths. When testing explicit output and forced ex
 one matching pass, check that the explicit run preserved both the managed archive and its receipt.
 For damaged receipts and archives, verify reuse after each repair before damaging the next file.
 
-Keep candidate packaging together because those
-tests share checkout outputs. The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
-shares the archive and committed consumer across cases. Keep the install, proof and mutated files private.
+Keep candidate packaging together because those tests share checkout outputs.
+[Pack command tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeEvidenceProgramTests.cs)
+can use content-only packages to exercise real NuGet archive creation, failure logging and missing
+output detection. Keep compiled assemblies and independent admission in the
+[packed consumer journey](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#packed-producer-reuse-package-proof).
+The [native candidate fixture](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeCandidateFixture.cs)
+shares the archive and committed consumer across cases. The producer already clones the source.
+Only copy the source first for cases that change the original checkout. Keep the install, proof
+and mutated files private.
 [Report tamper cases](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/NativeConsumerTamperTests.cs)
 can copy the reports from one successful collection for the same consumer commit and CLI package
-hash. Every case runs the installed gate before changing files. Keep source integrity, package
-identity and successful acceptance journeys independent.
+hash. The missing writer case can use the same inputs. Every case runs the installed gate before
+checking report faults or writer failure. Keep source integrity, package identity and successful
+acceptance journeys independent.
 
 Add a host when a serial collection or one long serial class is the last thing running in a
 project that otherwise finishes much earlier. Check the per-host durations that `dotnet test` prints

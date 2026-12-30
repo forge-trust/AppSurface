@@ -52,7 +52,7 @@ internal static class PackedReloadProbe
             ContentRootPath = Path.GetDirectoryName(settings)!,
         });
         var sources = builder.Configuration.Sources.OfType<JsonConfigurationSource>().ToArray();
-        Assert.Single(sources, source => source.Path == "appsettings.json");
+        var settingsSource = Assert.Single(sources, source => source.Path == "appsettings.json");
         Assert.All(sources, source => Assert.Equal(expected, source.ReloadOnChange));
 
         using var host = builder.Build();
@@ -62,22 +62,24 @@ internal static class PackedReloadProbe
             var configuration = host.Services.GetRequiredService<IConfiguration>();
             var initial = configuration[ValueKey];
             Assert.Equal("before", initial);
+            // A disabled host cannot tell us when the edit has arrived. Watch the same file
+            // independently, without adding a provider to the host under test.
+            using var control = expected ? null : new ConfigurationManager();
+            control?.AddJsonFile(settingsSource.FileProvider, settingsSource.Path!, optional: false, reloadOnChange: true);
+            IConfiguration observer = control ?? configuration;
+            Assert.Equal("before", observer[ValueKey]);
             const string edited = """{"Issue998ReloadProbe":{"Value":"after"}}""";
             await File.WriteAllTextAsync(settings, edited);
             using var file = JsonDocument.Parse(await File.ReadAllTextAsync(settings));
             var fileValue = file.RootElement.GetProperty("Issue998ReloadProbe").GetProperty("Value").GetString();
             Assert.Equal("after", fileValue);
-            if (expected)
-            {
-                var elapsed = Stopwatch.StartNew();
-                while (configuration[ValueKey] != "after" && elapsed.Elapsed < TimeSpan.FromSeconds(10))
-                    await Task.Delay(50);
-            }
-            else
-            {
-                // Observe the disabled provider beyond its normal reload delay.
-                await Task.Delay(TimeSpan.FromSeconds(2));
-            }
+            var elapsed = Stopwatch.StartNew();
+            while (observer[ValueKey] != "after" && elapsed.Elapsed < TimeSpan.FromSeconds(10))
+                await Task.Delay(50);
+            Assert.Equal("after", observer[ValueKey]);
+            // Give a mistakenly subscribed host its own full reload delay after the control fires.
+            if (!expected)
+                await Task.Delay(settingsSource.ReloadDelay);
 
             var final = configuration[ValueKey];
             Assert.Equal(expected ? "after" : "before", final);
@@ -86,7 +88,8 @@ internal static class PackedReloadProbe
                 testIdentity = typeof(AlphaDecisionTests).FullName + "." + nameof(AlphaDecisionTests.DescribesNonNegativeValue),
                 processId = Environment.ProcessId,
                 dotNetReload = observed,
-                sourceReloadOnChange = sources.Single(source => source.Path == "appsettings.json").ReloadOnChange,
+                sourceReloadOnChange = settingsSource.ReloadOnChange,
+                observedEdit = observer[ValueKey],
                 initialValue = initial,
                 fileValue,
                 finalValue = final,

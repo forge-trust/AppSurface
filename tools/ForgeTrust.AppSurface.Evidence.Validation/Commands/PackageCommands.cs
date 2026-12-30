@@ -107,6 +107,12 @@ internal sealed partial class PackCandidateFeedCommand(EvidenceValidationInvocat
     [CommandOption("no-restore", Converter = typeof(NoRestoreConverter), Description = "Use assets from an earlier locked restore.")]
     public bool NoRestore { get; set; }
 
+    /// <summary>Gets or sets the commit of the completed local Release build for the selected packages.</summary>
+    /// <remarks>Omit for source builds. Requires --no-restore and the exact --source-commit.
+    /// Each selected project must have a matching Release assembly before packing starts.</remarks>
+    [CommandOption("built-release-commit", Validators = [typeof(NonblankOptionValidator)], Description = "Pack existing Release outputs at this source commit. Requires --no-restore and matching DLLs.")]
+    public string? BuiltReleaseCommit { get; set; }
+
     /// <inheritdoc />
     protected override async Task<int> ExecuteAsync(IConsole console, CancellationToken cancellationToken)
     {
@@ -122,7 +128,10 @@ internal sealed partial class PackCandidateFeedCommand(EvidenceValidationInvocat
         {
             await PackedCandidateFeed.PrepareAsync(new(
                 Path.GetFullPath(Repository), Dotnet, output, PackageVersion, SourceCommit, mode,
-                ValidationInputs.OptionalPath(Package, "--package"), NoRestore: NoRestore), cancellationToken);
+                ValidationInputs.OptionalPath(Package, "--package"), NoRestore: NoRestore)
+            {
+                BuiltReleaseCommit = BuiltReleaseCommit,
+            }, cancellationToken);
         }
         catch (PackedCandidateFeed.PreparationException exception)
         {

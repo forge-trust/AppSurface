@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Aspire;
@@ -16,7 +15,7 @@ public sealed class CoverageFanInConsumerIntegrationTests(CoverageFanInConsumerI
     : IClassFixture<CoverageFanInConsumerIntegrationTests.ConsumerSource>
 {
     [Fact]
-    public async Task PlannedCanonicalPatchHashAcceptsAndVerifiesAndDifferentBytesForSamePathAreRefused()
+    public async Task PlannedPatchVerifiesDirectlyAndThroughTheProducerAndRejectsDifferentBytesForTheSamePath()
     {
         using var fixture = await Fixture.CreateAsync(source);
         await fixture.CaptureAndComposeAsync();
@@ -45,6 +44,10 @@ public sealed class CoverageFanInConsumerIntegrationTests(CoverageFanInConsumerI
             accepted.EvaluationIntent, accepted.PrimaryImported);
         Assert.False(EvidenceCoverageFanInProducer.SatisfiesPatchAssurance(3, requirePatch: true,
             patchRequested: true, withoutApplicability));
+
+        // Deliver a second acceptance of the same composition to its own destination. The
+        // original acceptance must still verify after the producer has finished.
+        await AssertProducerDeliveryAsync(fixture, plan, acceptanceRequest);
 
         var verified = await CoverageFanIn.VerifyAsync(fixture.VerifyRequest());
         Assert.Equal(CoverageOperationOutcome.Succeeded, verified.Outcome);
@@ -91,24 +94,20 @@ public sealed class CoverageFanInConsumerIntegrationTests(CoverageFanInConsumerI
         "operation", "policy", new(false, false, true, false, null), [], [], accepted: true, verified: true,
         patchOutcome: patchOutcome);
 
-    // Protects obligation closure: a producer must deliver the complete versioned acceptance,
-    // not infer successful patch assurance from PatchAccepted alone. This fixture is not native execution.
-    [Fact]
-    public async Task V3EvidenceProducerDeliversAllDimensionsBeforeClosingThePlannedObligation()
+    /// <summary>Checks all four measured dimensions before the v3 producer can satisfy the planned obligation.</summary>
+    private static async Task AssertProducerDeliveryAsync(Fixture fixture, EvidencePlan plan, CoverageAcceptRequest request)
     {
-        using var fixture = await Fixture.CreateAsync(source);
-        await fixture.CaptureAndComposeAsync();
-        var input = await fixture.ReadCanonicalDiffAsync();
-        var plan = new EvidencePlanner().ResolvePatch(PlannerPolicy(), input.Patch);
         var declaration = Assert.Single(plan.Profile.Producers);
+        var destination = TestPathUtils.PathUnder(fixture.Temp.Path, "producer-accepted");
         var producer = new EvidenceCoverageFanInProducer(declaration.Id,
-            fixture.AcceptRequest(plan.PatchSha256!), Assert.Single(declaration.AssertionIds));
-        var root = Path.Join(fixture.Temp.Path, "delivered-evidence");
+            request with { OutputDirectory = destination }, Assert.Single(declaration.AssertionIds));
+        var root = TestPathUtils.PathUnder(fixture.Temp.Path, "delivered-evidence");
         var writer = new EvidenceArtifactWriter(declaration, root);
 
         var result = await producer.ProduceAsync(new(plan, declaration, TimeProvider.System, writer), CancellationToken.None);
 
         Assert.Equal(EvidenceProducerOutcome.Passed, result.Outcome);
+        Assert.True(File.Exists(TestPathUtils.PathUnder(destination, "acceptance.json")));
         Assert.Equal(declaration.AssertionIds, result.SatisfiedAssertionIds);
         var artifact = Assert.Single(writer.WrittenArtifacts);
         using var delivered = JsonDocument.Parse(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(root, artifact.RelativePath)));
@@ -290,6 +289,15 @@ public sealed class CoverageFanInConsumerIntegrationTests(CoverageFanInConsumerI
                 projects = new[] { new { project = "checks/Verification.csproj", exitCode = 0,
                     executionStatus = "completed", coverageArtifactStatus = "produced" } }
             }));
+            if (!covered)
+            {
+                // Only the negative aggregate case can share identity queries during setup.
+                // The producer still runs acceptance against the live checkout.
+                await new CoverageFanInFixtureQueries().PrepareRejectionAsync(new(CoveragePolicyEncoding.CreateExpected(Policy),
+                    Repository, PrimaryCapture, CoveragePath: PrimaryReport, TimingsPath: Timings), Composed);
+                return;
+            }
+
             var captured = await CoverageFanIn.CaptureAsync(new(Policy, Repository, PrimaryCapture, "primary",
                 PrimaryReport, Timings));
             Assert.True(captured.Outcome == CoverageOperationOutcome.Succeeded, JsonSerializer.Serialize(captured));

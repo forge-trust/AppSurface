@@ -15,6 +15,8 @@ internal sealed class CoverageFanInFixtureQueries : ICoverageRunProcessRunner
     private readonly CliWrapCoverageRunProcessRunner _process = new();
     private readonly Dictionary<string, (CoverageRunProcessResult Result, long Bytes)> _answers = new(StringComparer.Ordinal);
 
+    private readonly HashSet<string> _requested = new(StringComparer.Ordinal);
+
     /// <summary>Number of real processes started, including any unsuccessful queries.</summary>
     internal int Launches { get; private set; }
 
@@ -22,12 +24,12 @@ internal sealed class CoverageFanInFixtureQueries : ICoverageRunProcessRunner
     /// <param name="primary">Fresh primary capture outside the immutable source tree.</param>
     /// <param name="composition">Fresh output directory for the composed inputs.</param>
     /// <param name="native">Optional synthetic native capture for the same policy and checkout.</param>
-    /// <remarks>Limit query reuse to this setup. The public operation under test gets no cached answers.</remarks>
-    internal static async Task PrepareRejectionAsync(CoverageFanInEngineRequest primary, string composition,
+    /// <remarks>Share this runner only across serial setups on the same immutable history.
+    /// Each publication must request the full identity again. Public acceptance uses a fresh runner.</remarks>
+    internal async Task PrepareRejectionAsync(CoverageFanInEngineRequest primary, string composition,
         CoverageFanInEngineRequest? native = null)
     {
         Assert.Equal(3, primary.Expected.ContractVersion);
-        var queries = new CoverageFanInFixtureQueries();
         var writers = CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null);
         await PublishAsync("capture", primary);
         if (native is not null)
@@ -42,13 +44,15 @@ internal sealed class CoverageFanInFixtureQueries : ICoverageRunProcessRunner
 
         async Task PublishAsync(string operation, CoverageFanInEngineRequest request)
         {
-            var result = await CoverageFanInEngine.ExecuteAsync(operation, request with { IdentityRunner = queries },
+            _requested.Clear();
+            var result = await CoverageFanInEngine.ExecuteAsync(operation, request with { IdentityRunner = this },
                 writers, CancellationToken.None);
             Assert.True(result.Outcome == "Succeeded", JsonSerializer.Serialize(result));
             Assert.True(result.Committed);
             Assert.Equal("TrustedProducer", result.Observation);
             // Git version, configuration, metadata, HEAD, status, index and SDK version.
-            Assert.Equal(7, queries.Launches);
+            Assert.Equal(7, _requested.Count);
+            Assert.Equal(7, Launches);
         }
     }
 
@@ -82,6 +86,7 @@ internal sealed class CoverageFanInFixtureQueries : ICoverageRunProcessRunner
             request.StandardOutputLimitBytes,
             request.StrictUtf8
         });
+        _requested.Add(key);
         if (_answers.TryGetValue(key, out var answer))
         {
             request.Lease.Complete();

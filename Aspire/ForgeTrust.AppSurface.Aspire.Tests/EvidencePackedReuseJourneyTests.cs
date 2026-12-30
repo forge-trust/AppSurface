@@ -249,10 +249,13 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var installedCore = Assert.Single(proof.GetProperty("installedTool").GetProperty("assemblies").EnumerateArray(),
             assembly => assembly.GetProperty("Name").GetString() == PackedCandidatePackages.CoreId);
         Assert.Equal(core.GetProperty("AssemblySha256").GetString(), installedCore.GetProperty("Sha256").GetString());
+        var stages = proof.GetProperty("stages").EnumerateArray().ToArray();
+        Assert.Equal(["host-restore", "host-publish", "host-run", "host-published-run"],
+            stages.Select(stage => stage.GetProperty("Stage").GetString())
+                .Where(name => name is "host-restore" or "host-build" or "host-publish" or "host-run" or "host-published-run"));
         Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit",
                 "cli-reload-enabled", "cli-reload-disabled", "cli-test-default", "cli-test-reload-enabled"],
-            proof.GetProperty("stages").EnumerateArray()
-                .Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())
+            stages.Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())
                 .Select(stage => stage.GetProperty("Stage").GetString()));
         var negatives = proof.GetProperty("negatives").EnumerateArray().ToArray();
         Assert.Equal(["tool-graph-version", "host-private-edge"],
@@ -279,7 +282,12 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             Assert.Equal("Reused", host.GetProperty("secondOutcome").GetString());
         }
 
-        AssertCliRuns(proof.GetProperty("cli").GetProperty("runs"));
+        var cli = proof.GetProperty("cli");
+        var inputs = cli.GetProperty("inputs").EnumerateObject().Select(entry => entry.Name).ToArray();
+        Assert.Contains(".gitignore", inputs);
+        Assert.Contains("Consumer.Alpha.Tests/packages.lock.json", inputs);
+        Assert.DoesNotContain(inputs, path => path.Split('/').Any(part => part is "bin" or "obj" or ".git"));
+        AssertCliRuns(cli.GetProperty("runs"));
     }
 
     private static void AssertCliRuns(JsonElement runs)
@@ -344,6 +352,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         Assert.Equal(enabled, reload.GetProperty("sourceReloadOnChange").GetBoolean());
         Assert.Equal("before", reload.GetProperty("initialValue").GetString());
         Assert.Equal("after", reload.GetProperty("fileValue").GetString());
+        Assert.Equal("after", reload.GetProperty("observedEdit").GetString());
         Assert.Equal(enabled ? "after" : "before", reload.GetProperty("finalValue").GetString());
     }
 

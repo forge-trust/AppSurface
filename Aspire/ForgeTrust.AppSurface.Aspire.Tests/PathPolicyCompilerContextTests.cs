@@ -1372,6 +1372,14 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal("SubtreeInput", GetDeclaredTypeName(sources[2]));
     }
 
+    private const string ResponseSelectedFrameworks = """
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+            <TargetFrameworks Condition="'$(MultiTarget)' == 'true'">netstandard2.1;net10.0</TargetFrameworks>
+          </PropertyGroup>
+        </Project>
+        """;
+
     [Fact]
     public async Task LoadAsync_IsolatesResponseFileAndBatchCapturesInEscapedScratch()
     {
@@ -1381,11 +1389,13 @@ public sealed class PathPolicyCompilerContextTests
         foreach (var sibling in siblings)
             WriteFile(scratch.Root, sibling, "preserve");
         var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "First/Directory.Build.rsp", "-p:DefineConstants=FROM_DIRECTORY");
+        // The ancestor response must select both frameworks and set the symbol for each capture.
+        WriteFile(snapshot, "First/Directory.Build.rsp", "-p:MultiTarget=true\n-p:DefineConstants=FROM_DIRECTORY");
+        WriteFile(snapshot, "First/Library/First.csproj", ResponseSelectedFrameworks);
         WriteFile(snapshot, "Second/MSBuild.rsp", "-p:DefineConstants=FROM_PROJECT");
-        foreach (var name in new[] { "First", "Second", "Third", "Fourth" })
+        foreach (var name in new[] { "Second", "Third", "Fourth" })
             WriteFile(snapshot, $"{name}/{name}.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "First/Source.cs", """
+        WriteFile(snapshot, "First/Library/Source.cs", """
             public class First
             {
             #if FROM_DIRECTORY && !FROM_PROJECT
@@ -1410,22 +1420,25 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(snapshot, "Fourth/Source.cs", "public class Fourth { }");
 
         var progress = new List<string>();
-        string[] responseFileSources = ["First/Source.cs", "Second/Source.cs"];
+        string[] responseFileSources = ["First/Library/Source.cs", "Second/Source.cs"];
         var contexts = await scratch.LoadAsync([.. responseFileSources, "Third/Source.cs", "Fourth/Source.cs"],
             reportProgress: progress.Add);
 
         foreach (var sibling in siblings)
             Assert.Equal("preserve", await File.ReadAllTextAsync(TestPathUtils.PathUnder(scratch.Root, sibling)));
-        Assert.Equal(Enumerable.Range(1, 4).Select(index => $"captured project context {index}"),
+        Assert.Equal(Enumerable.Range(1, 5).Select(index => $"captured project context {index}"),
             progress.Where(message => message.StartsWith("captured project context ", StringComparison.Ordinal)));
-        Assert.Equal(["First", "Fourth", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
-        foreach (var context in responseFileSources.Select(path => Assert.Single(contexts, item => item.Path == path)))
+        Assert.Equal(["First", "First", "Fourth", "Second", "Third"], contexts.Select(GetDeclaredTypeName));
+        Assert.Equal(["net10.0", "netstandard2.1"], contexts.Where(item => item.Path == responseFileSources[0])
+            .Select(context => context.Owner.TargetFramework));
+        Assert.Single(contexts, item => item.Path == responseFileSources[1]);
+        foreach (var context in contexts.Where(item => responseFileSources.Contains(item.Path)))
         {
             var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(context), CancellationToken.None));
             Assert.Equal("Path.Combine", finding.Rule);
         }
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 5, Batches: 1, Individual: 2, ForcedCaptures: 0,
-            ResponseFileQueries: 4), scratch.Stages);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 1, Individual: 3, ForcedCaptures: 0,
+            ResponseFileQueries: 5), scratch.Stages);
     }
 
     [Fact]
@@ -1463,21 +1476,13 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(3, stages.Individual);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LoadAsync_DiscoversEveryFrameworkSelectedByAnAncestorResponseFile(bool aboveSnapshot)
+    [Fact]
+    public async Task LoadAsync_DiscoversEveryFrameworkSelectedByAResponseFileAboveTheSnapshot()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteFile(aboveSnapshot ? scratch.Root : snapshot, "Directory.Build.rsp", "-p:MultiTarget=true");
-        WriteFile(snapshot, "Library/Library.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFrameworks Condition="'$(MultiTarget)' == 'true'">netstandard2.1;net10.0</TargetFrameworks>
-              </PropertyGroup>
-            </Project>
-            """);
+        WriteFile(scratch.Root, "Directory.Build.rsp", "-p:MultiTarget=true");
+        WriteFile(snapshot, "Library/Library.csproj", ResponseSelectedFrameworks);
         WriteFile(snapshot, "Library/Source.cs", "public class Library { }");
 
         var contexts = await scratch.LoadAsync(["Library/Source.cs"]);
@@ -1869,7 +1874,6 @@ public sealed class PathPolicyCompilerContextTests
         // Exercise both transitive batches with a real ordering constraint. The parent must
         // finish before either client builds the unselected child through Bridge.
         WriteNestedProjects(snapshot);
-        WriteFile(snapshot, "src/MSBuild.rsp", "-p:DefineConstants=PARENT");
         WriteFile(snapshot, "Bridge/Bridge.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
@@ -1902,9 +1906,10 @@ public sealed class PathPolicyCompilerContextTests
         AssertTypeFromAssembly(contexts[3], "Child", "Child");
         Assert.All(contexts, context => Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
-        // Both transitive batches share one ordering restore. Only the response-file parent gets its own.
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 2, Individual: 1, ForcedCaptures: 0,
-            Restores: 2, ResponseFileQueries: 4), scratch.Stages);
+        // The overlap alone must put the parent first. Its restore stays separate from the
+        // two transitive batches, which share one restore without any response-file queries.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0,
+            Restores: 2), scratch.Stages);
     }
 
     [Fact]
@@ -1979,12 +1984,7 @@ public sealed class PathPolicyCompilerContextTests
               <ItemGroup><ProjectReference Include="../Declared/Library.csproj" /></ItemGroup>
             </Project>
             """);
-        WriteFile(snapshot, "Consumer/Consumer.cs", """
-            #if CONSUMER
-            public class Consumer : Library { }
-            #endif
-            """);
-        WriteFile(snapshot, "Consumer/MSBuild.rsp", "-p:DefineConstants=CONSUMER");
+        WriteFile(snapshot, "Consumer/Consumer.cs", "public class Consumer : Library { }");
 
         var contexts = await scratch.LoadAsync(["Consumer/Consumer.cs", "zCaller/Source.cs", "zLater/Source.cs"],
             expandOwners: ["Declared/nested/Nested.csproj", "src/nested/Child.csproj", "Later/nested/Child.csproj"]);
@@ -1996,9 +1996,10 @@ public sealed class PathPolicyCompilerContextTests
         AssertTypeFromAssembly(contexts[5], "LaterParent", "LaterParent");
         Assert.Equal(["net10.0", "netstandard2.1", "netstandard2.1", "netstandard2.1", "net10.0", "net10.0"],
             contexts.Select(context => context.Owner.TargetFramework));
-        // Each caller restores individually. The children share one restore and one compiler batch.
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 10, Batches: 1, Individual: 3,
-            ForcedCaptures: 0, Restores: 4, ResponseFileQueries: 8), scratch.Stages);
+        // The explicit project reference already orders Consumer before the nested projects.
+        // Only the restore-dependent caller needs a response file to force an individual restore.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 1, Individual: 3,
+            ForcedCaptures: 0, Restores: 4, ResponseFileQueries: 4), scratch.Stages);
     }
 
     [Fact]

@@ -374,7 +374,13 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.True(IndexOf(securitySteps, restoreStep) < IndexOf(securitySteps, preparationStep));
         Assert.Equal(CoverageReuseFeed, preparationStep["env"].AsMapping()["APPSURFACE_PACKED_JOURNEY_FEED"].AsScalar());
         var prepare = preparationStep["run"].AsScalar();
+        Assert.Equal("false", preparationStep["env"].AsMapping()["TailwindEnabled"].AsScalar());
+        const string build = "dotnet build Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj --configuration Release --no-restore -m:2";
+        const string validator = "dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --no-restore";
+        Assert.Contains(build, prepare);
+        Assert.Contains(validator, prepare);
         Assert.Contains("pack-candidate-feed --mode reuse", prepare);
+        Assert.Contains("--built-release-commit $env:COVERAGE_SOURCE_COMMIT", prepare);
         Assert.Contains("--output $env:APPSURFACE_PACKED_JOURNEY_FEED", prepare);
         Assert.Contains("--source-commit $env:COVERAGE_SOURCE_COMMIT", prepare);
         Assert.Contains("--no-restore true", prepare);
@@ -383,7 +389,10 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("APPSURFACE_PACKED_JOURNEY_VERSION=$env:COVERAGE_CLI_CANDIDATE_VERSION", prepare);
         const string checkExit = "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }";
         Assert.Contains(checkExit, prepare);
-        Assert.True(prepare.IndexOf(checkExit, StringComparison.Ordinal) < prepare.IndexOf(publishFeed, StringComparison.Ordinal));
+        Assert.True(prepare.IndexOf(build, StringComparison.Ordinal) < prepare.IndexOf(checkExit, StringComparison.Ordinal));
+        Assert.True(prepare.IndexOf(checkExit, StringComparison.Ordinal) < prepare.IndexOf(validator, StringComparison.Ordinal));
+        Assert.True(prepare.IndexOf(validator, StringComparison.Ordinal) < prepare.LastIndexOf(checkExit, StringComparison.Ordinal));
+        Assert.True(prepare.LastIndexOf(checkExit, StringComparison.Ordinal) < prepare.IndexOf(publishFeed, StringComparison.Ordinal));
         var collectorStep = FindStep(securitySteps, "Run coverage security contracts");
         Assert.True(IndexOf(securitySteps, preparationStep) < IndexOf(securitySteps, collectorStep));
     }
@@ -1634,6 +1643,11 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         AssertCommandOption(extendFeedCommand, "--output", "$env:NATIVE_PACKAGE_FEED");
         AssertCommandOption(extendFeedCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");
         AssertCommandOption(extendFeedCommand, "--source-commit", "$env:SOURCE_COMMIT");
+        foreach (var feedCommand in new[] { neutralFeedCommand, extendFeedCommand })
+        {
+            AssertCommandOption(feedCommand, "--no-restore", "true");
+            AssertCommandOption(feedCommand, "--built-release-commit", "$env:SOURCE_COMMIT");
+        }
         var reuseProofCommand = FindDotnetInvocation(reuseCommand, "reuse-package-proof");
         AssertCommandOption(reuseProofCommand, "--feed", "$env:NATIVE_PACKAGE_FEED");
         AssertCommandOption(reuseProofCommand, "--version", "$env:NATIVE_PACKAGE_VERSION");

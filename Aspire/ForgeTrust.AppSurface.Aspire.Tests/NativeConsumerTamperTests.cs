@@ -12,9 +12,9 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
     : IClassFixture<NativeConsumerTamperTests.ReportInputs>
 {
     /// <summary>Retains one successful collection for faults injected after the installed gate runs.</summary>
-    /// <remarks>The class runs serially. Only report faults on the same consumer commit and tool
-    /// bytes use this input. Every case still installs the tool, runs its gate, mutates private
-    /// files at EOF and verifies the producer's own failure receipt and cleanup.</remarks>
+    /// <remarks>The class runs serially. Only report and writer faults on the same consumer commit and tool
+    /// bytes use this input. Every case still installs the tool, runs its gate and verifies rejection
+    /// and cleanup. Report mutations happen at EOF on private copies.</remarks>
     public sealed class ReportInputs
     {
         private sealed record Collection(string PackageHash, string Commit, EvidenceCommandResult Result,
@@ -22,15 +22,18 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
 
         private Collection? _collection;
 
-        /// <summary>Executes the first collection, then materializes its unmodified reports in fresh workspaces.</summary>
-        /// <param name="request">The fixed two-project tamper consumer's coverage run command.</param>
+        /// <summary>Shares only collection output. All other commands, including the gate, run in the current workspace.</summary>
+        /// <param name="request">A command for the fixed two-project tamper consumer.</param>
         /// <param name="runner">The current case's real command runner.</param>
         /// <param name="packageHash">Digest of the package installed for this case.</param>
         /// <param name="commit">Pinned revision of the private consumer clone.</param>
         /// <param name="token">Cancellation for command execution and report copying.</param>
-        internal async Task<EvidenceCommandResult> CollectAsync(EvidenceCommandRequest request, EvidenceCommandRunner runner,
+        internal async Task<EvidenceCommandResult> RunAsync(EvidenceCommandRequest request, EvidenceCommandRunner runner,
             string packageHash, string commit, CancellationToken token)
         {
+            if (request.Arguments is not ["coverage", "run", ..])
+                return await runner.RunAsync(request, token);
+
             var output = TestPathUtils.PathUnder(Directory.GetParent(request.WorkingDirectory)!.FullName, "coverage");
             Assert.Equal(["coverage", "run", "--solution", "Consumer.slnx", "--configuration", "Release",
                 "--output", output, "--test-results", "junit", "--artifact-retention", "managed",
@@ -107,8 +110,8 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
             var dotnet = TestDotnetHost.Resolve();
             var candidate = await candidates.TamperCandidateAsync();
             var candidateHash = Hash(candidate.Path);
-            var source = TestPathUtils.PathUnder(parent, "original-consumer");
-            var sourceCommit = await candidates.CopyTamperConsumerAsync(source);
+            var (source, sourceCommit) = await candidates.TamperConsumerAsync(mutation == "original-source"
+                ? TestPathUtils.PathUnder(parent, "original-consumer") : null);
             var sourceFile = TestPathUtils.PathUnder(source, "Consumer.Alpha", "AlphaDecision.cs");
             var sourceHash = Hash(sourceFile);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -243,6 +246,7 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
                     }
                     else
                     {
+                        Assert.Equal("original-source", mutation);
                         changedPath = sourceFile;
                         beforeHash = Hash(changedPath);
                         File.AppendAllText(changedPath, "\n// mutated after coverage gate\n");
@@ -270,13 +274,11 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
                 new EvidenceArtifactWriter(declaration, artifacts));
             var settings = new ValidationSettings(repository, candidate.Path, candidate.Version, candidate.Commit,
                 dotnet, scratch, artifacts, MinimumFreeBytes: 0,
-                Consumer: new ConsumerValidationOptions(source, sourceCommit, "Consumer.slnx",
-                    ExpectedRequiredTestFragments: ["AlphaDecisionTests", "BetaDecisionTests"],
-                    Environment: new Dictionary<string, string> { ["NATIVE_CONSUMER_TEST"] = "tamper" }));
+                Consumer: ReportConsumer(source, sourceCommit));
             // Never replay a positive journey, source-integrity check or package mutation.
             Task<EvidenceCommandResult> RunAsync(EvidenceCommandRequest request, CancellationToken token) =>
-                expectedStage == "coverage" && request.Arguments is ["coverage", "run", ..]
-                    ? reports.CollectAsync(request, runner, candidateHash, sourceCommit, token)
+                expectedStage == "coverage"
+                    ? reports.RunAsync(request, runner, candidateHash, sourceCommit, token)
                     : runner.RunAsync(request, token);
 
             EvidenceProducerResult result;
@@ -312,8 +314,13 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
         finally { DeleteFixture(parent); }
     }
 
+    /// <summary>Keeps the solution, expected tests and child environment identical for shared report inputs.</summary>
+    private static ConsumerValidationOptions ReportConsumer(string source, string commit) =>
+        new(source, commit, "Consumer.slnx", ExpectedRequiredTestFragments: ["AlphaDecisionTests", "BetaDecisionTests"],
+            Environment: new Dictionary<string, string> { ["NATIVE_CONSUMER_TEST"] = "tamper" });
+
     [Fact]
-    public async Task ProduceAsync_WhenArtifactWriterIsMissing_ReportsFailureAfterRealConsumerJourney()
+    public async Task ProduceAsync_WhenArtifactWriterIsMissing_ReportsFailureAfterInstalledGate()
     {
         var repository = candidates.TamperRepository;
         var parent = Directory.CreateTempSubdirectory("native-consumer-no-artifacts-").FullName;
@@ -331,19 +338,34 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
             var plan = new EvidencePlan("1", "negative-fixture", "policy", "diff",
                 new("negative-fixture", EvidenceProfileScope.Targeted, [], [declaration], []), [], [], "fixture");
             var context = new EvidenceProducerContext(plan, declaration, TimeProvider.System);
+            var (source, commit) = await candidates.TamperConsumerAsync();
+            var candidateHash = Hash(candidate.Path);
             var settings = new ValidationSettings(repository, candidate.Path, candidate.Version, candidate.Commit,
-                dotnet, scratch, TestPathUtils.PathUnder(parent, "evidence"), MinimumFreeBytes: 0);
+                dotnet, scratch, TestPathUtils.PathUnder(parent, "evidence"), MinimumFreeBytes: 0,
+                Consumer: ReportConsumer(source, commit));
             var diagnostics = new CommandTailCapture();
             var captureIndex = 0;
             var runner = new EvidenceCommandRunner(stream => diagnostics.Adapt(stream, captureIndex++ % 2 == 0));
 
-            await using (var producer = new InstalledConsumerProducer(settings, runner))
+            // Missing artifact custody is checked after the real gate and source verification.
+            // Reuse the same clean report bytes as the report fault cases, in either test order.
+            var gatePassed = false;
+            async Task<EvidenceCommandResult> RunAsync(EvidenceCommandRequest request, CancellationToken token)
+            {
+                var command = await reports.RunAsync(request, runner, candidateHash, commit, token);
+                if (request.Arguments is ["coverage", "gate", ..])
+                    gatePassed = command.ExitCode == 0 && !command.OutputTruncated;
+                return command;
+            }
+
+            await using (var producer = new InstalledConsumerProducer(settings, RunAsync))
             {
                 var result = await producer.ProduceAsync(context, CancellationToken.None);
 
                 Assert.Equal(EvidenceProducerOutcome.Failed, result.Outcome);
                 Assert.True(result.Diagnostic?.Contains("no artifact writer", StringComparison.Ordinal) == true,
                     result.Diagnostic + " Last command output (bounded test diagnostic): " + diagnostics.Describe());
+                Assert.True(gatePassed);
                 Assert.Empty(result.SatisfiedAssertionIds);
             }
 
@@ -360,8 +382,7 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
         var parent = Directory.CreateTempSubdirectory("native-consumer-source-command-failure-").FullName;
         try
         {
-            var source = TestPathUtils.PathUnder(parent, "consumer");
-            var commit = await candidates.CopyTamperConsumerAsync(source);
+            var (source, commit) = await candidates.TamperConsumerAsync();
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var sentinel = TestPathUtils.PathUnder(parent, "caller.txt");
@@ -408,8 +429,7 @@ public sealed class NativeConsumerTamperTests(NativeCandidateFixture candidates,
         var parent = Directory.CreateTempSubdirectory("native-consumer-missing-project-").FullName;
         try
         {
-            var source = TestPathUtils.PathUnder(parent, "consumer");
-            var commit = await candidates.CopyTamperConsumerAsync(source);
+            var (source, commit) = await candidates.TamperConsumerAsync();
             var scratch = TestPathUtils.PathUnder(parent, "scratch");
             Directory.CreateDirectory(scratch);
             var artifacts = TestPathUtils.PathUnder(parent, "evidence");

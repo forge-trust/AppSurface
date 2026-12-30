@@ -218,7 +218,7 @@ public sealed class EvidenceValidationCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task CandidateFeed_OnlyReusesOutputsOfTheSelectedSolutionCommit()
+    public async Task CandidateFeed_OnlyReusesOutputsOfTheSelectedReleaseCommit()
     {
         var feed = TestPathUtils.PathUnder(_root, "release-feed");
         var commit = new string('a', 40);
@@ -238,6 +238,20 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         Assert.Throws<ValidationUsageException>((request with { NoRestore = false }).Validate);
         Assert.Throws<ValidationUsageException>((request with { ToolArchive = "cli.nupkg" }).Validate);
         Assert.Throws<ValidationUsageException>((request with { Selection = PackedCandidateFeed.Mode.Neutral }).Validate);
+        var neutral = request with { Selection = PackedCandidateFeed.Mode.Neutral, ToolArchive = "cli.nupkg" };
+        var extend = request with { Selection = PackedCandidateFeed.Mode.ExtendNeutral };
+        foreach (var (phase, libraries) in new[]
+                 {
+                     (neutral, PackedCandidatePackages.NeutralLibraries),
+                     (extend, PackedCandidatePackages.ReuseLibraries),
+                 })
+        {
+            phase.Validate();
+            var group = Assert.Single(phase.PackGroups(libraries));
+            Assert.Equal(libraries, group.Select(step => step.Project));
+            Assert.All(group, step => Assert.True(step.NoBuild));
+            Assert.DoesNotContain((phase with { BuiltReleaseCommit = null }).PackSteps(libraries), step => step.NoBuild);
+        }
 
         await Assert.ThrowsAsync<PackedCandidateFeed.PreparationException>(() =>
             PackedCandidateFeed.PrepareAsync(request, CancellationToken.None));

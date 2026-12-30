@@ -25,12 +25,13 @@ internal static class PackedCandidateFeed
     /// <param name="Selection">Selects the project set and whether the destination must already hold the neutral feed.</param>
     /// <param name="ToolArchive">Optional same-version CLI archive to copy when creating a fresh feed.</param>
     /// <param name="LogDirectory">Destination for one log per pack invocation. Defaults to a directory under the feed.</param>
-    /// <param name="NoRestore">Uses assets already restored by the calling test project.</param>
+    /// <param name="NoRestore">Uses assets already restored in this checkout.</param>
     internal sealed record Request(string Repository, string Dotnet, string Output, string Version, string SourceCommit,
         Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false)
     {
-        /// <summary>Optional commit of a completed Release solution build in this checkout.</summary>
-        /// <remarks>Only the hosted solution journey supplies this. Every package output must carry the same revision.</remarks>
+        /// <summary>Optional commit of a completed Release build of the selected projects in this checkout.</summary>
+        /// <remarks>Use only after building this graph at SourceCommit. Preflight checks each DLL before any
+        /// feed writes. A supplied tool or an existing neutral feed still needs separate consumer admission.</remarks>
         internal string? BuiltReleaseCommit { get; init; }
 
         /// <summary>Groups consecutive no-build packs that can share one sequential SDK invocation.</summary>
@@ -51,17 +52,10 @@ internal static class PackedCandidateFeed
         /// </remarks>
         internal IEnumerable<(Package Project, bool NoBuild)> PackSteps(IReadOnlyList<Package> projects)
         {
-            if (Selection != Mode.Reuse || ToolArchive is not null)
+            if (BuiltReleaseCommit is not null || Selection != Mode.Reuse || ToolArchive is not null)
             {
                 foreach (var project in projects)
-                    yield return (project, false);
-                yield break;
-            }
-
-            if (BuiltReleaseCommit is not null)
-            {
-                foreach (var project in projects)
-                    yield return (project, true);
+                    yield return (project, BuiltReleaseCommit is not null);
                 yield break;
             }
 
@@ -94,9 +88,15 @@ internal static class PackedCandidateFeed
         {
             ValidationInputs.CandidateVersion(Version);
             ValidationInputs.CandidateCommit(SourceCommit);
-            if (BuiltReleaseCommit is not null && (BuiltReleaseCommit != SourceCommit || !NoRestore
-                || Selection != Mode.Reuse || ToolArchive is not null))
-                throw new ValidationUsageException("A completed Release build requires a fresh reuse feed at the same commit without restore or a supplied archive.");
+            if (BuiltReleaseCommit is not null)
+            {
+                if (BuiltReleaseCommit != SourceCommit || !NoRestore)
+                    throw new ValidationUsageException("--built-release-commit must match --source-commit and requires --no-restore true.");
+                if (Selection == Mode.Neutral && ToolArchive is null)
+                    throw new ValidationUsageException("--built-release-commit requires --package for a neutral feed.");
+                if (Selection == Mode.Reuse && ToolArchive is not null)
+                    throw new ValidationUsageException("--built-release-commit cannot use --package for a complete reuse feed.");
+            }
             DotnetHost.Resolve(Dotnet);
             if (Selection != Mode.ExtendNeutral) ValidationInputs.FreshOutput(Output);
             else if (ToolArchive is not null)

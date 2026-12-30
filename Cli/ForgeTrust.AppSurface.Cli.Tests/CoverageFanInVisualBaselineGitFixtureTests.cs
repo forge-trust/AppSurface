@@ -106,7 +106,11 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     /// <param name="BaseCommit">The parent commit that defines the expected replacement diff.</param>
     /// <param name="Source">The immutable source identity for the prepared head commit.</param>
     /// <param name="PatchHash">The expected patch hash computed independently from the coverage API.</param>
-    internal sealed record PreparedPatch(string Repository, string BaseCommit, CoverageSourceIdentity Source, string PatchHash);
+    internal sealed record PreparedPatch(string Repository, string BaseCommit, CoverageSourceIdentity Source, string PatchHash)
+    {
+        /// <summary>Setup-only identity queries shared by cases reading this exact replacement.</summary>
+        internal CoverageFanInFixtureQueries RejectionQueries { get; } = new();
+    }
 
     [Fact]
     public async Task Visual_baseline_and_measured_source_patch_are_accepted_and_verified()
@@ -329,7 +333,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         internal string TimingsPath => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
         internal string BaseCommit { get; private set; } = null!;
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
-        private string? _preparedHash;
+        private PreparedPatch? _prepared;
 
         /// <summary>Uses an immutable replacement history with a case-private artifact store.</summary>
         internal static async Task<Fixture> CreatePreparedAsync(SharedGitRepository template, bool changeSource)
@@ -338,7 +342,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             return await PrepareAsync(new Fixture(patch.Repository), fixture =>
             {
                 fixture.Initialize(patch.Source, patch.BaseCommit);
-                fixture._preparedHash = patch.PatchHash;
+                fixture._prepared = patch;
                 return Task.CompletedTask;
             });
         }
@@ -379,14 +383,14 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
 
         internal async Task CommitReplacementAsync(bool changeSource)
         {
-            Assert.Null(_preparedHash);
+            Assert.Null(_prepared);
             WriteReplacement(Repository, changeSource);
             Policy = Policy with { Source = await CommitTrackedChangesAsync(Repository) };
         }
 
         internal async Task CommitStructuralChangeAsync()
         {
-            Assert.Null(_preparedHash);
+            Assert.Null(_prepared);
             // Only structural cases can introduce paths that commit --all would miss.
             await EvidenceGitTestRunner.RunAsync(Repository, "add", "-A");
             Policy = Policy with { Source = await CommitTrackedChangesAsync(Repository) };
@@ -413,7 +417,8 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         {
             await File.WriteAllTextAsync(ReportPath, report);
             var expected = CoveragePolicyEncoding.CreateExpected(Policy);
-            await CoverageFanInFixtureQueries.PrepareRejectionAsync(new(expected, Repository, Captured,
+            var queries = _prepared?.RejectionQueries ?? new CoverageFanInFixtureQueries();
+            await queries.PrepareRejectionAsync(new(expected, Repository, Captured,
                 CoveragePath: ReportPath, TimingsPath: TimingsPath), Composed);
         }
 
@@ -421,8 +426,8 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
 
         internal CoverageVerifyRequest VerifyRequest() => new(Policy, Repository, Captured, [], Composed, Accepted);
 
-        internal Task<string> ReadPatchHashAsync() => _preparedHash is { } hash
-            ? Task.FromResult(hash)
+        internal Task<string> ReadPatchHashAsync() => _prepared is { } patch
+            ? Task.FromResult(patch.PatchHash)
             : CoverageFanInFixtureSource.ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
     }
 }
