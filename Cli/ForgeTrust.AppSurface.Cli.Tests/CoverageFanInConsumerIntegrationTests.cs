@@ -69,7 +69,7 @@ public sealed class CoverageFanInConsumerIntegrationTests(CoverageFanInConsumerI
         Assert.NotEqual(CoverageOperationOutcome.Succeeded, refused.Outcome);
         Assert.False(refused.Accepted);
         Assert.NotEqual("PatchAccepted", refused.PatchOutcome);
-        Assert.False(File.Exists(Path.Join(fixture.DifferentBytesAccepted, "acceptance.json")));
+        Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.DifferentBytesAccepted, "acceptance.json")));
     }
 
     [Fact]
