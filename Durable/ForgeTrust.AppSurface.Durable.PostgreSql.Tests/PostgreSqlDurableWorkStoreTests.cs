@@ -1913,11 +1913,10 @@ public sealed class PostgreSqlDurableWorkStoreTests
         Assert.True(await ExecuteScopedScalarAsync<bool>(
             runtimeDataSource,
             scopeA,
-            "SELECT EXISTS (SELECT 1 FROM appsurface_durable.scope_history);"));
-        Assert.True(await ExecuteScopedScalarAsync<bool>(
-            runtimeDataSource,
-            scopeA,
-            "SELECT EXISTS (SELECT 1 FROM appsurface_durable.work_history);"));
+            """
+            SELECT EXISTS (SELECT 1 FROM appsurface_durable.scope_history)
+               AND EXISTS (SELECT 1 FROM appsurface_durable.work_history);
+            """), "The runtime role must see both scope and work history for scope A.");
         await AssertScopedMutationDeniedAsync(
             runtimeDataSource,
             scopeA,
@@ -1964,17 +1963,17 @@ public sealed class PostgreSqlDurableWorkStoreTests
     }
 
     [Fact]
-    public async Task ControlClient_ConstructorRejectsMissingDependencies()
+    public void ControlClient_ConstructorRejectsMissingDependencies()
     {
-        await using var database = await PostgreSqlIntegrationTestDatabase.TryCreateAsync();
-        await ApplySchemaAsync(database);
+        // The constructor validates collaborators before connecting to PostgreSQL.
+        using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused");
         var epoch = Guid.NewGuid();
-        var workOptions = CreateOptions(database.DataSource, epoch);
-        var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
-        var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
+        var workOptions = new PostgreSqlDurableWorkOptions(epoch, Guid.NewGuid());
+        var schema = new PostgreSqlDurableRuntimeSchemaManager(source);
+        var store = new PostgreSqlDurableWorkStore(source, epoch);
         var registration = new PostgreSqlDurableRuntimeRegistration(
-            database.DataSource,
-            database.DataSource,
+            source,
+            source,
             workOptions,
             new PostgreSqlDurableScheduleOptions("appsurface"),
             new AppSurfaceDurablePostgreSqlOptions { WorkerId = "control-constructor-worker" }.SnapshotAndValidate(),
@@ -1995,7 +1994,7 @@ public sealed class PostgreSqlDurableWorkStoreTests
         var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
         var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
         var control = CreateControlClient(database.DataSource, workOptions, schema, store, "control-outcomes-worker");
-        var client = CreateClient(database.DataSource, epoch);
+        var client = CreateClient(database.DataSource, workOptions);
         var scope = new DurableScopeId("control-outcomes-scope");
         var first = await client.EnqueueAsync(CreateRequest(scope.Value, "control-outcomes-first"));
         var second = await client.EnqueueAsync(CreateRequest(scope.Value, "control-outcomes-second"));
@@ -2160,7 +2159,7 @@ public sealed class PostgreSqlDurableWorkStoreTests
         var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
         var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
         var control = CreateControlClient(database.DataSource, workOptions, schema, store, "control-result-worker");
-        var client = CreateClient(database.DataSource, epoch);
+        var client = CreateClient(database.DataSource, workOptions);
         var request = CreateRequest("control-result-scope", "control-result-command");
         var accepted = await client.EnqueueAsync(request);
         Assert.True(accepted.IsSuccess);
@@ -2200,7 +2199,7 @@ public sealed class PostgreSqlDurableWorkStoreTests
         var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
         var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
         var control = CreateControlClient(database.DataSource, workOptions, schema, store, "control-operational-result-worker");
-        var client = CreateClient(database.DataSource, epoch);
+        var client = CreateClient(database.DataSource, workOptions);
         var request = CreateRequest("control-operational-result-scope", "control-operational-result-command");
         var accepted = await client.EnqueueAsync(request);
         Assert.True(accepted.IsSuccess);
@@ -2282,7 +2281,7 @@ public sealed class PostgreSqlDurableWorkStoreTests
         var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
         var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
         var control = CreateControlClient(database.DataSource, workOptions, schema, store, "control-list-projection-worker");
-        var client = CreateClient(database.DataSource, epoch);
+        var client = CreateClient(database.DataSource, workOptions);
         var scope = new DurableScopeId("control-list-projection-scope");
         var request = CreateRequest(scope.Value, "control-list-projection-command", DurableProviderSafety.ProviderKeyed);
         var accepted = await client.EnqueueAsync(request);
@@ -2330,7 +2329,7 @@ public sealed class PostgreSqlDurableWorkStoreTests
         var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
         var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
         var control = CreateControlClient(database.DataSource, workOptions, schema, store, "control-state-worker");
-        var client = CreateClient(database.DataSource, epoch);
+        var client = CreateClient(database.DataSource, workOptions);
         var scope = new DurableScopeId("control-state-scope");
         var persisted = new[]
         {
@@ -2373,7 +2372,7 @@ public sealed class PostgreSqlDurableWorkStoreTests
         var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
         var store = new PostgreSqlDurableWorkStore(database.DataSource, epoch);
         var control = CreateControlClient(database.DataSource, workOptions, schema, store, "control-invalid-persisted-worker");
-        var client = CreateClient(database.DataSource, epoch);
+        var client = CreateClient(database.DataSource, workOptions);
         var scope = new DurableScopeId("control-invalid-persisted-scope");
         var stateWork = (await client.EnqueueAsync(CreateRequest(scope.Value, "control-invalid-state"))).Value!;
         var providerWork = (await client.EnqueueAsync(CreateRequest(scope.Value, "control-invalid-provider"))).Value!;
@@ -2514,10 +2513,13 @@ public sealed class PostgreSqlDurableWorkStoreTests
         NpgsqlDataSource dataSource,
         Guid runtimeEpoch,
         bool sendWakeNotification = false) =>
-        new(
-            dataSource,
-            PostgreSqlTestWorkContracts.CreateDeleteProviderAccessRegistry(),
-            CreateOptions(dataSource, runtimeEpoch, sendWakeNotification));
+        CreateClient(dataSource, CreateOptions(dataSource, runtimeEpoch, sendWakeNotification));
+
+    // Paired clients on one data source share the options just read by the control fixture.
+    private static PostgreSqlDurableWorkClient CreateClient(
+        NpgsqlDataSource dataSource,
+        PostgreSqlDurableWorkOptions workOptions) =>
+        new(dataSource, PostgreSqlTestWorkContracts.CreateDeleteProviderAccessRegistry(), workOptions);
 
     private static PostgreSqlDurableControlClient CreateControlClient(
         NpgsqlDataSource dataSource,

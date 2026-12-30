@@ -588,9 +588,13 @@ their individual limits. Each check reads the current worktree, including update
 An exact comparison commit equal to HEAD needs no second lookup or merge-base
 query. When the merge base is HEAD, the committed diff is empty. Named comparisons still resolve
 on each collection. Staged, unstaged and untracked changes are checked afresh even on the same commit.
-The [Git collector](./RepositoryGitChanges.cs) hashes staged and unstaged patches separately. Each
-empty name-status list contributes the digest of zero bytes without launching another Git process.
-A nonempty list still requires the full binary patch, including index-only and mode changes.
+The [Git collector](./RepositoryGitChanges.cs) hashes staged and unstaged patches separately.
+When both are empty at planning time, a source recheck asks Git for the current HEAD and tracked
+status together. Only a complete porcelain v2 header with the same commit and no change records
+can confirm both empty patches. The collector still checks index flags, untracked names and file
+bytes on every observation. A moved HEAD, any tracked change or a status report over 8 KiB
+requires the usual separate comparisons. An empty comparison contributes the digest of zero
+bytes. A nonempty one requires the full binary patch, including index-only and mode changes.
 The collector checks each path prefix for links before descending. This preserves valid interior
 directory names made entirely of whitespace on filesystems that support them, such as `assets/ /file.txt`.
 

@@ -422,7 +422,7 @@ internal sealed class LocalEvidenceWorkflow
     private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, string requestedBase, RepositoryChangeSet original,
         string policy, string policyDigest, CancellationToken cancellationToken)
     {
-        var current = await git.CollectLocalAsync(repository, requestedBase, cancellationToken);
+        var current = await git.CollectLocalAsync(repository, requestedBase, cancellationToken, original.CleanTrackedHead);
         ValidationProof.Require(current.ComparisonCommit == original.ComparisonCommit && current.BaseCommit == original.BaseCommit
             && current.SourceDigest == original.SourceDigest
             && await ValidationProof.HashAsync(policy, cancellationToken) == policyDigest,

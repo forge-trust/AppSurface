@@ -715,13 +715,12 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
     {
         using var repository = template.Copy();
         TestSdkSelection.CopyTo(repository.Root);
-        await CoverageCapabilityFixture.WriteSolutionAsync(repository);
-        const string project = "tests/Sample.Tests/Sample.Tests.csproj";
+        const string project = CoverageCapabilityFixture.SampleProject;
         const string settings = "tests/Sample.Tests/selected.runsettings";
         const string original = "<RunSettings />";
         var changed = CoverageRunSettingsFixture.Settings("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", "true");
         await repository.WriteAsync(settings, original);
-        await repository.WriteAsync(project, $"""
+        var projectContents = $"""
             <Project>
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
@@ -730,7 +729,8 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
               <ItemGroup><PackageReference Include="{(hasCollector ? "coverlet.collector" : "unrelated")}" /></ItemGroup>
               <Target Name="NeverRun" BeforeTargets="Build;Restore"><Error Text="Unexpected target" /></Target>
             </Project>
-            """);
+            """;
+        await CoverageCapabilityFixture.WriteSolutionAsync(repository, projectContents: projectContents);
         await repository.CommitAsync();
         var producer = new EvidenceProducerDeclaration("coverage", "coverage", "1", [], ["coverage/assertion@1"],
             [CoverageEvidenceInventory.CreateSlot()], 60, new EvidenceCoverageGateRequirements(95, 85))
@@ -746,7 +746,10 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
         var runner = new SettingsRunner(project, () => File.WriteAllText(file, changed), () => File.WriteAllText(file, original));
         var adapter = new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
             runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System)));
-        var resolver = new EvidenceReuseExecutionResolver(adapter);
+        // Only the file bytes change. Keep the execution preflight live and replay the
+        // constant solution listing and literal settings path for identity probes only.
+        var queries = new FixedCoverageQueries(repository.Root, projectContents: projectContents);
+        var resolver = new EvidenceReuseExecutionResolver(adapter, reloadRunnerForTests: queries);
         var context = SyntheticLocalContext.Capture();
         try
         {
@@ -777,6 +780,7 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
                 var refusedReceipt = Assert.Single(result.Decisions);
                 Assert.Equal("reuse.inventory-result-not-passed", refusedReceipt.Reason);
                 Assert.Equal("suppressed", refusedReceipt.Publication);
+                queries.AssertRepeatedEvaluation(testOutput);
                 return;
             }
             Assert.Equal(EvidenceExecutionVerdict.Passed, result.Manifest.ExecutionVerdict);
@@ -787,6 +791,7 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
             Assert.Equal("reuse.reload_changed", decision.Reason);
             Assert.Equal("suppressed", decision.Publication);
             Assert.Equal("Miss", (await ExplainAsync(plan)).Status);
+            queries.AssertRepeatedEvaluation(testOutput);
         }
         finally
         {

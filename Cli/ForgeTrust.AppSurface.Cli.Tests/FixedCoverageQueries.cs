@@ -9,11 +9,15 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 /// <param name="root">Physical root with the pinned SDK and the import-free project written by <see cref="CoverageCapabilityFixture"/>.</param>
 /// <param name="solutionPath">Solution filename at the checkout root.</param>
 /// <param name="projectPath">Repository-relative path of the solution's only project.</param>
-/// <remarks>Use only for receipt tests that vary the store, artifacts or process lifetime. SDK selection,
-/// solution edits, imports and settings tests need live queries. The owner must finish its initial
+/// <param name="projectContents">Exact import-free project with constant properties. Defaults to the sample project.</param>
+/// <remarks>Only replay queries whose answers cannot change. The settings fixture names a file by a
+/// literal path. Its contents are read separately on every probe. A staged version reporter may change
+/// its answer independently of the pinned SDK running these queries. Use live queries for changes to
+/// SDK selection, solution, imports or evaluated properties. The owner must finish its initial
 /// evaluation before a contending reader starts. Never share these answers between checkouts.</remarks>
 internal sealed class FixedCoverageQueries(string root, string solutionPath = "sample.slnx",
-    string projectPath = CoverageCapabilityFixture.SampleProject) : ICoverageRunProcessRunner
+    string projectPath = CoverageCapabilityFixture.SampleProject,
+    string projectContents = CoverageCapabilityFixture.ProjectContents) : ICoverageRunProcessRunner
 {
     private readonly string _pin = File.ReadAllText(TestPathUtils.PathUnder(root, "global.json"));
     private readonly ConcurrentDictionary<string, Answer> _results = new();
@@ -72,7 +76,7 @@ internal sealed class FixedCoverageQueries(string root, string solutionPath = "s
             Assert.Equal(_pin, File.ReadAllText(TestPathUtils.PathUnder(root, "global.json")));
             Assert.Equal($"<Solution><Project Path=\"{projectPath}\" /></Solution>",
                 File.ReadAllText(TestPathUtils.PathUnder(root, solutionPath)));
-            Assert.Equal(CoverageCapabilityFixture.ProjectContents, File.ReadAllText(TestPathUtils.PathUnder(root, projectPath)));
+            Assert.Equal(projectContents, File.ReadAllText(TestPathUtils.PathUnder(root, projectPath)));
         }
     }
 }

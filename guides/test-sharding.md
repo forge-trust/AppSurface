@@ -198,6 +198,10 @@ before replaying the listing and properties. Each eligible case must still ask f
 In the [contention tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceSdkIdentityFailureCoverageTests.cs),
 wait for the owner to enter the producer before starting the reader. Run the SDK version, Git and
 receipt checks again for each invocation. Keep queries live when project evaluation or SDK selection can change.
+The staged SDK version reporter can change independently of the pinned SDK used for evaluation.
+For a literal settings path, reuse only the solution listing and the constant property values.
+Read the settings file again at every probe and run the actual MSBuild preflight for execution.
+Each case reports both the number of requested queries and the number of SDK processes launched.
 
 The [screenshot baseline tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInVisualBaselineGitFixtureTests.cs)
 share two read-only replacement histories, one with a measured source edit and one without.
@@ -224,8 +228,9 @@ Submodule cases can share a parent commit that pins a read-only remote. Copy the
 before initializing the submodule. Let Git clone it at the final location and check its HEAD
 before changing replacement refs, the active setting or index flags in that private checkout.
 Restore the pinned test project only after installing the submodule.
-Use the successful primary collection with a clean inactive submodule to supply the consumer
-binaries for the stale-build check. Commit a failing test in that checkout. Check that refusal
+Run primary and both native collections with a clean inactive submodule. Finish import, composition,
+acceptance and verification before changing that checkout. Keep the healthy binaries, commit a
+failing test and use new collection and capture directories. Check that refusal
 of `--no-build` preserves the old assembly and that a forced rebuild replaces it, records the
 failed project and leaves the native capture unpublished.
 
@@ -247,10 +252,20 @@ from the locked producer. Installation always uses a private feed, home and cach
 the inputs again after installation and after running the commands. Check the test output for
 elapsed milliseconds per stage before attributing a slowdown to the build or to PostgreSQL.
 
+The [preflight index tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/DurablePreflightIntegrationTests.cs)
+can share a private database and role configuration because every variant drops and recreates the
+entire index. Check each caller, the catalog signature, session exit and advisory locks after every
+replacement. Keep cases that change roles, grants or other schema objects in separate fixtures.
+
 For [Docs lifecycle tests](../Web/ForgeTrust.AppSurface.Docs.Tests/AppSurfaceDocs920ClosureTests.cs),
-stage the real Razor sources and settings once under the test output. Each of the 385 Development
-hosts still creates its own file watchers, harvests the source page and serves both requests.
-Keep the service providers independent so the final collection check can detect a leak.
+stage the real Razor sources and settings once under the test output. Leave the static web root
+absent so the host does not watch missing assets. The fixture opts out of Python harvesting
+because its only source is a Markdown page.
+Each of the 385 Development hosts creates its own file watchers, harvests the page and serves both requests.
+The first host uses the ordinary startup order. The remaining hosts discover MVC actions before
+startup validates the status pages. This keeps each host's Razor watcher active during view lookup.
+No services or watcher subscriptions cross hosts. The test reports elapsed time for startup,
+Razor and Docs requests separately before checking every provider for leaks.
 [View tests](../Web/ForgeTrust.AppSurface.Docs.Tests/RecommendedPagesViewTests.cs) that supply a
 model need a small sidebar source tree even when startup harvesting is disabled. Rendering the
 layout can still start a harvest.

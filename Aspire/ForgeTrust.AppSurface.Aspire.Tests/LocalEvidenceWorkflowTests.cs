@@ -1346,9 +1346,13 @@ public sealed class LocalEvidenceWorkflowTests(
         const string untracked = "untracked/BIN/Cli/Input.csproj";
         await ChangeAsync(fixture, tracked, "<Project />");
         await ChangeAsync(fixture, untracked, "<Project />");
-        await GitAsync(fixture.Root, "add", "-f", tracked);
         if (ignoreCase)
             await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".gitignore"), "!untracked/BIN/\n");
+        // Commit just the tracked input and ignore rules. Rechecking the same staged patch
+        // during every admission would obscure the cost of the ignored-directory inventory.
+        await GitAsync(fixture.Root, "add", "-f", "--", tracked, ".gitignore");
+        await GitAsync(fixture.Root, "commit", "-qm", "track project below build directory");
+        fixture = fixture with { Head = (await GitAsync(fixture.Root, "rev-parse", "HEAD")).Trim() };
 
         var visible = await GitAsync(fixture.Root, "ls-files", "--cached", "--others", "--exclude-standard", "--",
             tracked, untracked);
@@ -1377,7 +1381,8 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(original.Digest, afterBuild.Digest);
         await AssertReusedRunAsync(workflow, options);
 
-        foreach (var project in new[] { tracked, untracked })
+        // Leave the tracked edit until last so only that transition needs a worktree diff.
+        foreach (var project in new[] { untracked, tracked })
         {
             await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
             var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(

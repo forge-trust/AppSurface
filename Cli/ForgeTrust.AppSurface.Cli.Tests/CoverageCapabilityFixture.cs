@@ -17,13 +17,14 @@ internal static class CoverageCapabilityFixture
     /// <param name="repository">Private Git checkout for this test.</param>
     /// <param name="solution">Repository-relative solution path. Defaults to sample.slnx at the root.</param>
     /// <param name="project">Project path relative to the solution directory. Defaults to <see cref="SampleProject"/>.</param>
+    /// <param name="projectContents">Project XML to write once. Defaults to the import-free sample.</param>
     internal static async Task WriteSolutionAsync(EvidenceTestRepository repository,
-        string solution = "sample.slnx", string project = SampleProject)
+        string solution = "sample.slnx", string project = SampleProject, string projectContents = ProjectContents)
     {
         await repository.WriteAsync(solution, $"<Solution><Project Path=\"{project}\" /></Solution>");
         var folder = Path.GetDirectoryName(TestPathUtils.PathUnder(repository.Root, solution))!;
         var relative = Path.GetRelativePath(repository.Root, TestPathUtils.PathUnder(folder, project));
-        await repository.WriteAsync(relative, ProjectContents);
+        await repository.WriteAsync(relative, projectContents);
     }
 
     /// <summary>Builds just the evaluated properties read by the settings parser, without package items.</summary>

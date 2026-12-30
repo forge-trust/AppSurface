@@ -187,9 +187,12 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
     public async Task ExplainSharesInitialSdkProbeAcrossCoverageProducersAndKeepsLiveQueries()
     {
         using var repository = template.Copy();
+        TestSdkSelection.CopyTo(repository.Root);
         var (plan, solution) = await CreatePlanAsync(repository, producerCount: 2);
         using var fixture = new SdkProcessFixture(repository.Root, "count");
-        var resolver = Resolver(out var runner, fixture.ExecutablePath);
+        // The staged executable reports versions. The real SDK evaluating the project stays pinned.
+        var queries = new FixedCoverageQueries(repository.Root);
+        var resolver = Resolver(out var runner, fixture.ExecutablePath, queries: queries);
         var store = TestPathUtils.PathUnder(repository.Root, "receipts");
 
         var decisions = await resolver.ExplainAsync(plan, null, solution, store,
@@ -204,6 +207,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
         var invocationCount = await File.ReadAllLinesAsync(TestPathUtils.PathUnder(repository.Root, SdkInvocationsFile));
         // One invocation-wide query plus one live key-material query for each coverage producer.
         Assert.Equal(3, invocationCount.Length);
+        queries.AssertRepeatedEvaluation(testOutput);
         Assert.Equal(0, runner.TestInvocationCount);
         Assert.False(Directory.Exists(store));
     }
@@ -237,9 +241,12 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
     public async Task SdkChangeDuringPreparationCannotRestoreAReceiptForThePreviousSdkIdentity()
     {
         using var repository = template.Copy();
+        TestSdkSelection.CopyTo(repository.Root);
         var (plan, solution) = await CreatePlanAsync(repository);
         using var fixture = new SdkProcessFixture(repository.Root, "stable");
-        var resolver = Resolver(out var runner, fixture.ExecutablePath);
+        // The staged executable reports versions. The real SDK evaluating the project stays pinned.
+        var queries = new FixedCoverageQueries(repository.Root);
+        var resolver = Resolver(out var runner, fixture.ExecutablePath, queries: queries);
         var first = await RunAsync("first-run");
         var seededTestCount = runner.TestInvocationCount;
         var stableA = await RunAsync("stable-a-control");
@@ -270,6 +277,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
         Assert.Equal(freshTestCount, runner.TestInvocationCount);
         Assert.True(File.Exists(TestPathUtils.PathUnder(repository.Root, SdkFirstQueryFile)));
         Assert.Equal("change", await File.ReadAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkObservedFile)));
+        queries.AssertRepeatedEvaluation(testOutput);
 
         Task<EvidenceReuseRunResult> RunAsync(string name) => resolver.RunAsync(plan, null, solution,
             TestPathUtils.PathUnder(repository.Root, name), false, false,

@@ -16,6 +16,9 @@ internal sealed record RepositoryChangeSet(string HeadCommit, string BaseCommit,
 {
     /// <summary>Gets the resolved local comparison revision before taking its merge base with HEAD.</summary>
     internal string ComparisonCommit { get; init; } = BaseCommit;
+
+    /// <summary>Gets the verified HEAD when both local tracked diffs were empty. A hint for a fresh status query only.</summary>
+    internal string? CleanTrackedHead { get; init; }
 }
 
 /// <summary>A pinned regular-file blob identity and its Git executable mode.</summary>
@@ -31,11 +34,14 @@ internal sealed class RepositoryGitChanges
 {
     private const int MaximumOutputBytes = 16 * 1024 * 1024;
     private const int MaximumErrorBytes = 64 * 1024;
+    private const int MaximumTrackedStatusBytes = 8 * 1024;
     private const long MaximumPathPolicyMaterializedBytes = 512L * 1024 * 1024;
     private const int MaximumCatFileHeaderBytes = 256;
     private const int GitDeadlineSeconds = 30;
     private static readonly TimeSpan GitShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly (IReadOnlyList<NormalizedDiffPath> Paths, string PatchDigest) EmptyDiff =
+        (Array.Empty<NormalizedDiffPath>(), EvidenceDigest.Sha256([]));
 
     /// <summary>Rejects index flags that can hide tracked edits from Git while a build reads the working tree.</summary>
     /// <param name="root">The checkout used by the build or local evidence collector.</param>
@@ -58,12 +64,19 @@ internal sealed class RepositoryGitChanges
     /// Binds committed, staged, unstaged and nonignored untracked changes to a local source digest.
     /// Git observes executable bits on Unix and uses its configured file-mode behavior on Windows.
     /// </summary>
-    internal async Task<RepositoryChangeSet> CollectLocalAsync(string repository, string baseRevision, CancellationToken ct)
+    /// <param name="repository">Worktree root.</param>
+    /// <param name="baseRevision">Comparison commit or ref to resolve for this observation.</param>
+    /// <param name="ct">Cancels Git queries and file hashing.</param>
+    /// <param name="cleanTrackedHead">A previous observation's clean tracked HEAD, or null for initial collection.
+    /// Only a complete, fresh Git status matching that commit can establish that both patches are still empty.</param>
+    internal async Task<RepositoryChangeSet> CollectLocalAsync(string repository, string baseRevision, CancellationToken ct,
+        string? cleanTrackedHead = null)
     {
         ValidationInputs.Revision(baseRevision, "--base");
         var root = Path.GetFullPath(repository);
         var untracked = await ReadLocalInventoryAsync(root, ct);
-        var head = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
+        var stillClean = cleanTrackedHead is not null && await HasCleanTrackedHeadAsync(root, cleanTrackedHead, ct);
+        var head = stillClean ? cleanTrackedHead! : await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
         // Source rechecks use a pinned comparison commit. An exact match has already been resolved
         // by the HEAD probe above. Always resolve symbolic revisions afresh so a moved ref is visible.
         var baseSha = baseRevision == head ? head : await ResolveCommitAsync(root, baseRevision, ct);
@@ -71,8 +84,8 @@ internal sealed class RepositoryGitChanges
         var paths = new List<NormalizedDiffPath>();
         if (merge != head)
             paths.AddRange(await ReadNameStatusAsync(root, ct, [merge, head]));
-        var staged = await ReadLocalDiffAsync(root, ["--cached", head], ct);
-        var unstaged = await ReadLocalDiffAsync(root, [], ct);
+        var staged = stillClean ? EmptyDiff : await ReadLocalDiffAsync(root, ["--cached", head], ct);
+        var unstaged = stillClean ? EmptyDiff : await ReadLocalDiffAsync(root, [], ct);
         paths.AddRange(staged.Paths);
         paths.AddRange(unstaged.Paths);
         foreach (var path in ParsePathList(untracked)) paths.Add(new NormalizedDiffPath(path, "added"));
@@ -87,7 +100,44 @@ internal sealed class RepositoryGitChanges
         Add(hash, unstaged.PatchDigest);
         Add(hash, EvidenceDigest.Sha256(untracked));
         await AppendLocalPathsAsync(hash, root, normalized, ct);
-        return new(head, merge, normalized, Convert.ToHexStringLower(hash.GetHashAndReset())) { ComparisonCommit = baseSha };
+        return new(head, merge, normalized, Convert.ToHexStringLower(hash.GetHashAndReset()))
+        {
+            ComparisonCommit = baseSha,
+            CleanTrackedHead = staged.Paths.Count == 0 && unstaged.Paths.Count == 0 ? head : null,
+        };
+    }
+
+    // One live observation replaces rev-parse and two empty diff listings. Never parse paths
+    // from status. Any tracked record, changed HEAD or oversized listing needs the normal diffs.
+    private static async Task<bool> HasCleanTrackedHeadAsync(string root, string head, CancellationToken ct)
+    {
+        var status = await RunGitAsync(root,
+            ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames",
+                "--ignore-submodules=none", "--untracked-files=no", "-z"], ct,
+            async (stream, _, token) => new GitOutput(
+                await ReadBoundedAsync(stream, MaximumTrackedStatusBytes, static () => { }, token) ?? []));
+        return MatchesCleanTrackedHead(status, head);
+    }
+
+    /// <summary>Recognizes only a complete NUL-delimited porcelain v2 header for the expected commit.</summary>
+    /// <remarks>Branch names may contain non-UTF-8 bytes. Compare the object ID and record tags as bytes.
+    /// Staged, unstaged, unmerged and submodule records all require full patch collection.</remarks>
+    internal static bool MatchesCleanTrackedHead(ReadOnlySpan<byte> status, string head)
+    {
+        if (head.Length is not (40 or 64) || !head.All(Uri.IsHexDigit)) return false;
+        var prefix = StrictUtf8.GetBytes($"# branch.oid {head}\0# branch.head ");
+        if (!status.StartsWith(prefix) || status[^1] != 0) return false;
+        var remaining = status[prefix.Length..];
+        var branchEnd = remaining.IndexOf((byte)0);
+        if (branchEnd <= 0) return false;
+        remaining = remaining[(branchEnd + 1)..];
+        while (!remaining.IsEmpty)
+        {
+            if (!remaining.StartsWith("# branch.upstream "u8) && !remaining.StartsWith("# branch.ab "u8))
+                return false;
+            remaining = remaining[(remaining.IndexOf((byte)0) + 1)..];
+        }
+        return true;
     }
 
     /// <summary>Checks index visibility and lists untracked files in one Git invocation per source observation.</summary>
@@ -722,7 +772,8 @@ internal sealed class RepositoryGitChanges
         string root, string[] comparison, CancellationToken ct)
     {
         var paths = await ReadNameStatusAsync(root, ct, comparison);
-        byte[] patch = paths.Count == 0 ? [] : await GitBytes(root, ct,
+        if (paths.Count == 0) return EmptyDiff;
+        var patch = await GitBytes(root, ct,
             ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", .. comparison, "--"]);
         return (paths, EvidenceDigest.Sha256(patch));
     }
@@ -962,7 +1013,7 @@ internal sealed class RepositoryGitChanges
             process.StartInfo.ArgumentList.Add("-c");
             process.StartInfo.ArgumentList.Add(setting);
         }
-        if (!OperatingSystem.IsWindows() && args is ["diff", ..])
+        if (!OperatingSystem.IsWindows() && args is ["diff" or "status", ..])
         {
             // Honor the actual executable bit on Unix; Windows does not expose Unix modes.
             process.StartInfo.ArgumentList.Add("-c");

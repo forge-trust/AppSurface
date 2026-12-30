@@ -11,6 +11,7 @@ using ForgeTrust.AppSurface.Web;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.AspNetCore.Mvc.Razor.RuntimeCompilation;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.TestHost;
@@ -98,10 +99,17 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
     {
         var providerReferences = new List<WeakReference>(GateHostCount);
         var peakWorkingSetBytes = ReadCurrentWorkingSetBytes();
+        var startup = TimeSpan.Zero;
+        var razor = TimeSpan.Zero;
+        var docs = TimeSpan.Zero;
 
         for (var completedCycles = 0; completedCycles < GateHostCount; completedCycles++)
         {
-            var evidence = await RunHostCycleAsync(HostVariant.Default);
+            // Include one ordinary cold start. Later hosts still own every service and watcher.
+            var evidence = await RunHostCycleAsync(HostVariant.Default, discoverActionsFirst: completedCycles > 0);
+            startup += evidence.Startup.Wall;
+            razor += evidence.RazorRequest.Wall;
+            docs += evidence.UsableDocs.Wall;
             providerReferences.Add(evidence.ProviderReference);
             var workingSetBytes = ReadCurrentWorkingSetBytes();
             peakWorkingSetBytes = Math.Max(peakWorkingSetBytes, workingSetBytes);
@@ -114,6 +122,8 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             }
         }
 
+        output.WriteLine($"Elapsed across {providerReferences.Count} hosts including MVC discovery in startup. " +
+            $"Startup {startup.TotalSeconds:F2}s, Razor requests {razor.TotalSeconds:F2}s, Docs requests {docs.TotalSeconds:F2}s.");
         return (providerReferences, peakWorkingSetBytes);
     }
 
@@ -239,7 +249,8 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task<HostCycleEvidence> RunHostCycleAsync(
         HostVariant variant,
-        bool measureStartupCpu = false)
+        bool measureStartupCpu = false,
+        bool discoverActionsFirst = false)
     {
         using var process = measureStartupCpu ? Process.GetCurrentProcess() : null;
         var startupStart = StartTiming();
@@ -260,6 +271,14 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
 
         try
         {
+            if (discoverActionsFirst)
+            {
+                // MVC subscribes to Razor changes when it discovers the actions. Establish that
+                // subscription before status-page validation probes missing views, so those lookups
+                // can use this host's active watcher instead of repeatedly starting and stopping it.
+                _ = host.Services.GetRequiredService<IActionDescriptorCollectionProvider>().ActionDescriptors;
+            }
+
             await host.StartAsync();
             started = true;
             startupTiming = ReadTiming(startupStart);
@@ -344,13 +363,11 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             usableDocsResponseBody.Contains(SourceMarker, StringComparison.Ordinal),
             handlerLifetime);
 
-        (TimeSpan Cpu, long Timestamp) StartTiming() => process is null
-            ? default
-            : (process.TotalProcessorTime, Stopwatch.GetTimestamp());
+        (TimeSpan Cpu, long Timestamp) StartTiming() =>
+            (process?.TotalProcessorTime ?? TimeSpan.Zero, Stopwatch.GetTimestamp());
 
-        HostPhaseTiming ReadTiming((TimeSpan Cpu, long Timestamp) start) => process is null
-            ? default
-            : new HostPhaseTiming(process.TotalProcessorTime - start.Cpu, Stopwatch.GetElapsedTime(start.Timestamp));
+        HostPhaseTiming ReadTiming((TimeSpan Cpu, long Timestamp) start) =>
+            new((process?.TotalProcessorTime ?? TimeSpan.Zero) - start.Cpu, Stopwatch.GetElapsedTime(start.Timestamp));
     }
 
     private static async Task<(string Body, HttpStatusCode StatusCode)> RetryDocsUntilSourceAsync(
@@ -403,6 +420,8 @@ public sealed class AppSurfaceDocs920ClosureTests(ITestOutputHelper output)
             // Keep warnings and the per-cycle assertions without repeating request logs for all 385 hosts.
             "--Logging:LogLevel:Default=Warning",
             $"--AppSurfaceDocs:Source:RepositoryRoot={SourceRoot}",
+            // This fixture contains one Markdown page and has no Python source boundary.
+            "--AppSurfaceDocs:Harvest:Python:Enabled=false",
             $"--AppSurfaceDocs:Harvest:Paths:IncludeGlobs:0={SourceFileName}"
         };
 

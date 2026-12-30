@@ -129,6 +129,49 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
     }
 
     [Fact]
+    public void TrackedStatus_RequiresTheCompleteMatchingBranchHeaderAndNoChangeRecords()
+    {
+        var head = new string('a', 40);
+        var header = $"# branch.oid {head}\0# branch.head (detached)\0";
+        bool Clean(string value) => RepositoryGitChanges.MatchesCleanTrackedHead(Encoding.UTF8.GetBytes(value), head);
+
+        Assert.True(Clean(header));
+        Assert.True(Clean(header + "# branch.upstream origin/main\0# branch.ab +? -?\0"));
+        Assert.False(Clean(""));
+        Assert.False(Clean(header.TrimEnd('\0')));
+        Assert.False(Clean($"# branch.oid {head}\0# branch.head \0"));
+        Assert.False(Clean(header + "# branch.oid " + head + "\0"));
+        Assert.False(Clean(header + "# branch.upstream origin/main\0" + "1 .M N... file.txt\0"));
+        Assert.False(Clean(header.Replace(head, new string('b', 40), StringComparison.Ordinal)));
+        Assert.False(Clean(header + "1 .M N... file.txt\0"));
+        Assert.False(Clean(header + "1 M. N... file.txt\0"));
+        Assert.False(Clean(header + "u UU N... conflict.txt\0"));
+        Assert.False(Clean(header + "1 .M S..U dependency\0"));
+        Assert.False(RepositoryGitChanges.MatchesCleanTrackedHead([], "HEAD"));
+        Assert.False(RepositoryGitChanges.MatchesCleanTrackedHead([], new string('x', 40)));
+        var longHead = new string('b', 64);
+        Assert.True(RepositoryGitChanges.MatchesCleanTrackedHead(
+            Encoding.UTF8.GetBytes($"# branch.oid {longHead}\0# branch.head main\0"), longHead));
+    }
+
+    [Fact]
+    public async Task LocalSourceRechecks_FallBackToFullDiffWhenTrackedStatusExceedsTheLimit()
+    {
+        Initialize();
+        Write("sample.txt", "baseline");
+        var head = CommitAll("baseline");
+        // Even SHA-1 porcelain records carry two 40-byte object IDs per added path.
+        for (var i = 0; i < 100; i++) Write($"added-{i}.txt", $"line {i}");
+        Git("add", ".");
+
+        var recheck = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, head);
+
+        Assert.Null(recheck.CleanTrackedHead);
+        Assert.Equal(100, recheck.Paths.Count);
+        Assert.Equal((await _collector.CollectLocalAsync(_root, head, CancellationToken.None)).SourceDigest, recheck.SourceDigest);
+    }
+
+    [Fact]
     public async Task LocalSourceRechecks_BindOneUntrackedInventoryAndResolveMovingComparisonRefs()
     {
         Initialize();
@@ -137,21 +180,25 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Git("branch", "comparison");
         Write("new.txt", "untracked");
         var pinned = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
-        var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        Assert.Equal(head, pinned.CleanTrackedHead);
+        var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(head, named.ComparisonCommit);
         Assert.Equal(head, pinned.BaseCommit);
         Assert.Equal(pinned.SourceDigest, named.SourceDigest);
         Assert.Equal("new.txt", Assert.Single(pinned.Paths).Path);
 
         Write("other.txt", "untracked");
-        var added = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var added = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, pinned.CleanTrackedHead);
         Assert.NotEqual(pinned.SourceDigest, added.SourceDigest);
         Assert.Equal(["new.txt", "other.txt"], added.Paths.Select(path => path.Path));
 
         Git("checkout", "-q", "comparison");
         var ahead = CommitAll("next");
+        var advanced = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, pinned.CleanTrackedHead);
+        Assert.Equal(ahead, advanced.HeadCommit);
+        Assert.Equal(["new.txt", "other.txt"], advanced.Paths.Select(path => path.Path));
         Git("checkout", "-q", "--detach", head);
-        var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(ahead, moved.ComparisonCommit);
         Assert.Equal(head, moved.BaseCommit);
         Assert.Empty(moved.Paths);
@@ -289,7 +336,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         var indexState = Git("ls-files", "-v", "--", "tracked.cs");
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _collector.CollectLocalAsync(_root, baseline, CancellationToken.None));
+            _collector.CollectLocalAsync(_root, baseline, CancellationToken.None, baseline));
 
         Assert.Contains("assume-unchanged or skip-worktree", exception.Message);
         Assert.Equal(indexState, Git("ls-files", "-v", "--", "tracked.cs"));
@@ -352,7 +399,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
 
         File.SetUnixFileMode(path, initialMode ^ UnixFileMode.UserExecute);
         Assert.Empty(Git("diff", "--name-only", "--", relativePath));
-        var after = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None);
+        var after = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None, before.CleanTrackedHead);
         var change = Assert.Single(after.Paths);
         Assert.Equal(relativePath, change.Path);
         Assert.Equal("modified", change.Kind);
@@ -572,14 +619,16 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         var clean = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
 
         Write("file.txt", "changed");
-        var unstaged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var unstaged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, clean.CleanTrackedHead);
         Git("add", "file.txt");
-        var staged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var staged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, clean.CleanTrackedHead);
 
+        Assert.Null(unstaged.CleanTrackedHead);
+        Assert.Null(staged.CleanTrackedHead);
         Assert.Equal(unstaged.Paths, staged.Paths);
         Assert.NotEqual(unstaged.SourceDigest, staged.SourceDigest);
         Git("restore", "--source=HEAD", "--staged", "--worktree", "--", "file.txt");
-        var restored = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var restored = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, clean.CleanTrackedHead);
         Assert.Empty(restored.Paths);
         Assert.Equal(clean.SourceDigest, restored.SourceDigest);
     }

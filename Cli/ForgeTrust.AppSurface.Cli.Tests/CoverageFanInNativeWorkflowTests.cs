@@ -134,61 +134,6 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Repository, path)));
     }
 
-    [Fact]
-    public async Task CollectAcceptsCleanInactiveSubmoduleAndRejectsStaleConsumerBinariesAfterEdit()
-    {
-        using var fixture = await Fixture.CreateAsync(template, submoduleSetting: "clean-inactive-submodule");
-        var healthyPolicy = await fixture.PolicyAsync();
-        using var primaryProgress = new StringWriter();
-        var primary = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
-            healthyPolicy, fixture.Repository, fixture.PrimaryCapture, fixture.PrimaryCollection, "primary", 180,
-            NoRestore: true), progress: primaryProgress);
-        Assert.True(primary.Outcome == CoverageOperationOutcome.Succeeded,
-            JsonSerializer.Serialize(primary) + Environment.NewLine + primaryProgress);
-        Assert.Equal(CoverageObservation.CollectedExecution, primary.Observation);
-        Assert.True(primary.Effects.GenerationCommitted);
-
-        // The primary just built and ran this assembly. Leave it in place across the source edit.
-        var assembly = TestPathUtils.PathUnder(fixture.Repository, "Consumer.Alpha.Tests", "bin", "Release",
-            "net10.0", "Consumer.Alpha.Tests.dll");
-        var healthyBytes = await File.ReadAllBytesAsync(assembly);
-        Assert.NotEmpty(healthyBytes);
-        await fixture.AddFailingNativeTestAsync();
-        var policy = await fixture.PolicyAsync(useAllNative: true);
-        Assert.NotEqual(healthyPolicy.Source.Commit, policy.Source.Commit);
-        var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.NativeCapture,
-            fixture.NativeCollection, "native", 180, SolutionPath: fixture.Solution, NoRestore: true, NoBuild: true);
-
-        var skippedBuild = await CoverageFanIn.CollectAndCaptureAsync(request);
-
-        Assert.Equal(CoverageOperationOutcome.Rejected, skippedBuild.Outcome);
-        Assert.Equal("noBuild", Assert.Single(skippedBuild.Diagnostics).Field);
-        Assert.Null(skippedBuild.Observation);
-        Assert.False(Directory.Exists(fixture.NativeCollection));
-        Assert.False(Directory.Exists(fixture.NativeCapture));
-        Assert.Equal(healthyBytes, await File.ReadAllBytesAsync(assembly));
-
-        // The forced rebuild is the failed-project collection. Check the failure and its
-        // publication boundary on the same invocation that had stale binaries available.
-        using var progress = new StringWriter();
-        var rebuilt = await CoverageFanIn.CollectAndCaptureAsync(request with { NoBuild = false },
-            progress: progress, diagnostics: progress);
-
-        Assert.Equal(CoverageOperationOutcome.Incomplete, rebuilt.Outcome);
-        Assert.Null(rebuilt.Observation);
-        Assert.False(rebuilt.Accepted);
-        Assert.False(rebuilt.Verified);
-        Assert.False(rebuilt.Effects.GenerationCommitted);
-        Assert.DoesNotContain(fixture.Repository, progress.ToString(), StringComparison.Ordinal);
-        Assert.False(Directory.Exists(fixture.NativeCapture));
-        Assert.True(Directory.Exists(fixture.NativeCollection));
-        Assert.NotEqual(healthyBytes, await File.ReadAllBytesAsync(assembly));
-        var path = TestPathUtils.PathUnder(fixture.NativeCollection, "timings.json");
-        using var timings = JsonDocument.Parse(await File.ReadAllBytesAsync(path));
-        Assert.Contains(timings.RootElement.GetProperty("projects").EnumerateArray(),
-            project => project.GetProperty("exitCode").GetInt32() != 0);
-    }
-
     [Theory]
     [InlineData("foreign-platform")]
     [InlineData("populated-collection")]
@@ -234,7 +179,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
     [Fact]
     public async Task Public_collect_and_capture_runs_primary_normalization_and_exact_native_collector_projection()
     {
-        using var fixture = await Fixture.CreateAsync(template);
+        using var fixture = await Fixture.CreateAsync(template, submoduleSetting: "clean-inactive-submodule");
         // The two collector inventories have the same primary source, projects and instrumentation.
         // Declare both up front so the primary capture is bound to the complete policy exactly once.
         var single = await fixture.PolicyAsync();
@@ -270,8 +215,8 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         var imports = new List<string>();
         foreach (var producer in policy.Supplements)
         {
-            var capture = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-capture");
-            var collection = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-collection");
+            var capture = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-healthy-capture");
+            var collection = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-healthy-collection");
             var native = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
                 policy, fixture.Repository, capture, collection, producer.Id, 180,
                 SolutionPath: fixture.Solution, Parallelism: 1, NoRestore: true), progress: progress, diagnostics: progress);
@@ -314,6 +259,53 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         Assert.True(verified.Verified);
         Assert.True(verified.Effects.Imported);
         Assert.False(verified.PrimaryImported);
+
+        // Mutate the source only after both compositions and the accepted proof have been verified.
+        await AssertStaleConsumerRejectedAsync(fixture, policy);
+    }
+
+    // Keep the successful consumer binaries in place across a committed edit. The failed
+    // collection has distinct destinations so prior captures cannot cause a false rejection.
+    private static async Task AssertStaleConsumerRejectedAsync(Fixture fixture, CoverageFanInPolicy healthyPolicy)
+    {
+        var assembly = TestPathUtils.PathUnder(fixture.Repository, "Consumer.Alpha.Tests", "bin", "Release",
+            "net10.0", "Consumer.Alpha.Tests.dll");
+        var healthyBytes = await File.ReadAllBytesAsync(assembly);
+        Assert.NotEmpty(healthyBytes);
+        await fixture.AddFailingNativeTestAsync();
+        var policy = await fixture.PolicyAsync(useAllNative: true);
+        Assert.NotEqual(healthyPolicy.Source.Commit, policy.Source.Commit);
+        var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.NativeCapture,
+            fixture.NativeCollection, "native", 180, SolutionPath: fixture.Solution, NoRestore: true, NoBuild: true);
+
+        var skippedBuild = await CoverageFanIn.CollectAndCaptureAsync(request);
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, skippedBuild.Outcome);
+        Assert.Equal("noBuild", Assert.Single(skippedBuild.Diagnostics).Field);
+        Assert.Null(skippedBuild.Observation);
+        Assert.False(Directory.Exists(fixture.NativeCollection));
+        Assert.False(Directory.Exists(fixture.NativeCapture));
+        Assert.Equal(healthyBytes, await File.ReadAllBytesAsync(assembly));
+
+        // The forced rebuild is the failed-project collection. Check the failure and its
+        // publication boundary on the same invocation that had stale binaries available.
+        using var progress = new StringWriter();
+        var rebuilt = await CoverageFanIn.CollectAndCaptureAsync(request with { NoBuild = false },
+            progress: progress, diagnostics: progress);
+
+        Assert.Equal(CoverageOperationOutcome.Incomplete, rebuilt.Outcome);
+        Assert.Null(rebuilt.Observation);
+        Assert.False(rebuilt.Accepted);
+        Assert.False(rebuilt.Verified);
+        Assert.False(rebuilt.Effects.GenerationCommitted);
+        Assert.DoesNotContain(fixture.Repository, progress.ToString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(fixture.NativeCapture));
+        Assert.True(Directory.Exists(fixture.NativeCollection));
+        Assert.NotEqual(healthyBytes, await File.ReadAllBytesAsync(assembly));
+        var path = TestPathUtils.PathUnder(fixture.NativeCollection, "timings.json");
+        using var timings = JsonDocument.Parse(await File.ReadAllBytesAsync(path));
+        Assert.Contains(timings.RootElement.GetProperty("projects").EnumerateArray(),
+            project => project.GetProperty("exitCode").GetInt32() != 0);
     }
 
     private static async Task<string> VerifyAndImportAsync(Fixture fixture, CoverageFanInPolicy policy,
@@ -425,9 +417,6 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         internal string NativeCollection => TestPathUtils.PathUnder(Temp.Path, "native-collection");
         internal string Composition => TestPathUtils.PathUnder(Temp.Path, "composition");
 
-        /// <summary>Creates a private two-commit repository with optional SDK restore.</summary>
-        /// <param name="template">The clean checkout, including Git objects and the index.</param>
-        /// <param name="restore">Disable for pre-collection refusals or when the case performs its own restore.</param>
         /// <summary>Copies an unrestored history and optionally initializes its dependency before restore.</summary>
         /// <param name="template">Immutable consumer histories shared by this class.</param>
         /// <param name="restore">Restore the solution in place only for cases that execute it.</param>
