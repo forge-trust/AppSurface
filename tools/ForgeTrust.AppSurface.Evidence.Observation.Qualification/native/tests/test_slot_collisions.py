@@ -230,6 +230,22 @@ def lifecycle_verifier(script):
     return LIFECYCLE_CONTROLS + verify + "echo peer-checks"
 
 
+def launcher_joins(script):
+    """Use the first shell argument as the launcher status and print any subsequent observer join."""
+    run = rendered_slot(script.decode(), "@N03_N01_RUN@\n")
+    observer = (ROOT / "procedures/fragments/worker-live-observer-start.sh").read_text()
+    _, observer_end = observer.split("@PRIVATE_OBSERVER@\n")
+    _, joins = run.split(observer_end)
+    return """
+launch_status=$1
+fail() { echo "$1" >&2; exit 1; }
+join_owned() {
+    if [[ $1 == launch_pid ]]; then return "$launch_status"; fi
+    echo "$1"
+}
+""" + joins
+
+
 class SlotCollisionTests(CapturedProcedures):
     def setUp(self):
         super().setUp()
@@ -299,15 +315,12 @@ class SlotCollisionTests(CapturedProcedures):
                     subprocess.run(["bash", "-n"], input=raw, check=True, timeout=5)
                 self.assertIn(b"--selector " + case.encode() + b" ", script)
                 if case == "N12":
-                    self.assertIn(b"if ((n01 != 0)); then", script)
                     self.assertIn(b"fail final-file-custody", script)
                     self.assertIn(b"fail descendant-nss", script)
                 elif case in OWNERS:
-                    self.assertIn(b"if ((n01 != 1 && n01 != 137", script)
                     self.assertIn(b"RuntimeMaxSec=120s", script)
                     self.assertIn(b"fail owner-publication", script)
                 else:
-                    self.assertIn(b"if ((n01 != 1)); then", script)
                     self.assertEqual(1, script.count(b"fail slot-worker-outcome"))
                     self.assertEqual(1, script.count(b"fail slot-streams"))
                 records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
@@ -655,6 +668,43 @@ class SlotCollisionTests(CapturedProcedures):
                 with self.subTest(case=case, code=code), self.assert_rejected("owner-launch", "slot-result"):
                     raw = bridge.canonical({**receipt, "root_exit": code})
                     records.validate({**members, "fixture-result.json": raw}, **identity)
+
+    def test_only_expected_launcher_exits_reach_the_observer_join(self):
+        allowed = {"None": (0,), "N12": (0,), "N13": (1, 137, 255), "N14": (1, 137, 143), "N15": (1, 137, 255)}
+        for case in bridge.CASE_SETS:
+            script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
+            joins = launcher_joins(script)
+            for code in (0, 1, 2, 124, 137, 143, 255):
+                with self.subTest(case=case, code=code):
+                    result = subprocess.run(["bash", "-c", joins, "--", str(code)],
+                                            capture_output=True, text=True, timeout=5)
+                    if code in allowed.get(case, (1,)):
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertEqual("observer_pid\n", result.stdout)
+                    else:
+                        self.assertEqual(1, result.returncode, result.stderr)
+                        self.assertIn("N01-launch-outcome", result.stderr)
+                        self.assertEqual("", result.stdout)
+
+    def test_launcher_255_requires_a_complete_owner_kill_observation(self):
+        for case in OWNERS:
+            _, members, identity = self.members(case)
+            records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
+            receipt = json.loads(members["fixture-result.json"])
+            members["fixture-result.json"] = bridge.canonical({**receipt, "root_exit": 255})
+            with self.subTest(case=case):
+                if case == "N14":
+                    with self.assert_rejected("owner-launch"):
+                        records.validate(members, **identity)
+                    continue
+                records.validate(members, **identity)
+                terminal = json.loads(members["logs/observer.stdout"])
+                for change in (dict(status=15), dict(groups_empty=False), dict(result="timeout")):
+                    with self.subTest(change=change), self.assert_rejected("owner-terminal"):
+                        raw = bridge.canonical({**terminal, **change})
+                        records.validate({**members, "logs/observer.stdout": raw}, **identity)
+                with self.assert_rejected("owner-frame"):
+                    records.validate({**members, "logs/observer.stdout": b""}, **identity)
 
     def test_owner_readback_binds_each_phase_and_terminal_to_the_original_run(self):
         for case in OWNERS:

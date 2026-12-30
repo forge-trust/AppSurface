@@ -18,10 +18,7 @@ internal sealed partial class LinuxWorkerProcess
     private async Task<string> HoldPendingOwnerStartAsync(Task<string> dispatched, CancellationToken token)
     {
         var reply = await dispatched.ConfigureAwait(false);
-        var running = await WaitForRunningMainAsync(_recipe!, ct => _backend!.ReadUnitAsync(Unit, ct),
-            RequireOutputNotFailed, token).ConfigureAwait(false);
-        using var leader = LinuxProcessIdentity.CaptureWorker(running.MainPid, _accountData.WorkerUid,
-            _accountData.WorkerGid, Unit, token);
+        using var leader = await CapturePendingLeaderAsync(token).ConfigureAwait(false);
         if (_pending.Snapshot is not { StartReserved: true, Closed: false, Started: false, StartJoined: false }
             || _worker is not null || _workspace.DescriptorWritten || _workspace.DescriptorSha256 is not null)
             throw LinuxSystemdBackend.InvalidControl();

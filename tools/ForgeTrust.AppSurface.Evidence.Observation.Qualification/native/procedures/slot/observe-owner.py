@@ -84,6 +84,18 @@ def live_unit(end, unit, pid, *keys):
     return props
 
 
+def live_owner(end, unit, pid):
+    """Check the original lifetime and shutdown policy before observing owner loss."""
+    props = live_unit(end, unit, pid, "ActiveEnterTimestampMonotonic", "RuntimeMaxUSec", "TimeoutStopUSec",
+                      "ConditionTimestampMonotonic", "ConditionResult", "Restart", "KillMode",
+                      "SendSIGKILL", "FinalKillSignal", "RemainAfterExit")
+    require(props["ConditionResult"] == "yes" and props["RuntimeMaxUSec"] in ("2min", str(RUNTIME_US))
+            and props["TimeoutStopUSec"] in ("5s", str(STOP_RESERVE_US)) and props["Restart"] == "no"
+            and props["RemainAfterExit"] == "no" and props["KillMode"] == "control-group"
+            and props["SendSIGKILL"] == "yes" and props["FinalKillSignal"] == "9", "owner-policy")
+    return props
+
+
 def process(pid, unit, uid, gid, argv):
     root = Path("/proc") / str(pid)
     fields = (root / "stat").read_bytes().rsplit(b") ", 1)[1].split()
@@ -114,7 +126,8 @@ def consumed(run):
 
 def phase_line(end, run, case, worker_pid):
     path = Path("/run/appsurface-evidence-fixture") / run / "logs/n01.stderr"
-    while remaining(end):
+    while True:
+        remaining(end)
         with path.open("rb") as stream:
             raw = stream.readline(4098)
         require(len(raw) <= 4097, "owner-phase-size")
@@ -178,15 +191,9 @@ def observe(case, end, control, host, entry, pid, uid, gid):
         require(owner_pid > 1 and owner_pid == frame["owner_pid"] and owner_pid != pid, "owner-pid")
         fd = os.pidfd_open(owner_pid)
         try:
-            original = live_unit(end, owner, owner_pid, "ActiveEnterTimestampMonotonic", "RuntimeMaxUSec",
-                                 "TimeoutStopUSec", "ConditionTimestampMonotonic", "ConditionResult", "Restart",
-                                 "KillMode", "SendSIGKILL", "FinalKillSignal", "RemainAfterExit")
+            original = live_owner(end, owner, owner_pid)
             dependent = live_unit(end, worker, pid, "BindsTo", "After")
-            require(owner in dependent["BindsTo"].split() and owner in dependent["After"].split()
-                    and original["ConditionResult"] == "yes" and original["RuntimeMaxUSec"] in ("2min", str(RUNTIME_US))
-                    and original["TimeoutStopUSec"] in ("5s", str(STOP_RESERVE_US)) and original["Restart"] == "no"
-                    and original["RemainAfterExit"] == "no" and original["KillMode"] == "control-group"
-                    and original["SendSIGKILL"] == "yes" and original["FinalKillSignal"] == "9", "owner-policy")
+            require(owner in dependent["BindsTo"].split() and owner in dependent["After"].split(), "owner-policy")
             active = int(original["ActiveEnterTimestampMonotonic"])
             expires = active + RUNTIME_US
             guard = consumed(run)

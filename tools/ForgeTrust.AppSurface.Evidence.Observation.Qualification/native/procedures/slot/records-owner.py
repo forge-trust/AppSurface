@@ -95,7 +95,9 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
             phase="pending-start" if case == "N15" else "activated", pending_job=pending), "owner-phase")
         observed = _frame(members["logs/observer.stdout"], 4096)
         _terminal(observed, case, root, phase, run, worker)
-        # systemd-run reports either generic failure or the independently observed signal exit.
-        require(root_exit in (1, 128 + observed["status"]), "owner-launch-status")
+        # Only the signal-encoded launcher exits carry a signal to cross-check.
+        # The case-specific allowlist and independent terminal proof also apply to 1 and 255.
+        if root_exit in (137, 143):
+            require(root_exit == 128 + observed["status"], "owner-launch-status")
     except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, UnicodeError):
         raise ValueError("owner-invalid-record") from None

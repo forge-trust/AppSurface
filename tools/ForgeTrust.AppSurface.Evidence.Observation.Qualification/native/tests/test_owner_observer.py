@@ -2,16 +2,20 @@
 
 from contextlib import nullcontext
 import json
-from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import call, patch
 
 from . import load_script
-from .slot_test_support import ACCOUNT_IDS, GENERATION, OWNERS, digest, owner_members, slot_identity
+from .slot_test_support import ACCOUNT_IDS, GENERATION, OWNERS, owner_members, slot_identity
 
 
 class SimulatedShutdown:
     """Advance only when the observer waits. A property query never changes a unit's state."""
+
+    CLOCK_BOOTTIME = object()
+    WORK_DEADLINE = 500
 
     def __init__(self, worker_drain_us):
         self.now_us = 14_000_000
@@ -24,6 +28,16 @@ class SimulatedShutdown:
 
     def sleep(self, seconds):
         self.now_us += round(seconds * 1_000_000)
+        if self.now_us > self.WORK_DEADLINE * 1_000_000:
+            raise AssertionError("Observer kept polling past the simulated work deadline")
+
+    def clock_gettime(self, clock):
+        if clock is not self.CLOCK_BOOTTIME:
+            raise AssertionError("Unexpected work deadline clock")
+        return self.now_us / 1_000_000
+
+    def monotonic_ns(self):
+        return self.now_us * 1000
 
     def terminal(self, *, worker):
         """Return the process exit timestamp once the unit has finished draining."""
@@ -45,14 +59,18 @@ class OwnerObserverTests(TestCase):
         self.os.getuid.return_value = self.os.geteuid.return_value = 0
         self.os.pidfd_open.return_value = 55
         self.signal = self.enterContext(patch.object(self.observer, "signal", SIGSTOP=19, SIGKILL=9))
-        self.enterContext(patch.object(self.observer, "remaining", return_value=100))
         self.enterContext(patch.object(self.observer, "retain_units", return_value=nullcontext()))
         self.enterContext(patch.object(self.observer, "consumed", return_value=(1, 1234)))
         self.enterContext(patch.object(self.observer, "process",
                                        side_effect=lambda pid, *_: {124: 987123, 123: 987654}[pid]))
-        path = self.enterContext(patch.object(self.observer, "Path"))
-        proc = path.return_value.__truediv__.return_value
-        proc.__truediv__.return_value.read_bytes.return_value = b"124 (owner) T "
+        root = Path(self.enterContext(TemporaryDirectory()))
+        roots = {"/proc": root / "proc", "/run/appsurface-evidence-fixture": root / "fixture"}
+        self.enterContext(patch.object(self.observer, "Path", side_effect=roots.__getitem__))
+        stat = roots["/proc"] / "124/stat"
+        stat.parent.mkdir(parents=True)
+        stat.write_bytes(b"124 (owner) T ")
+        self.phase = roots["/run/appsurface-evidence-fixture"] / GENERATION / "logs/n01.stderr"
+        self.phase.parent.mkdir(parents=True)
         self.empty = self.enterContext(patch.object(self.observer, "check_empty"))
         self.enterContext(patch.object(self.observer, "command", side_effect=self.systemctl))
         self.owner_changes = {}
@@ -96,12 +114,20 @@ class OwnerObserverTests(TestCase):
         self.signal.pidfd_send_signal.side_effect = self.clock.intervene
         members = {"negative-descriptor.json": slot_identity()["descriptor_raw"]}
         owner_members(case, members, json.loads(members["negative-descriptor.json"]))
-        raw = members["logs/n01.stderr"]
-        with (patch.object(self.observer, "phase_line", return_value=(json.loads(raw), digest(raw))),
-              patch.object(self.observer, "time", SimpleNamespace(sleep=self.clock.sleep)),
-              patch.object(self.observer, "now_us", lambda: self.clock.now_us)):
-            observed = self.observer.observe(case, 500, self.control, "/host", "/entry", 123, *ACCOUNT_IDS[:2])
+        self.phase.write_bytes(members["logs/n01.stderr"])
+        with patch.object(self.observer, "time", self.clock):
+            observed = self.observer.observe(case, self.clock.WORK_DEADLINE, self.control, "/host", "/entry",
+                                             123, *ACCOUNT_IDS[:2])
         return observed, json.loads(members["logs/observer.stdout"])
+
+    def test_incomplete_phase_stops_at_the_original_work_deadline(self):
+        self.phase.write_bytes(b'{"schema":')
+        clock = SimulatedShutdown(worker_drain_us=0)
+        deadline = clock.clock_gettime(clock.CLOCK_BOOTTIME) + 0.01
+        with patch.object(self.observer, "time", clock), self.assertRaisesRegex(ValueError, "owner-work-deadline"):
+            self.observer.observe("N15", deadline, self.control, "/host", "/entry", 123, *ACCOUNT_IDS[:2])
+        self.assertGreaterEqual(clock.clock_gettime(clock.CLOCK_BOOTTIME), deadline)
+        self.signal.pidfd_send_signal.assert_not_called()
 
     def test_only_pending_start_retries_and_each_observation_matches_readback(self):
         for case in OWNERS:

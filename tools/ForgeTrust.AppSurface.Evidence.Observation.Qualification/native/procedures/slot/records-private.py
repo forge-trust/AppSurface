@@ -17,9 +17,9 @@ EXPECTED_RESULTS = {
     "N10": ("shutdown", "quarantined", (1,)),
     "N11": ("shutdown", "quarantined", (1,)),
     "N12": ("shutdown", "removed", (0,)),
-    "N13": ("owner", "quarantined", (1, 137)),
+    "N13": ("owner", "quarantined", (1, 137, 255)),
     "N14": ("owner", "quarantined", (1, 137, 143)),
-    "N15": ("owner", "quarantined", (1, 137)),
+    "N15": ("owner", "quarantined", (1, 137, 255)),
 }
 FIX = b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n"
 ROOT_ERROR = b"ASEVD410: The protected empty Observation execution or final cleanup could not be established." + FIX

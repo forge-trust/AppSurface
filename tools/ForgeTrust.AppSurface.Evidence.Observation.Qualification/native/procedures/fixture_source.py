@@ -6,6 +6,7 @@ import re
 
 
 # Only these compile-selected cases can substitute values into the private result writer.
+OWNER_CASES = ("N13", "N14", "N15")
 PRIVATE_CASES = {
     "N04": ("broker", "quarantined"),
     "N05": ("collision", "quarantined"),
@@ -16,9 +17,7 @@ PRIVATE_CASES = {
     "N10": ("shutdown", "quarantined"),
     "N11": ("shutdown", "quarantined"),
     "N12": ("shutdown", "removed"),
-    "N13": ("owner", "quarantined"),
-    "N14": ("owner", "quarantined"),
-    "N15": ("owner", "quarantined"),
+    **dict.fromkeys(OWNER_CASES, ("owner", "quarantined")),
 }
 SELECTORS = ("None", *PRIVATE_CASES)
 TEMPLATE = "procedures/slot/checkpoint-none.sh.in"
@@ -170,7 +169,10 @@ def _slot_fragments(case, read_pinned_source):
     if case == "N12":
         return result, _verify_success(read_pinned_source, descendant=True), terminal, (0,)
     if family == "owner":
-        return result, _verify_owner(case, read_pinned_source), terminal, (1, 137, 143) if case == "N14" else (1, 137)
+        # The hosted systemd-run can return 255 for a killed owner. Let the observer
+        # finish so readback can establish the actual signal and both terminal states.
+        exits = (1, 137, 143) if case == "N14" else (1, 137, 255)
+        return result, _verify_owner(case, read_pinned_source), terminal, exits
     return result, _verify_failure(case, family, disposition, read_pinned_source), terminal, (1,)
 
 
@@ -180,7 +182,7 @@ def _private_observer(case, read_pinned_source):
         source = read_pinned_source("procedures/slot/observe-broker.py")
         marker = b"N04_PEER"
         args = b'"$control" "$pid" "${us[0]}" "${gs[0]}"'
-    elif case in ("N13", "N14", "N15"):
+    elif case in OWNER_CASES:
         source = read_pinned_source("procedures/slot/observe-owner.py")
         marker = b"OWNER_CASE"
         args = case.encode("ascii") + b' "$end" "$control" "$host" "$managed" "$pid" "${us[0]}" "${gs[0]}"'
@@ -210,7 +212,7 @@ def materialize(case, read_pinned_source):
     template = _replace(template, b"@SLOT_SELECTOR@", case.encode("ascii"))
     template = _expand_fragments(template, FRAGMENTS_BEFORE_MANIFEST, read_pinned_source)
     template = _replace(template, b"@PRIVATE_OBSERVER@\n", _private_observer(case, read_pinned_source))
-    runtime = b"120" if case in ("N13", "N14", "N15") else b"240"
+    runtime = b"120" if case in OWNER_CASES else b"240"
     template = _replace(template, b"@OWNER_RUNTIME@", runtime)
     mismatch = b" && ".join(b"n01 != %d" % status for status in exits)
     template = _replace(template, b"@SLOT_EXIT_MISMATCH@", mismatch)

@@ -277,6 +277,18 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
         return new(completion.Task);
     }
 
+#if EVIDENCE_PRIVATE_N10 || EVIDENCE_PRIVATE_N15
+    // A private start hold still owns the original bus connection. The caller disposes
+    // this temporary identity without publishing it as the started worker.
+    private async Task<LinuxProcessIdentity> CapturePendingLeaderAsync(CancellationToken token)
+    {
+        var running = await WaitForRunningMainAsync(_recipe!, ct => _backend!.ReadUnitAsync(Unit, ct),
+            RequireOutputNotFailed, token).ConfigureAwait(false);
+        return LinuxProcessIdentity.CaptureWorker(running.MainPid, _accountData.WorkerUid,
+            _accountData.WorkerGid, Unit, token);
+    }
+#endif
+
     private async Task StartCoreAsync(CancellationToken token)
     {
         try

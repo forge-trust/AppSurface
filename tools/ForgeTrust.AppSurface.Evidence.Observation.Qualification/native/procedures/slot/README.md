@@ -166,5 +166,8 @@ It holds references to both units until it can check their terminal state.
 
 [Readback](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/records-owner.py)
 matches the phase, live worker, source and build identities, terminal cause and timing.
+For N13 and N15, the hosted `systemd-run` launcher can return `255` when the owner is killed.
+The fixture retains that status and waits for the observer. Only an independent record of
+SIGKILL and both empty groups can establish shutdown. N15 also requires the skipped retry.
 All three cases require quarantined accounts and no published evidence. They produce no coverage
 replay and grant no admission. See the [worker acceptance matrix](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#protected-owner-lifecycle).

@@ -21,7 +21,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
     public async Task MatcherAcceptsTheExactFrameAcrossReadBoundaries()
     {
         var expected = LinuxAllocationCancellation.PhaseFrame("N08");
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         Assert.Equal(11, await matcher.ObserveReadAsync(ValueTask.FromResult(11), expected));
 
         Assert.False(matcher.Completion.IsCompleted);
@@ -37,7 +37,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
     public async Task MatcherRejectsMalformedFirstFrameAndIgnoresLaterBytes()
     {
         var expected = LinuxAllocationCancellation.PhaseFrame("N09");
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         var malformed = expected.ToArray();
         malformed[10] ^= 1;
         await matcher.ObserveReadAsync(ValueTask.FromResult(malformed.Length), malformed);
@@ -53,7 +53,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
     public async Task MatcherRejectsEofBeforeTheCompleteFrame(int prefixLength)
     {
         var expected = LinuxAllocationCancellation.PhaseFrame("N08");
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         await matcher.ObserveReadAsync(ValueTask.FromResult(prefixLength), expected);
         Assert.Equal(0, await matcher.ObserveReadAsync(ValueTask.FromResult(0), expected));
 
@@ -64,7 +64,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
     public async Task MatcherRequiresTheFrameLfBeforeReportingSuccess()
     {
         var expected = LinuxAllocationCancellation.PhaseFrame("N09");
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         await matcher.ObserveReadAsync(ValueTask.FromResult(expected.Length - 1), expected);
 
         Assert.False(matcher.Completion.IsCompleted);
@@ -77,7 +77,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
     public async Task ReadFailureIsPreservedAndRejectsAnIncompleteFrame()
     {
         var expected = LinuxAllocationCancellation.PhaseFrame("N08");
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         var failure = new IOException("Read failed.");
 
         var error = await Assert.ThrowsAsync<IOException>(() =>
@@ -91,7 +91,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
     public async Task CancelledReadRejectsAnIncompleteFrameWithoutSynthesizingEof()
     {
         var expected = LinuxAllocationCancellation.PhaseFrame("N09");
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         var token = new CancellationToken(canceled: true);
 
         var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -103,7 +103,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
 
     [Fact]
     public void MatcherRequiresANonemptyFrame() =>
-        Assert.Throws<ArgumentException>(() => new LinuxCancellationPhaseMatcher([]));
+        Assert.Throws<ArgumentException>(() => new LinuxWorkerPhaseMatcher([]));
 
     [Fact]
     public void PhaseFrameRejectsUnknownCases()
@@ -112,7 +112,7 @@ public sealed class LinuxAllocationCancellationPhaseTests
         Assert.Throws<ArgumentNullException>(() => LinuxAllocationCancellation.PhaseFrame(null!));
     }
 
-    private static async Task AssertSettledAsync(LinuxCancellationPhaseMatcher matcher, bool matched)
+    private static async Task AssertSettledAsync(LinuxWorkerPhaseMatcher matcher, bool matched)
     {
         Assert.True(matcher.Completion.IsCompletedSuccessfully);
         Assert.Equal(matched, await matcher.Completion);

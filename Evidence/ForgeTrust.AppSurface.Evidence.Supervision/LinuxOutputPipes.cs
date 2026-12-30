@@ -74,7 +74,7 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     internal Task<bool> ObserveWorkerPhase(ReadOnlySpan<byte> expected)
     {
         var reader = _stderrReader ?? throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidPipe);
-        var matcher = new LinuxCancellationPhaseMatcher(expected);
+        var matcher = new LinuxWorkerPhaseMatcher(expected);
         reader.ObserveWorkerPhase(matcher);
         return matcher.Completion;
     }
@@ -188,10 +188,10 @@ internal sealed partial class LinuxOutputPipes : IAsyncDisposable
     private sealed class PipeReader(SafeFileHandle handle) : FileStream(handle, FileAccess.Read, bufferSize: 1)
     {
 #if OBSERVE_WORKER_PHASE
-        private LinuxCancellationPhaseMatcher? _workerPhase;
+        private LinuxWorkerPhaseMatcher? _workerPhase;
 
         /// <summary>Registers the one worker-only phase check before the first read.</summary>
-        internal void ObserveWorkerPhase(LinuxCancellationPhaseMatcher matcher)
+        internal void ObserveWorkerPhase(LinuxWorkerPhaseMatcher matcher)
         {
             if (_workerPhase is not null) throw new SupervisionOutputPipeException(SupervisionOutputPipeFailure.InvalidSequence);
             _workerPhase = matcher;

@@ -71,17 +71,17 @@
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/checkpoint-fixtures.json",
-      "ported_sha256": "faa1928525c0a8281efb7ff2d7f73c76e566919ea67b1ca418452f86e283711a",
-      "sha256": "faa1928525c0a8281efb7ff2d7f73c76e566919ea67b1ca418452f86e283711a"
+      "ported_sha256": "465e7c4379642747d18c9bcf2a65caba58ac00d8e57889f85aa43967662c179a",
+      "sha256": "465e7c4379642747d18c9bcf2a65caba58ac00d8e57889f85aa43967662c179a"
     },
     {
-      "bytes": 11901,
+      "bytes": 12065,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/fixture_source.py",
-      "ported_sha256": "247224110d80721a124924b6b056ba25e2357899ba380b449e68c0c30166904d",
-      "sha256": "247224110d80721a124924b6b056ba25e2357899ba380b449e68c0c30166904d"
+      "ported_sha256": "e736a384ffd04ba9e662bcf3f9a7ef08eb95b57968cf9c403e59b2663226db80",
+      "sha256": "e736a384ffd04ba9e662bcf3f9a7ef08eb95b57968cf9c403e59b2663226db80"
     },
     {
       "bytes": 2068,
@@ -588,13 +588,13 @@
       "sha256": "37f5a3f579c3f2e73fe758a86cb09bca2d10778dd478fe4dc7a598aed9f01768"
     },
     {
-      "bytes": 5363,
+      "bytes": 5373,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/records-private.py",
-      "ported_sha256": "67f67f52d54472cb2343d1e97746ec23a32dd1426c81e5dcc2f88074a72343fa",
-      "sha256": "67f67f52d54472cb2343d1e97746ec23a32dd1426c81e5dcc2f88074a72343fa"
+      "ported_sha256": "16c6d4f0418bc5b34bdea941edfe265d093a3c98f884b8f14dc6acc9dcd5ba60",
+      "sha256": "16c6d4f0418bc5b34bdea941edfe265d093a3c98f884b8f14dc6acc9dcd5ba60"
     },
     {
       "bytes": 6856,
@@ -642,49 +642,49 @@
       "sha256": "b7f61796f0222e90b55d046ad5734e7f51a31e466a7b6f82fa2dca22e116669e"
     },
     {
-      "bytes": 12103,
+      "bytes": 12228,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/observe-owner.py",
-      "ported_sha256": "c854b1d2fb4fadfbe859fa363af5311d03afb1456f94d9fa9184c864968e532e",
-      "sha256": "c854b1d2fb4fadfbe859fa363af5311d03afb1456f94d9fa9184c864968e532e"
+      "ported_sha256": "8dd5dab7e22b11b698a067eb6a73ba89d17e104e0f567c25b5bc19cefba9e711",
+      "sha256": "8dd5dab7e22b11b698a067eb6a73ba89d17e104e0f567c25b5bc19cefba9e711"
     },
     {
-      "bytes": 5681,
+      "bytes": 5794,
       "historical_path": null,
       "native_execution": false,
       "port_status": "current-source-adapter-parser-custody-or-provenance-data",
       "ported_path": "procedures/slot/records-owner.py",
-      "ported_sha256": "09db70b4d379c804823dfaf4c4f195b6735e5aa056b8a088554d6be9335231b3",
-      "sha256": "09db70b4d379c804823dfaf4c4f195b6735e5aa056b8a088554d6be9335231b3"
+      "ported_sha256": "b91b678aa3be34c286cc4759f43ae42dae4007576439e8bdbcfb5586b9513a23",
+      "sha256": "b91b678aa3be34c286cc4759f43ae42dae4007576439e8bdbcfb5586b9513a23"
     },
     {
-      "bytes": 114251,
+      "bytes": 114390,
       "historical_path": null,
       "materialized_path": "procedures/slot/checkpoint-n13.sh",
-      "materialized_sha256": "52e4a24409e4639c2af10c38fe840a5eeacbe24e3f7e5e5fe7f9d3a2fa9634dc",
+      "materialized_sha256": "b775103f1be851f3816da10f6e113b2705361c264019f5b641c099c55dfa8c4d",
       "port_status": "current-source-byte-exact-materialized-checkpoint",
       "ported_path": null,
-      "sha256": "52e4a24409e4639c2af10c38fe840a5eeacbe24e3f7e5e5fe7f9d3a2fa9634dc"
+      "sha256": "b775103f1be851f3816da10f6e113b2705361c264019f5b641c099c55dfa8c4d"
     },
     {
-      "bytes": 114265,
+      "bytes": 114390,
       "historical_path": null,
       "materialized_path": "procedures/slot/checkpoint-n14.sh",
-      "materialized_sha256": "b9b58c4189034c98503ae7d27cdae65914e2948b559bb91af73e48116d7702a2",
+      "materialized_sha256": "b71bfc7c048a3ada32cdfa72d9a507d6c58c920df6bd797e2c023545113fa978",
       "port_status": "current-source-byte-exact-materialized-checkpoint",
       "ported_path": null,
-      "sha256": "b9b58c4189034c98503ae7d27cdae65914e2948b559bb91af73e48116d7702a2"
+      "sha256": "b71bfc7c048a3ada32cdfa72d9a507d6c58c920df6bd797e2c023545113fa978"
     },
     {
-      "bytes": 113839,
+      "bytes": 113978,
       "historical_path": null,
       "materialized_path": "procedures/slot/checkpoint-n15.sh",
-      "materialized_sha256": "8e7a452a6d43fc1539540c4b0e9e91bcf6f8ce51629e6ff7cfab79fe2bd00e75",
+      "materialized_sha256": "9f37bfac1671a99bb7d0479fb39827ec03ca05358f6f1c3483083e3739c30983",
       "port_status": "current-source-byte-exact-materialized-checkpoint",
       "ported_path": null,
-      "sha256": "8e7a452a6d43fc1539540c4b0e9e91bcf6f8ce51629e6ff7cfab79fe2bd00e75"
+      "sha256": "9f37bfac1671a99bb7d0479fb39827ec03ca05358f6f1c3483083e3739c30983"
     }
   ],
   "historical_harness": "0c34f22388d4d35db94765d211213054a42f91e0",
