@@ -209,7 +209,7 @@ public static partial class KeycloakSecurity
 
     /// <summary>
     /// Resolve a local image for a captured runtime. Only the live plan can supply
-    /// the verified ARM64 Corretto prefix. The caller must still inspect the resolved image.
+    /// the verified Corretto prefix for the captured platform. The caller must still inspect the resolved image.
     /// </summary>
     public static Task<KeycloakInspectionImage> ResolveLocalImageAsync(CapturedKeycloakPlan plan,
         string hostImageReference, CancellationToken cancellationToken = default) =>

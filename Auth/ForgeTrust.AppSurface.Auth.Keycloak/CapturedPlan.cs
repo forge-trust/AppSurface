@@ -17,7 +17,7 @@ public sealed class CapturedKeycloakPlan : IDisposable
     /// <summary>Private signed Alpine inventory for independent inspection of the sealed APKs.</summary>
     internal RuntimePackageResolution? Resolution { get; init; }
 
-    /// <summary>Original ARM64 Corretto layer and module evidence from verified private inputs only.</summary>
+    /// <summary>Original Corretto platform, layer and module evidence from verified private inputs only.</summary>
     internal CorrettoBase? Corretto { get; init; }
 
     internal CapturedKeycloakPlan(SnapshotHandle snapshot, KeycloakSecurityRecipe recipe, KeycloakMaterialTrustPolicy policy)

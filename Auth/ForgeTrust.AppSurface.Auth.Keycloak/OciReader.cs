@@ -52,14 +52,14 @@ internal sealed class OciReader
     {
         var profile = seed.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
         var runtime = profile.RuntimeOciIdentities.Single();
-        if (KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(seed)) != update.SeedRecipeSha256)
+        if (runtime.Platform != update.Platform || seed.SourceImage.Platform != update.Platform
+            || KeycloakSecurity.Hash(KeycloakCanonicalJson.Write(seed)) != update.SeedRecipeSha256)
             throw new InvalidDataException("Runtime does not belong to the reviewed seed.");
         OciLayout.VerifyUpstreamIndex(KeycloakSecurity.Material(directory, runtime.IndexMaterialId!),
             runtime.Digest, runtime.PlatformManifestDigest!, runtime.Platform!);
         var measure = seed is { Mode: KeycloakRecipeMode.Security, KeycloakVersion: RuntimeUpdatePolicy.KeycloakVersion }
             && profile is { TemplateName: RuntimeUpdatePolicy.Template, Version: "1" }
-            && update.Platform == "linux/arm64"
-            && runtime is { Platform: "linux/arm64", Reference: "docker.io/library/amazoncorretto" };
+            && runtime is { Platform: "linux/arm64" or "linux/amd64", Reference: "docker.io/library/amazoncorretto" };
         return new OciReader().Read(KeycloakSecurity.Material(directory, runtime.ArchiveMaterialId!),
             new(null, runtime.PlatformManifestDigest!, runtime.Platform!, runtime.ConfigDigest!, runtime.DiffIds,
                 PayloadPaths: payloads), token, null, measure ? new CorrettoModuleCheck(null) : null);
@@ -270,7 +270,7 @@ internal sealed class OciReader
                 throw new InvalidDataException("Expanded layer diffID mismatch.");
         }
 
-        var measured = modules?.Finish(layers, diffIds, env.GetValueOrDefault("JAVA_HOME"), merged);
+        var measured = modules?.Finish(platform, layers, diffIds, env.GetValueOrDefault("JAVA_HOME"), merged);
         ValidateExpectedFiles(merged, expected.SelectedFiles);
         selectedState?.Publish(merged);
         var status = merged.Values.Where(x => x.Path is "var/lib/dpkg/status" or "var/lib/dpkg/status.d" && x.TargetedPayload is not null).Select(x => x.Path).ToImmutableArray();
