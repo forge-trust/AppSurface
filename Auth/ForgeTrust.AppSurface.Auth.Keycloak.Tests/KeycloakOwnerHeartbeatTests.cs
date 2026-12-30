@@ -28,11 +28,11 @@ public sealed class KeycloakOwnerHeartbeatTests
 
         await using var heartbeat = await accepting;
         await heartbeat.AcknowledgeAsync(CancellationToken.None);
-        Assert.Equal((byte)'R', await ReadAcknowledgementAsync(stream));
+        await AssertAcknowledgementAsync(stream);
 
         var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
         await stream.WriteAsync(frame);
-        Assert.Equal((byte)'R', await ReadAcknowledgementAsync(stream));
+        await AssertAcknowledgementAsync(stream);
         client.Dispose();
         await monitoring.WaitAsync(TimeSpan.FromSeconds(1));
     }
@@ -47,7 +47,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         {
             var stream = client.GetStream();
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(stream));
+            await AssertAcknowledgementAsync(stream);
 
             var firstPrefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var secondPrefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -56,7 +56,10 @@ public sealed class KeycloakOwnerHeartbeatTests
                 if (consumed >= 8) secondPrefixRead.TrySetResult();
                 else if (consumed >= 3) firstPrefixRead.TrySetResult();
             });
-            var acknowledgement = ReadAcknowledgementAsync(stream);
+
+            // Watch for early replies, but start the response timeout only after the final write.
+            var reply = new byte[1];
+            var acknowledgement = stream.ReadAsync(reply.AsMemory()).AsTask();
             var frame = Frame(owner);
             await stream.WriteAsync(frame.AsMemory(0, 3));
             await firstPrefixRead.Task.WaitAsync(TimeSpan.FromSeconds(1));
@@ -68,11 +71,12 @@ public sealed class KeycloakOwnerHeartbeatTests
             Assert.False(acknowledgement.IsCompleted, "A heartbeat prefix must not receive an acknowledgement.");
 
             await stream.WriteAsync(frame.AsMemory(8));
-            Assert.Equal((byte)'R', await acknowledgement.WaitAsync(TimeSpan.FromSeconds(1)));
+            Assert.Equal(1, await acknowledgement.WaitAsync(TimeSpan.FromSeconds(1)));
+            Assert.Equal((byte)'R', reply[0]);
 
             client.Client.Shutdown(SocketShutdown.Send);
             await monitoring.WaitAsync(TimeSpan.FromSeconds(1));
-            Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+            await AssertEndOfStreamAsync(stream, TimeSpan.FromSeconds(1));
         }
     }
 
@@ -102,7 +106,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         await stream.WriteAsync(Frame(Guid.NewGuid().ToString("N")));
 
         await Assert.ThrowsAsync<InvalidDataException>(() => accepting);
-        Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+        await AssertEndOfStreamAsync(stream, TimeSpan.FromSeconds(1));
 
         using var replacement = new TcpListener(IPAddress.Any, port);
         replacement.Start();
@@ -184,12 +188,12 @@ public sealed class KeycloakOwnerHeartbeatTests
         using (client)
         {
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            await AssertAcknowledgementAsync(client.GetStream());
             var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
             await client.GetStream().WriteAsync(Frame(Guid.NewGuid().ToString("N")));
 
             await monitoring.WaitAsync(TimeSpan.FromSeconds(1));
-            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+            await AssertEndOfStreamAsync(client.GetStream(), TimeSpan.FromSeconds(1));
         }
     }
 
@@ -329,7 +333,7 @@ public sealed class KeycloakOwnerHeartbeatTests
             }, clock);
 
         await Assert.ThrowsAsync<TimeoutException>(() => accepting);
-        Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+        await AssertEndOfStreamAsync(client.GetStream(), TimeSpan.FromSeconds(1));
     }
 
     [Fact]
@@ -344,7 +348,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         {
             var stream = client.GetStream();
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(stream));
+            await AssertAcknowledgementAsync(stream);
 
             const int prefixLength = 4;
             var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None, consumed =>
@@ -356,7 +360,7 @@ public sealed class KeycloakOwnerHeartbeatTests
 
             await monitoring.WaitAsync(TestTimeout);
             Assert.Equal(timeout.Ticks, clock.GetTimestamp());
-            Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TestTimeout));
+            await AssertEndOfStreamAsync(stream, TestTimeout);
         }
     }
 
@@ -402,7 +406,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         using (client)
         {
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            await AssertAcknowledgementAsync(client.GetStream());
             var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
             client.Dispose();
 
@@ -418,7 +422,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         using (client)
         {
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            await AssertAcknowledgementAsync(client.GetStream());
             var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
 
             // Close the socket before TcpClient can shut down its stream gracefully.
@@ -439,7 +443,7 @@ public sealed class KeycloakOwnerHeartbeatTests
         using (client)
         {
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            await AssertAcknowledgementAsync(client.GetStream());
             using var cancellation = new CancellationTokenSource();
             var prefixRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var monitoring = heartbeat.WaitForLossAsync(cancellation.Token,
@@ -449,7 +453,7 @@ public sealed class KeycloakOwnerHeartbeatTests
             cancellation.Cancel();
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => monitoring);
-            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+            await AssertEndOfStreamAsync(client.GetStream(), TimeSpan.FromSeconds(1));
         }
     }
 
@@ -472,7 +476,7 @@ public sealed class KeycloakOwnerHeartbeatTests
 
             await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => acknowledgement);
-            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+            await AssertEndOfStreamAsync(client.GetStream(), TimeSpan.FromSeconds(1));
             await Assert.ThrowsAsync<InvalidOperationException>(() => heartbeat.WaitForLossAsync(CancellationToken.None));
         }
     }
@@ -487,7 +491,7 @@ public sealed class KeycloakOwnerHeartbeatTests
             var cancellation = new CancellationToken(canceled: true);
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => heartbeat.AcknowledgeAsync(cancellation));
-            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(1)));
+            await AssertEndOfStreamAsync(client.GetStream(), TimeSpan.FromSeconds(1));
             await Assert.ThrowsAsync<InvalidOperationException>(() => heartbeat.WaitForLossAsync(CancellationToken.None));
         }
     }
@@ -543,7 +547,7 @@ public sealed class KeycloakOwnerHeartbeatTests
                 Assert.Same(injected, failure);
             }
 
-            Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(TestTimeout));
+            await AssertEndOfStreamAsync(client.GetStream(), TestTimeout);
         }
     }
 
@@ -560,7 +564,7 @@ public sealed class KeycloakOwnerHeartbeatTests
                 () => secondClient.ConnectAsync(IPAddress.Loopback, port));
 
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            await AssertAcknowledgementAsync(client.GetStream());
             client.Dispose();
             await heartbeat.WaitForLossAsync(CancellationToken.None);
         }
@@ -576,7 +580,7 @@ public sealed class KeycloakOwnerHeartbeatTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => heartbeat.WaitForLossAsync(CancellationToken.None));
 
             await heartbeat.AcknowledgeAsync(CancellationToken.None);
-            Assert.Equal((byte)'R', await ReadAcknowledgementAsync(client.GetStream()));
+            await AssertAcknowledgementAsync(client.GetStream());
             await Assert.ThrowsAsync<InvalidOperationException>(() => heartbeat.AcknowledgeAsync(CancellationToken.None));
 
             var monitoring = heartbeat.WaitForLossAsync(CancellationToken.None);
@@ -610,13 +614,19 @@ public sealed class KeycloakOwnerHeartbeatTests
 
     private static byte[] Frame(string owner) => Encoding.ASCII.GetBytes(owner + "\n");
 
-    private static async Task<byte> ReadAcknowledgementAsync(NetworkStream stream)
+    private static async Task AssertAcknowledgementAsync(NetworkStream stream)
     {
         var acknowledgement = new byte[1];
         var readTask = stream.ReadAsync(acknowledgement.AsMemory()).AsTask();
         var count = await readTask.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.Equal(1, count);
-        return acknowledgement[0];
+        Assert.Equal((byte)'R', acknowledgement[0]);
+    }
+
+    private static async Task AssertEndOfStreamAsync(NetworkStream stream, TimeSpan timeout)
+    {
+        var count = await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(timeout);
+        Assert.Equal(0, count);
     }
 
     private static TcpListener StartLoopbackListener(out int port)
