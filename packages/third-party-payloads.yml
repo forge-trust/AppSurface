@@ -26,7 +26,7 @@ notices:
   - id: cli-reportgenerator-tool-payload
     package_id: ForgeTrust.AppSurface.Cli
     component: ReportGenerator
-    version: 5.6.4
+    version: 5.6.5
     license: Apache-2.0
     source_url: https://github.com/danielpalme/ReportGenerator
     payload_patterns:
@@ -35,17 +35,17 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - ReportGenerator
-      - 5.6.4
+      - 5.6.5
       - Apache-2.0
     source_paths:
       - Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj
       - Directory.Packages.props
     version_source_path: Directory.Packages.props
-    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.6.4" />
+    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.6.5" />
   - id: evidence-coverage-reportgenerator-runtime
     package_id: ForgeTrust.AppSurface.Evidence.Coverage
     component: ReportGenerator
-    version: 5.6.4
+    version: 5.6.5
     license: Apache-2.0
     source_url: https://github.com/danielpalme/ReportGenerator
     payload_patterns:
@@ -54,14 +54,14 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - ReportGenerator
-      - 5.6.4
+      - 5.6.5
       - Apache-2.0
     source_paths:
       - Evidence/ForgeTrust.AppSurface.Evidence.Coverage/ForgeTrust.AppSurface.Evidence.Coverage.csproj
       - Evidence/ForgeTrust.AppSurface.Evidence.Coverage/reportgenerator-runtime-manifest.json
       - Directory.Packages.props
     version_source_path: Directory.Packages.props
-    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.6.4" />
+    version_source_contains: <PackageVersion Include="ReportGenerator" Version="5.6.5" />
   - id: docs-minisearch-embedded-runtime
     package_id: ForgeTrust.AppSurface.Docs
     component: MiniSearch
@@ -86,7 +86,7 @@ notices:
   - id: tailwind-build-task-clwrap
     package_id: ForgeTrust.AppSurface.Web.Tailwind
     component: CliWrap
-    version: 3.12.0
+    version: 3.12.1
     license: MIT
     source_url: https://github.com/Tyrrrz/CliWrap
     payload_patterns:
@@ -95,14 +95,14 @@ notices:
       - THIRD-PARTY-NOTICES.md
     markers:
       - CliWrap
-      - 3.12.0
+      - 3.12.1
       - MIT
     source_paths:
       - Web/ForgeTrust.AppSurface.Web.Tailwind/ForgeTrust.AppSurface.Web.Tailwind.csproj
       - Web/ForgeTrust.AppSurface.Web.Tailwind/THIRD-PARTY-NOTICES.md
       - Directory.Packages.props
     version_source_path: Directory.Packages.props
-    version_source_contains: <PackageVersion Include="CliWrap" Version="3.12.0" />
+    version_source_contains: <PackageVersion Include="CliWrap" Version="3.12.1" />
   - id: tailwind-linux-arm64-native-runtime
     package_id: ForgeTrust.AppSurface.Web.Tailwind.Runtime.linux-arm64
     component: Tailwind CSS standalone CLI

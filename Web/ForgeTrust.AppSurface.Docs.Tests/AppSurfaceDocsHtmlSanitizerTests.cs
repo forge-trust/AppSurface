@@ -20,6 +20,19 @@ public class AppSurfaceDocsHtmlSanitizerTests
     }
 
     [Fact]
+    public void Sanitize_ShouldStripEmbeddedAndInlineStylesButKeepClassNames()
+    {
+        var sanitizer = new AppSurfaceDocsHtmlSanitizer();
+        const string html = """
+            <section><style>.note { color: red }</style><p class="note" style="color: blue">Heading</p></section>
+            """;
+
+        var sanitized = sanitizer.Sanitize(html);
+
+        Assert.Equal("""<section><p class="note">Heading</p></section>""", sanitized);
+    }
+
+    [Fact]
     public void Sanitize_ShouldPreserveCodeHighlighterClassOnlyMarkup()
     {
         var sanitizer = new AppSurfaceDocsHtmlSanitizer();

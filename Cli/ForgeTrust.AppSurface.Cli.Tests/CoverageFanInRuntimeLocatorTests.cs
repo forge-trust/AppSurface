@@ -17,7 +17,7 @@ public sealed class CoverageFanInRuntimeLocatorTests
         var locator = new StrictReportGeneratorRuntimeLocator();
         var payload = locator.ResolveRuntime(AppContext.BaseDirectory);
 
-        Assert.Equal("5.6.4", payload.Version);
+        Assert.Equal("5.6.5", payload.Version);
         Assert.Equal("net10.0", payload.TargetFramework);
         Assert.Equal(GetRuntimeDirectory(AppContext.BaseDirectory), payload.RootDirectory);
         Assert.True(File.Exists(payload.EntryPointPath));
@@ -220,7 +220,7 @@ public sealed class CoverageFanInRuntimeLocatorTests
     }
 
     private static string GetRuntimeDirectory(string assemblyDirectory)
-        => TestPathUtils.PathUnder(assemblyDirectory, "appsurface-coverage-runtime", "reportgenerator", "5.6.4", "net10.0");
+        => TestPathUtils.PathUnder(assemblyDirectory, "appsurface-coverage-runtime", "reportgenerator", "5.6.5", "net10.0");
 
     private sealed class TemporaryDirectory(string path) : IDisposable
     {

@@ -113,7 +113,7 @@
       "forgetrust.appsurface.packageindex": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "ForgeTrust.AppSurface.ReleaseContracts": "[0.1.0, )",
           "System.IO.Hashing": "[10.0.16, )",
           "YamlDotNet": "[18.1.2, )"
@@ -130,9 +130,9 @@
       },
       "CliWrap": {
         "type": "CentralTransitive",
-        "requested": "[3.12.0, )",
-        "resolved": "3.12.0",
-        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
+        "requested": "[3.12.1, )",
+        "resolved": "3.12.1",
+        "contentHash": "hUtOhrMFX0glcTicUsW4q/J4gK3RnvMItSgKyCTOu+zdcZ6OV4qHbqSO9reetHFtX3yCI9AuvRp328BHaIC+PQ=="
       },
       "Markdig": {
         "type": "CentralTransitive",

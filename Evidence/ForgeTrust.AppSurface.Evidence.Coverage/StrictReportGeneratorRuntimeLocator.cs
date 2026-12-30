@@ -14,7 +14,7 @@ namespace ForgeTrust.AppSurface.Evidence.Coverage;
 /// </remarks>
 internal sealed class StrictReportGeneratorRuntimeLocator : IReportGeneratorPackageLocator
 {
-    internal const string Version = "5.6.4";
+    internal const string Version = "5.6.5";
     internal const string TargetFramework = "net10.0";
     internal const string RelativeRuntimeDirectory = $"appsurface-coverage-runtime/reportgenerator/{Version}/{TargetFramework}";
     private const string ManifestResourceName = "ForgeTrust.AppSurface.Evidence.Coverage.reportgenerator-runtime-manifest.json";

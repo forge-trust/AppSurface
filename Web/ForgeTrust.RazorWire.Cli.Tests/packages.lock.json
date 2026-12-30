@@ -4,9 +4,9 @@
     "net10.0": {
       "CliWrap": {
         "type": "Direct",
-        "requested": "[3.12.0, )",
-        "resolved": "3.12.0",
-        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
+        "requested": "[3.12.1, )",
+        "resolved": "3.12.1",
+        "contentHash": "hUtOhrMFX0glcTicUsW4q/J4gK3RnvMItSgKyCTOu+zdcZ6OV4qHbqSO9reetHFtX3yCI9AuvRp328BHaIC+PQ=="
       },
       "coverlet.collector": {
         "type": "Direct",
@@ -386,7 +386,7 @@
       "forgetrust.appsurface.core": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "Microsoft.Extensions.Hosting": "[10.0.16, )",
           "Microsoft.Extensions.Logging.Console": "[10.0.16, )"
         }
@@ -429,7 +429,7 @@
         "dependencies": {
           "AngleSharp": "[1.11.4, 1.11.4]",
           "CliFx": "[3.0.1, )",
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth": "[0.1.0, )",
           "ForgeTrust.AppSurface.Console": "[0.1.0, )",
           "ForgeTrust.AppSurface.Web": "[0.1.0, )",
