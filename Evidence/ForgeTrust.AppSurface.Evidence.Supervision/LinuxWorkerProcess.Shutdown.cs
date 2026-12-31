@@ -1,5 +1,5 @@
 #if EVIDENCE_PRIVATE_SHUTDOWN
-#if EVIDENCE_PRIVATE_SLOT || (EVIDENCE_PRIVATE_N10 && EVIDENCE_PRIVATE_N11) || (EVIDENCE_PRIVATE_N10 && EVIDENCE_PRIVATE_N12) || (EVIDENCE_PRIVATE_N11 && EVIDENCE_PRIVATE_N12)
+#if EVIDENCE_PRIVATE_SLOT || (EVIDENCE_PRIVATE_N10 && (EVIDENCE_PRIVATE_N11 || EVIDENCE_PRIVATE_N12 || EVIDENCE_PRIVATE_N16)) || (EVIDENCE_PRIVATE_N11 && (EVIDENCE_PRIVATE_N12 || EVIDENCE_PRIVATE_N16)) || (EVIDENCE_PRIVATE_N12 && EVIDENCE_PRIVATE_N16)
 #error A private shutdown image must select exactly one case.
 #endif
 using System.Text.Json;
@@ -166,6 +166,11 @@ internal sealed partial class LinuxWorkerProcess
         var sample = RequireStalledCallback(server, failed, unit, stderr, _worker.SampledFacts, digest);
 #elif EVIDENCE_PRIVATE_N12
         var sample = RequireSurvivingChild(failed, stderr, _worker.SampledFacts, digest);
+#elif EVIDENCE_PRIVATE_N16
+        RequireSuccessfulCompletion();
+        if (failed || !stderr.IsEmpty || unit.ExecMainCode != 1 || unit.ExecMainStatus != 0)
+            throw LinuxSystemdBackend.InvalidControl();
+        var sample = new ShutdownObservation("N16", _worker.SampledFacts, digest, server.CaptureAcceptedWork(token));
 #else
 #error Missing shutdown selector.
 #endif
