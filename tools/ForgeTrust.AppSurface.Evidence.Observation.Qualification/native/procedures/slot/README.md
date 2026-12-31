@@ -1,7 +1,7 @@
 # Protected slot and peer fixtures
 
 The dispatcher runs the ordinary N01–N03 procedure with `None`. Each private build
-runs one broker replacement, collision, allocation lifecycle, or shutdown case with the same entry and peer prerequisites. The bridge returns
+runs one broker replacement, collision, allocation, shutdown or owner lifecycle case with the same entry and peer prerequisites. The bridge returns
 only the selected rows after execution and retained-byte verification. It keeps the
 original Linux root and platform checks, source and build receipts, owned process joins, worker/peer protocol, original deadline,
 and post-run physical rechecks intact.
@@ -145,3 +145,29 @@ A generic failure, an incomplete observation or a result from another build fail
 
 Use the [worker acceptance matrix](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#worker-acceptance-matrix)
 to pair these observations with portable regressions. Only the N01–N03 baseline contributes coverage.
+
+## Protected owner lifecycle
+
+A supervisor cannot record its own shutdown. The [private builds](../../../ObservationQualification.props)
+emit a single [owner phase record](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxWorkerProcess.Owner.cs).
+The existing [Linux observer](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/observe-owner.py)
+checks that record against both live processes, their start times, systemd units and the consumed guard.
+It holds references to both units until it can check their terminal state.
+
+- **N13** waits for authenticated READY and an activated, empty output slot. The observer terminates
+  the owner and verifies that the original dependent worker stops and both process groups empty.
+- **N14** suspends the owner at the same point. The observer checks that the owner is still suspended
+  and the worker is still present in the last second of the original 120-second runtime. Systemd must
+  report a timeout. Both groups must empty within the five-second stop reserve.
+- **N15** holds the actual systemd start reply while the supervisor still has a pending start.
+  The observer terminates the owner before descriptor publication or slot allocation. After both
+  units stop, it requests the same owner unit once. Systemd must evaluate the missing armed marker
+  again and skip the start. Neither unit may execute again. The observer never rearms the guard.
+
+[Readback](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/records-owner.py)
+matches the phase, live worker, source and build identities, terminal cause and timing.
+For N13 and N15, the hosted `systemd-run` launcher can return `255` when the owner is killed.
+The fixture retains that status and waits for the observer. Only an independent record of
+SIGKILL and both empty groups can establish shutdown. N15 also requires the skipped retry.
+All three cases require quarantined accounts and no published evidence. They produce no coverage
+replay and grant no admission. See the [worker acceptance matrix](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#protected-owner-lifecycle).

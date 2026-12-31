@@ -7,7 +7,8 @@ import re
 
 from baseline_records import decode, require
 from check_slot_identity import require_slot_identity
-from private_records import ARCHIVE_NAMES, FIX, ROOT_ERROR, ROOT_FAILURE, require_fixture_result
+from private_records import (ARCHIVE_NAMES, FIX, ROOT_ERROR, ROOT_FAILURE, require_descriptor_source,
+                             require_fixture_result)
 
 __all__ = ("ARCHIVE_NAMES", "validate")
 
@@ -165,7 +166,8 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
     """Require the original private fixture, account, worker and terminal facts to agree."""
     try:
         require(case in EXPECTED_MARKERS, "slot-case")
-        run, policy, ids = require_fixture_result(members, source=source, base=base, generation=generation, case=case)
+        run, policy, ids, _ = require_fixture_result(
+            members, source=source, base=base, generation=generation, case=case)
         before, after, kernel, worker = _root_frames(members["logs/n01.stderr"], EXPECTED_MARKERS[case])
         if case in COLLISIONS:
             _inspection(case, before, after, ids)
@@ -180,9 +182,8 @@ def validate(members, *, source, base, generation, case, workflow, entry_sha256)
             descriptor_raw=members["negative-descriptor.json"], kernel_raw=kernel, generation=run,
             policy_sha256=policy, account_ids=ids, parent=before["parent"], stdout=b"",
             stderr=stderr, live=decode(live))
-        require(descriptor["subject_revision"] == source and descriptor["base_revision"] == base
-                and descriptor["workflow_identity"] == workflow and descriptor["entry_sha256"] == entry_sha256,
-                "slot-source-identity")
+        require_descriptor_source(descriptor, source=source, base=base, workflow=workflow,
+                                  entry_sha256=entry_sha256, category="slot-source-identity")
         if case == "N04":
             _broker_observer(members, run, descriptor, stderr)
     except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, json.JSONDecodeError, UnicodeError):

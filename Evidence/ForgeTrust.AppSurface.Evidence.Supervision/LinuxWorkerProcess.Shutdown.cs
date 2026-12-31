@@ -41,10 +41,7 @@ internal sealed partial class LinuxWorkerProcess
     private async Task<string> HoldStartReplyAsync(Task<string> dispatched, CancellationToken token)
     {
         var reply = await dispatched.ConfigureAwait(false);
-        var running = await WaitForRunningMainAsync(_recipe!, ct => _backend!.ReadUnitAsync(Unit, ct),
-            RequireOutputNotFailed, token).ConfigureAwait(false);
-        using var leader = LinuxProcessIdentity.CaptureWorker(running.MainPid, _accountData.WorkerUid,
-            _accountData.WorkerGid, Unit, token);
+        using var leader = await CapturePendingLeaderAsync(token).ConfigureAwait(false);
         // Give the independent, post-exec observer a window under the existing start deadline.
         // A missing or mismatched sample still rejects the case.
         await Task.Delay(TimeSpan.FromSeconds(2), token).ConfigureAwait(false);
