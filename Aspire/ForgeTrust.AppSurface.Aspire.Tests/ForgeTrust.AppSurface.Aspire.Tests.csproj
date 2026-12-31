@@ -30,6 +30,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../../examples/evidencehost-trusted/TrustedEvidenceHost.cs" Link="Examples/TrustedEvidenceHost.cs" />
     <Compile Include="../../tests/Shared/TestConfigurationReloadTests.cs" Link="TestConfigurationReloadTests.cs" />
   </ItemGroup>
 
