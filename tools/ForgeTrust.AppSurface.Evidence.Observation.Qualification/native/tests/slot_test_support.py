@@ -84,11 +84,12 @@ def slot_identity(stderr=b"slot allocation failed\n"):
     }
 
 
-SHUTDOWN = ("N10", "N11", "N12")
+SUCCESSFUL_SHUTDOWNS = ("N12", "N16")
+SHUTDOWN = ("N10", "N11", *SUCCESSFUL_SHUTDOWNS)
 
 
 def shutdown_members(case, members, data, descriptor):
-    """Supply independent examples of a pending reply, stalled worker and surviving output holder."""
+    """Build independent shutdown records for failure, descendant and accepted-work checks."""
     ctl = dict(stage="WorkerTerminalTaskCompleted", operation=None, error_kind="Unknown", diagnostic_code=None)
     failure = dict(schema="evidence-native-observation-failure-v4", phase="ServerRun", error_kind="Admission",
                    diagnostic_code="ASEVD410", account_failure=None, custody_failure=None, control_failure=ctl)
@@ -103,9 +104,17 @@ def shutdown_members(case, members, data, descriptor):
         observation = dict(callback="resolve", grace_seconds=5, ready_to_terminal_ms=15076,
                            wait_committed=True, disposer_invoked=False)
     else:
-        stderr, code, status = b"ASEVDOBS-CHILD:127\n", 1, 0
-        observation = dict(child_pid=127, child_ticks=987699, child_group=GROUP, group_inode=1254,
-                           populated_after_exit=True, output_joined_at_exit=False)
+        stderr, code, status = b"", 1, 0
+        if case == "N12":
+            stderr = b"ASEVDOBS-CHILD:127\n"
+            observation = dict(child_pid=127, child_ticks=987699, child_group=GROUP, group_inode=1254,
+                               populated_after_exit=True, output_joined_at_exit=False)
+        else:
+            observation = dict(accepted_write_committed=True, request_blocked_during_control_overlap=True,
+                               original_body_joined=True, original_request_response_committed=True,
+                               stop_write_committed=True, positive_wait_write_committed=True,
+                               exit_write_committed=True, handlers_joined=True,
+                               active_workloads=0, active_controls=0)
         result = dict(ClaimKind="ObservationOnly", Eligibility="Informational", ExecutionVerdict="Passed",
                       Mode="Observation")
         members["logs/n01.stdout"] = encode(dict(result, CleanupCompleted=True), lf=True)
@@ -125,7 +134,7 @@ def shutdown_members(case, members, data, descriptor):
                  stderr_eof=True, stderr_bytes=len(stderr), stderr_sha256=digest(stderr), observation=observation,
                  native_authority=False)
     members["logs/n01.stderr"] = encode(frame, lf=True)
-    if case != "N12":
+    if case not in SUCCESSFUL_SHUTDOWNS:
         members["logs/n01.stderr"] += (encode(failure, lf=True)
             + b"ASEVD410: The protected empty Observation execution or final cleanup could not be established."
               b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n")

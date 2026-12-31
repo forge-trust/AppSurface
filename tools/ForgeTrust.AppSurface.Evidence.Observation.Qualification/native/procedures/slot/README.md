@@ -171,3 +171,17 @@ The fixture retains that status and waits for the observer. Only an independent 
 SIGKILL and both empty groups can establish shutdown. N15 also requires the skipped retry.
 All three cases require quarantined accounts and no published evidence. They produce no coverage
 replay and grant no admission. See the [worker acceptance matrix](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#protected-owner-lifecycle).
+
+## Protected accepted work
+
+In **N16**, the activated worker sends a fixed request with no arguments. The
+[supervisor](../../../../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/LinuxAcceptedWorkObservation.cs)
+registers one process-local task before acknowledging acceptance. The worker keeps that connection open
+and sends STOP and WAIT on separate authenticated connections under the original stopping deadline.
+WAIT must join an already started STOP while the request is still blocked and all three handlers are live.
+Only then can the task finish. STOP joins that task before WAIT can acknowledge owned exit.
+
+The [shutdown reader](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/records-shutdown.py)
+checks the overlap, committed replies, zero remaining tasks and handlers, successful worker exit and empty streams.
+As in N12, the job requires normal file verification, a stopped unit, an empty group and removal
+of the original accounts. The result remains informational.

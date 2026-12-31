@@ -1,4 +1,4 @@
-#if EVIDENCE_PRIVATE_SLOT || EVIDENCE_PRIVATE_N11 || EVIDENCE_PRIVATE_N12
+#if EVIDENCE_PRIVATE_SLOT || EVIDENCE_PRIVATE_N11 || EVIDENCE_PRIVATE_N12 || EVIDENCE_PRIVATE_N16
 #define OBSERVE_READY_DESCRIPTOR
 #endif
 
@@ -12,8 +12,8 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision;
 /// <remarks>
 /// The factory accepts only the same native owners and an already started same-image worker. It
 /// independently resolves protected policy/diff bytes; no caller-injected plan, handler, producer or join
-/// assertion can enroll a workload. Run, artifact and application requests reject; the descendant ledger
-/// therefore has no dispatched work in this checkpoint. The worker
+/// assertion can enroll a workload. Run, artifact and application requests reject. Only the private
+/// N16 image registers a fixed process-local body with no descendants. The worker
 /// itself is excluded: its stop/wait request cannot join its own process or active control handler.
 /// Exit ACK is only protocol completion. The outer root owner must subsequently join the worker's original
 /// native/output tasks, recheck custody, close filesystem ownership and delete accounts strictly.
@@ -27,6 +27,9 @@ internal sealed class LinuxEmptyObservationControlServer
     private readonly LinuxRunAccounts _accounts;
     private readonly LinuxRunWorkspace _workspace;
     private readonly SupervisionWorkRegistry _ledger = new();
+#if EVIDENCE_PRIVATE_N16
+    private readonly LinuxAcceptedWorkObservation _acceptedWork;
+#endif
     private readonly SupervisionControlSequence _sequence;
     private readonly SupervisionSingleAttempt _run = new();
     private readonly SemaphoreSlim _replyOrder = new(1, 1);
@@ -62,7 +65,12 @@ internal sealed class LinuxEmptyObservationControlServer
     {
         _input = input; _owner = owner; _listener = listener; _worker = worker;
         _accounts = accounts; _workspace = workspace;
+#if EVIDENCE_PRIVATE_N16
+        _acceptedWork = new(_ledger);
+        _sequence = new(_ledger, StopAcceptedWorkAsync, _failures);
+#else
         _sequence = new(_ledger, StopEmptyDescendantsAsync, _failures);
+#endif
         _failureRecorder = new(_failures, _sequence);
     }
 
@@ -164,6 +172,9 @@ internal sealed class LinuxEmptyObservationControlServer
         lock (_executionGate)
             if (_execution?.IsCompletedSuccessfully != true || !_sequence.ExitAcknowledged
                 || !_ledger.IsSettled) throw Rejected();
+#if EVIDENCE_PRIVATE_N16
+        _acceptedWork.RequireComplete(_sequence);
+#endif
         _owner.RequireControlIdentity(token);
     }
 
@@ -369,8 +380,19 @@ internal sealed class LinuxEmptyObservationControlServer
                 else if (request is EvidenceWaitControlRequest)
                 {
                     stage = LinuxControlFailureStage.WaitJoin;
+#if EVIDENCE_PRIVATE_N16
+                    await _acceptedWork.WaitAsync(_sequence, io.Token).ConfigureAwait(false);
+#else
                     await _sequence.JoinStartedStopAsync().ConfigureAwait(false);
+#endif
                 }
+#if EVIDENCE_PRIVATE_N16
+                else if (request is EvidenceAcceptedWorkControlRequest)
+                {
+                    stage = LinuxControlFailureStage.ResponseWrite;
+                    await HoldAcceptedWorkAsync(connection, io.Token).ConfigureAwait(false);
+                }
+#endif
                 stage = LinuxControlFailureStage.ReplyGate;
                 await _replyOrder.WaitAsync(io.Token).ConfigureAwait(false);
                 heldReplyOrder = true;
@@ -404,6 +426,9 @@ internal sealed class LinuxEmptyObservationControlServer
 #endif
 #endif
                         break;
+#if EVIDENCE_PRIVATE_N16
+                    case EvidenceAcceptedWorkControlRequest:
+#endif
                     case EvidenceStopControlRequest:
                         stage = LinuxControlFailureStage.CleanupBound;
                         RequireCleanupBound();
@@ -446,6 +471,9 @@ internal sealed class LinuxEmptyObservationControlServer
                 _owner.RequireControlIdentity(io.Token);
                 stage = LinuxControlFailureStage.PostWriteCheck;
                 if (isCleanupRequest) RequireCleanupBound();
+#if EVIDENCE_PRIVATE_N16
+                _acceptedWork.CommitResponse(request.Operation);
+#endif
                 if (claim is not null)
                 {
                     stage = LinuxControlFailureStage.ReplyCommit;
@@ -515,11 +543,59 @@ internal sealed class LinuxEmptyObservationControlServer
         }
     }
 
+#if EVIDENCE_PRIVATE_N16
+    private async Task HoldAcceptedWorkAsync(LinuxControlConnection connection, CancellationToken token)
+    {
+        // Order acceptance after the READY commit, then release the reply gate before waiting
+        // for the body. STOP and WAIT must be able to finish independently of this handler.
+        Task body;
+        await _replyOrder.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            lock (_owner.WorkAdmissionGate)
+            {
+                _owner.RequireActive(token);
+                if (!_sequence.ReadyAcknowledged) throw Rejected();
+                body = _acceptedWork.Begin(token);
+            }
+        }
+        finally { _replyOrder.Release(); }
+
+        try
+        {
+            await connection.WriteAcceptedAsync(token).ConfigureAwait(false);
+            _owner.RequireControlIdentity(token);
+            _acceptedWork.CommitAcceptance();
+        }
+        catch
+        {
+            _acceptedWork.Abort();
+            try { await body.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            throw;
+        }
+        await body.ConfigureAwait(false);
+    }
+
+    private async Task<SupervisionControlJoinFacts> StopAcceptedWorkAsync(CancellationToken token)
+    {
+        await _acceptedWork.StopAsync(token).ConfigureAwait(false);
+        return await StopEmptyDescendantsAsync(token).ConfigureAwait(false);
+    }
+
+    /// <summary>Reports the authenticated overlap only after the original server and handler drain.</summary>
+    internal object CaptureAcceptedWork(CancellationToken token)
+    {
+        RequireSuccessfulCompletion(token);
+        return _acceptedWork.Capture(_sequence);
+    }
+#endif
+
     private Task<SupervisionControlJoinFacts> StopEmptyDescendantsAsync(CancellationToken token)
     {
         _owner.RequireControlIdentity(token);
         if (!_ledger.IsWorkloadAdmissionClosed || _ledger.ActiveWorkloads != 0) throw Rejected();
-        // This server has no work-dispatch path or external workload registration API.
+        // This server has no descendant dispatch path or external workload registration API.
         // These are observations of the genuine empty descendant set, not worker exit assertions.
         return Task.FromResult(new SupervisionControlJoinFacts(true, true, true));
     }

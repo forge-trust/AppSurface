@@ -48,17 +48,77 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
     /// <inheritdoc />
     public void CloseAdmission() => Interlocked.Exchange(ref _closed, 1);
 
+#if EVIDENCE_PRIVATE_N16
+    private EvidenceLinuxWorkerHandshakeFrameReader? _acceptedReader;
+    private Task<JsonElement>? _pendingWait;
+
+    /// <summary>Begins the fixed N16 request after activation under the original job and admission limits.</summary>
+    /// <returns>The connection the caller must retain through the entire stop and join.</returns>
+    internal async Task<IDisposable> OpenAcceptedWorkAsync(CancellationToken callerCancellation)
+    {
+        if (!IsArmed || _acceptedReader is not null) throw InvalidWorkerDescriptor();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerCancellation);
+        deadline.CancelAfter(TimeSpan.FromTicks(Math.Min(JobRemaining.Ticks,
+            TimeSpan.FromSeconds(Descriptor.AdmissionSeconds).Ticks)));
+        var token = deadline.Token;
+        var stream = await OpenRequestAsync(new { op = EvidenceAcceptedWorkControlRequest.WireOperation }, token)
+            .ConfigureAwait(false);
+        try
+        {
+            var reader = new EvidenceLinuxWorkerHandshakeFrameReader(stream, () => RequireRootPeer(stream.Socket) == _brokerPid);
+            ValidateAcceptedWorkReply(await reader.ReadAsync(token).ConfigureAwait(false), final: false);
+            _acceptedReader = reader;
+            return stream;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Rejects a missing, repeated or out-of-order phase on the private two-frame exchange.</summary>
+    internal static void ValidateAcceptedWorkReply(JsonElement reply, bool final)
+    {
+        WorkerObject(reply, final ? ["ok"] : ["ok", "phase"], []);
+        WorkerRequire(reply.GetProperty("ok").ValueKind == JsonValueKind.True);
+        if (!final)
+        {
+            const string phase = EvidenceAcceptedWorkControlRequest.AcceptedPhase;
+            WorkerRequire(WorkerString(reply, "phase", phase.Length) == phase);
+        }
+    }
+#endif
+
     /// <inheritdoc />
     public async ValueTask RequestStopAsync(CancellationToken stoppingToken)
     {
         CloseAdmission();
+#if EVIDENCE_PRIVATE_N16
+        // The lifecycle invokes stop and owned-exit checks in order. Send both under the same
+        // original stop deadline and retain the actual WAIT response for the owned-exit check.
+        var stop = RequestAsync(new { op = "stop" }, stoppingToken);
+        _pendingWait = RequestAsync(new { op = "wait" }, stoppingToken);
+        // An earlier worker failure must still send and join the cleanup requests.
+        var completion = _acceptedReader?.ReadAsync(stoppingToken)
+            ?? Task.FromException<JsonElement>(InvalidWorkerDescriptor());
+        await Task.WhenAll(stop, _pendingWait, completion).ConfigureAwait(false);
+        ValidateAcceptedWorkReply(await completion.ConfigureAwait(false), final: true);
+#else
         await RequestAsync(new { op = "stop" }, stoppingToken).ConfigureAwait(false);
+#endif
     }
 
     /// <inheritdoc />
     public async ValueTask WaitForOwnedExitAsync(CancellationToken stoppingToken)
     {
+#if EVIDENCE_PRIVATE_N16
+        stoppingToken.ThrowIfCancellationRequested();
+        var response = await (_pendingWait ?? throw new EvidenceAdmissionException("ASEVD410", "Missing WAIT request."))
+            .ConfigureAwait(false);
+#else
         var response = await RequestAsync(new { op = "wait" }, stoppingToken).ConfigureAwait(false);
+#endif
         if (!response.GetProperty("owned_exit").GetBoolean())
             throw new EvidenceAdmissionException("ASEVD410", "Restricted child or output pump exit was not confirmed.");
     }
@@ -70,7 +130,12 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
 
     private async Task<JsonElement> RequestAsync<T>(T request, CancellationToken cancellationToken)
     {
-        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        using var stream = await OpenRequestAsync(request, cancellationToken).ConfigureAwait(false);
+        return await ReadControlResponseAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<NetworkStream> OpenRequestAsync<T>(T request, CancellationToken cancellationToken)
+    {
 #if EVIDENCE_PRIVATE_N04
         // The second peer lives alongside the original listener in this job's private directory.
         var path = await LinuxRunWorkspace.WaitForTestPeerAsync(_socketPath, Descriptor.WorkerGid, cancellationToken)
@@ -78,15 +143,45 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
 #else
         var path = _socketPath;
 #endif
-        await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
-        var peerPid = RequireRootPeer(socket);
+        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        return await OpenControlStreamAsync(socket, path, SendAsync, cancellationToken).ConfigureAwait(false);
+
+        Task SendAsync(NetworkStream stream, CancellationToken token)
+        {
+            var peerPid = RequireRootPeer(stream.Socket);
 #if EVIDENCE_PRIVATE_N04
-        // Retain the PID observed on this exact connection for the isolated fixture only.
-        Console.Error.WriteLine(FormattableString.Invariant($"{LinuxSlotNegativeObservation.BrokerPeerPrefix}{peerPid}"));
+            // Retain the PID observed on this exact connection for the isolated fixture only.
+            Console.Error.WriteLine(FormattableString.Invariant($"{LinuxSlotNegativeObservation.BrokerPeerPrefix}{peerPid}"));
 #endif
-        using var stream = new NetworkStream(socket, ownsSocket: false);
-        await WriteControlRequestAsync(stream, _brokerPid, peerPid, request, cancellationToken).ConfigureAwait(false);
-        return await ReadControlResponseAsync(stream, cancellationToken).ConfigureAwait(false);
+            return WriteControlRequestAsync(stream, _brokerPid, peerPid, request, token);
+        }
+    }
+
+    /// <summary>Owns a fresh Unix socket until the request succeeds and the caller takes the response stream.</summary>
+    /// <remarks>This transport helper grants no admission. The worker checks the live peer and pinned broker
+    /// in its private send operation before writing any bytes. Failure at either stage closes the connection.</remarks>
+    /// <param name="socket">Unconnected socket whose ownership transfers on entry.</param>
+    /// <param name="path">Unix endpoint for this request.</param>
+    /// <param name="send">Operation on the connected stream, using the original cancellation token.</param>
+    /// <param name="cancellationToken">Deadline shared by connection and send.</param>
+    /// <returns>The caller-owned stream, still open for the reply.</returns>
+    internal static async Task<NetworkStream> OpenControlStreamAsync(Socket socket, string path,
+        Func<NetworkStream, CancellationToken, Task> send, CancellationToken cancellationToken)
+    {
+        NetworkStream? stream = null;
+        try
+        {
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
+            stream = new NetworkStream(socket, ownsSocket: true);
+            await send(stream, cancellationToken).ConfigureAwait(false);
+            return stream;
+        }
+        catch
+        {
+            if (stream is null) socket.Dispose();
+            else stream.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Writes one bounded control line only when the authenticated peer matches the original broker.</summary>

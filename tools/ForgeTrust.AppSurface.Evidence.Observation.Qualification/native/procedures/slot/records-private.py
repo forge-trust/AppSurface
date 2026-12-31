@@ -17,6 +17,7 @@ EXPECTED_RESULTS = {
     "N10": ("shutdown", "quarantined", (1,)),
     "N11": ("shutdown", "quarantined", (1,)),
     "N12": ("shutdown", "removed", (0,)),
+    "N16": ("shutdown", "removed", (0,)),
     "N13": ("owner", "quarantined", (1, 137, 255)),
     "N14": ("owner", "quarantined", (1, 137, 143)),
     "N15": ("owner", "quarantined", (1, 137, 255)),
