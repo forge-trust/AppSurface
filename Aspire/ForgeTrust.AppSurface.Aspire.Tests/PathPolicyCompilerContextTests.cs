@@ -2614,123 +2614,93 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     [Fact]
-    public async Task LoadAsync_BindsGeneratedConfigAndPackedCliConsumersToSeparateOwners()
+    public async Task LoadAsync_BatchesExplicitFixtureOwnersAndKeepsStagedCompilationsSeparate()
     {
         using var scratch = new ScratchDirectory();
+        var snapshot = scratch.Snapshot;
         const string configProject = "Config/ForgeTrust.AppSurface.Config.Testing/ForgeTrust.AppSurface.Config.Testing.csproj";
         const string aspireProject = "Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj";
-        const string config = "tests/config-package-consumer";
-        const string cli = "tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-cli";
-        WriteFile(scratch.Snapshot, configProject, """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-            </Project>
-            """);
-        WriteFile(scratch.Snapshot, aspireProject, ExcludedFixtureTestProject("fixtures/**/*.cs"));
+        const string docsProject = "Web/ForgeTrust.AppSurface.Docs.Tests/ForgeTrust.AppSurface.Docs.Tests.csproj";
+        const string razorProject = "Web/ForgeTrust.RazorWire.IntegrationTests/ForgeTrust.RazorWire.IntegrationTests.csproj";
+        const string issueFixtures = "TestData/Issue164CSharpApi/**/*.cs";
+        WriteFile(snapshot, configProject, MinimalSdkProject);
+        WriteFile(snapshot, aspireProject, ExcludedFixtureTestProject("fixtures/**/*.cs"));
+        WriteFile(snapshot, docsProject, ExcludedFixtureTestProject(issueFixtures));
+        WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.Tests/Anchor.cs", "namespace PathPolicyFixture.Docs; public sealed class Anchor { }");
+        WriteFile(snapshot, razorProject, ExcludedFixtureTestProject(issueFixtures));
+        WriteFile(snapshot, "Web/ForgeTrust.RazorWire.IntegrationTests/Anchor.cs", "namespace PathPolicyFixture.Razor; public sealed class Anchor { }");
 
-        var fixtures = new[]
-        {
-            (Directory: config, Project: configProject, IsTest: false, Files: new[] { "Program.cs", "EnvironmentCandidateInspectionProof.cs",
-                "ExplicitRegistrationExample.cs", "WorkerRootConfigs.cs", "WorkerStageProof.cs" }),
-            (Directory: cli, Project: aspireProject, IsTest: true, Files: new[] { "AlphaDecisionTests.cs", "OwnedChildTests.cs" })
-        };
+        // None of the requested sources is an ordinary Compile item. Only the explicit mappings
+        // can select these projects. The two Issue164 directories intentionally repeat type names.
+        (string Directory, string Project, bool IsTest, string[] Files)[] fixtures =
+        [
+            ("tests/config-package-consumer", configProject, false, ["Program.cs", "EnvironmentCandidateInspectionProof.cs",
+                "ExplicitRegistrationExample.cs", "WorkerRootConfigs.cs", "WorkerStageProof.cs"]),
+            ("tools/ForgeTrust.AppSurface.Evidence.Validation/fixtures/packed-cli", aspireProject, true,
+                ["AlphaDecisionTests.cs", "OwnedChildTests.cs"]),
+            ("Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi", docsProject, true,
+                ["ApiFixtures.cs", "ChildFixtures.cs"]),
+            ("Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi", razorProject, true,
+                ["ApiFixtures.cs", "ChildFixtures.cs"]),
+        ];
+        var repository = FindRepositoryRoot();
         var sources = new List<string>();
         foreach (var fixture in fixtures)
         {
             foreach (var file in fixture.Files)
             {
                 var path = TestPathUtils.RelativePath(fixture.Directory, file).Replace('\\', '/');
-                WriteFile(scratch.Snapshot, path, File.ReadAllText(TestPathUtils.PathUnder(FindRepositoryRoot(), path.Split('/'))));
+                WriteFile(snapshot, path, File.ReadAllText(TestPathUtils.PathUnder(repository, path.Split('/'))));
                 sources.Add(path);
             }
         }
 
-        var contexts = await scratch.LoadAsync(sources);
-
-        Assert.Equal(sources.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
-        foreach (var fixture in fixtures)
-        {
-            var owner = new PathPolicyOwner(fixture.Project, "net10.0", "Release", fixture.Directory);
-            var group = contexts.Where(context => context.Owner == owner).ToArray();
-            Assert.Equal(fixture.Files.Length, group.Length);
-            Assert.All(group, context =>
-            {
-                Assert.Equal(fixture.IsTest, context.IsTest);
-                Assert.Same(BoundModel(group[0]).Compilation, BoundModel(context).Compilation);
-            });
-        }
-    }
-
-    [Fact]
-    public async Task LoadAsync_AssignsHeadlessPackageProofToTheCoverageDogfoodProject()
-    {
-        using var scratch = new ScratchDirectory();
         const string project = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/ForgeTrust.AppSurface.Coverage.Dogfood.csproj";
-        const string fixture = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless/Program.cs";
+        const string headless = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless/Program.cs";
         const string example = "tools/ForgeTrust.AppSurface.Coverage.Dogfood/examples/CoverageFanInApiExample.cs";
-        WriteFile(scratch.Snapshot, project, """
+        WriteFile(snapshot, project, """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework></PropertyGroup>
               <ItemGroup><Compile Remove="fixtures/**/*.cs;examples/**/*.cs" /></ItemGroup>
             </Project>
             """);
-        WriteFile(scratch.Snapshot, "tools/ForgeTrust.AppSurface.Coverage.Dogfood/Program.cs", "System.Console.WriteLine(1);");
-        WriteFile(scratch.Snapshot, example, "public static class CoverageFanInApiExample { public static int Run() => 0; }");
-        WriteFile(scratch.Snapshot, fixture, "internal static class Program { public static int Main() => CoverageFanInApiExample.Run(); }");
+        WriteFile(snapshot, "tools/ForgeTrust.AppSurface.Coverage.Dogfood/Program.cs", "System.Console.WriteLine(1);");
+        WriteFile(snapshot, example, "public static class CoverageFanInApiExample { public static int Run() => 0; }");
+        WriteFile(snapshot, headless, "internal static class Program { public static int Main() => CoverageFanInApiExample.Run(); }");
 
-        var context = Assert.Single(await scratch.LoadAsync([fixture]));
+        // Request only the entry point. Its sibling is required for binding but must not be reported.
+        sources.Add(headless);
+        var contexts = await scratch.LoadAsync(sources);
 
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 1, Individual: 0, ForcedCaptures: 0),
+            scratch.Stages);
+        Assert.Equal(sources.Order(StringComparer.Ordinal), contexts.Select(context => context.Path));
+        Assert.Equal(fixtures.Length + 1, contexts.Select(context => BoundModel(context).Compilation)
+            .Distinct(ReferenceEqualityComparer.Instance).Count());
+        foreach (var fixture in fixtures)
+        {
+            var owner = new PathPolicyOwner(fixture.Project, "net10.0", "Release", fixture.Directory);
+            Assert.Equal($"{fixture.Project}|net10.0|Release|fixture:{fixture.Directory}", owner.ToString());
+            var group = contexts.Where(context => context.Owner == owner).ToArray();
+            Assert.Equal(fixture.Files.Length, group.Length);
+            foreach (var file in fixture.Files)
+            {
+                var path = TestPathUtils.RelativePath(fixture.Directory, file).Replace('\\', '/');
+                var context = Assert.Single(group, candidate => candidate.Path == path);
+                Assert.Equal(fixture.IsTest, context.IsTest);
+                Assert.Same(BoundModel(group[0]).Compilation, BoundModel(context).Compilation);
+                if (file is "ApiFixtures.cs" or "ChildFixtures.cs")
+                    Assert.Equal(file == "ApiFixtures.cs" ? "FixtureService" : "ChildFixture", GetDeclaredTypeName(context));
+            }
+        }
+
+        var program = Assert.Single(contexts, context => context.Path == headless);
         Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release",
-            "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless"), context.Owner);
-        Assert.False(context.IsTest);
-        Assert.Equal("Program", GetDeclaredTypeName(context));
-        Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
+            "tools/ForgeTrust.AppSurface.Coverage.Dogfood/fixtures/headless"), program.Owner);
+        Assert.False(program.IsTest);
+        Assert.Equal("Program", GetDeclaredTypeName(program));
+        Assert.DoesNotContain(BoundModel(program).Compilation.GetDiagnostics(),
             diagnostic => diagnostic.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
-    }
-
-    [Fact]
-    public async Task LoadAsync_AssignsExplicitlyExcludedIssue164FixturesToTheirTestProjectOwners()
-    {
-        using var scratch = new ScratchDirectory();
-        var snapshot = scratch.Snapshot;
-        const string docsProject = "Web/ForgeTrust.AppSurface.Docs.Tests/ForgeTrust.AppSurface.Docs.Tests.csproj";
-        const string razorProject = "Web/ForgeTrust.RazorWire.IntegrationTests/ForgeTrust.RazorWire.IntegrationTests.csproj";
-        const string issueFixtures = "TestData/Issue164CSharpApi/**/*.cs";
-
-        WriteFile(snapshot, docsProject, ExcludedFixtureTestProject(issueFixtures));
-        WriteFile(snapshot, "Web/ForgeTrust.AppSurface.Docs.Tests/Anchor.cs", "namespace PathPolicyFixture.Docs; public sealed class Anchor { }");
-        WriteFile(snapshot, razorProject, ExcludedFixtureTestProject(issueFixtures));
-        WriteFile(snapshot, "Web/ForgeTrust.RazorWire.IntegrationTests/Anchor.cs", "namespace PathPolicyFixture.Razor; public sealed class Anchor { }");
-
-        var fixtures = new[]
-        {
-            (Path: "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/ApiFixtures.cs", Type: "FixtureService"),
-            (Path: "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue164CSharpApi/ChildFixtures.cs", Type: "ChildFixture"),
-            (Path: "Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi/ApiFixtures.cs", Type: "FixtureService"),
-            (Path: "Web/ForgeTrust.RazorWire.IntegrationTests/TestData/Issue164CSharpApi/ChildFixtures.cs", Type: "ChildFixture"),
-        };
-
-        foreach (var fixture in fixtures)
-        {
-            var repositorySource = TestPathUtils.PathUnder(FindRepositoryRoot(), fixture.Path.Split('/'));
-            WriteFile(snapshot, fixture.Path, File.ReadAllText(repositorySource));
-        }
-
-        var contexts = await scratch.LoadAsync(fixtures.Select(fixture => fixture.Path).ToArray());
-
-        Assert.Equal(fixtures.Length, contexts.Count);
-        foreach (var fixture in fixtures)
-        {
-            var context = Assert.Single(contexts, candidate => candidate.Path == fixture.Path);
-            var project = fixture.Path.StartsWith("Web/ForgeTrust.AppSurface.Docs.Tests/", StringComparison.Ordinal)
-                ? docsProject
-                : razorProject;
-            var fixtureDirectory = Path.GetDirectoryName(fixture.Path)!.Replace('\\', '/');
-            Assert.Equal(new PathPolicyOwner(project, "net10.0", "Release", fixtureDirectory), context.Owner);
-            Assert.Equal($"{project}|net10.0|Release|fixture:{fixtureDirectory}", context.Owner.ToString());
-            Assert.True(context.IsTest);
-            Assert.Equal(fixture.Type, GetDeclaredTypeName(context));
-        }
     }
 
     [Theory]

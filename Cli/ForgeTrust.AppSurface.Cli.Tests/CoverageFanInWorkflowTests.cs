@@ -769,10 +769,9 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [InlineData("inputs.0.producerId", "\"other\"")]
     public async Task AcceptanceRejectsSelfConsistentlyPublishedCompositionFaults(string field, string value)
     {
-        using var fixture = await inputs.CreateAsync(Through.Composition);
         // A producer can publish internally consistent hashes and custody for false semantic facts.
         // Acceptance must independently bind those facts to the original captures.
-        await RepublishFault(fixture, fixture.Composed, "composition", "verification.json", field, value);
+        using var fixture = await inputs.CreateAsync(Through.Composition, receiptFault: (field, value));
         var before = Snapshot(fixture.Composed);
         var result = await CoverageFanIn.AcceptAsync(fixture.Accept());
         AssertVerifyRejected(result);
@@ -794,25 +793,10 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     [InlineData("diffSha256", "\"other\"")]
     public async Task VerificationRejectsSelfConsistentlyPublishedAcceptanceFaults(string field, string value)
     {
-        using var fixture = await inputs.CreateAsync(Through.Acceptance, patch: true);
-        await RepublishFault(fixture, fixture.Accepted, "acceptance", "acceptance.json", field, value);
+        using var fixture = await inputs.CreateAsync(Through.Acceptance, patch: true, receiptFault: (field, value));
         var before = Snapshot(fixture.Accepted);
         AssertVerifyRejected(await CoverageFanIn.VerifyAsync(fixture.Verify()));
         Assert.Equal(before, Snapshot(fixture.Accepted));
-    }
-
-    private static async Task RepublishFault(Fixture fixture, string directory, string stage, string artifact,
-        string field, string value)
-    {
-        var files = CoverageFanInFixture.ReadPayloads(directory);
-        var node = JsonNode.Parse(files[artifact])!;
-        var path = field.Split('.');
-        var parent = node;
-        foreach (var part in path[..^1]) parent = parent is JsonArray ? parent[int.Parse(part)]! : parent[part]!;
-        if (parent is JsonArray) parent[int.Parse(path[^1])] = JsonNode.Parse(value);
-        else parent[path[^1]] = JsonNode.Parse(value);
-        files[artifact] = JsonSerializer.SerializeToUtf8Bytes(node);
-        await fixture.PublishGenerationAsync(fixture.Policy, directory, stage, files, replace: true);
     }
 
     [Theory]
@@ -996,6 +980,7 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
     public sealed class FaultInputs : IDisposable
     {
         private readonly Dictionary<bool, (Fixture Fixture, Through Stage)> _baselines = new();
+        private readonly Dictionary<string, IReadOnlyDictionary<string, byte[]>> _payloads = new(StringComparer.Ordinal);
         private Fixture? _portable;
         private string? _patchHash;
 
@@ -1079,14 +1064,20 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
         }
 
         /// <summary>
-        /// Publishes the original payloads in a fresh store. Every case owns its directories, file
+        /// Publishes prerequisite payloads in a fresh store. Every case owns its directories, file
         /// identities, generation markers and registrations. The Git source stays read-only.
         /// </summary>
         /// <param name="stage">Last prerequisite to publish before exercising the public operation.</param>
         /// <param name="patch">Use the two-commit patch policy instead of aggregate-only coverage.</param>
         /// <param name="includeProducer">Copy the original reports for a case that replaces its own generation.</param>
-        internal async Task<Fixture> CreateAsync(Through stage, bool patch = false, bool includeProducer = false)
+        /// <param name="receiptFault">Optional JSON field path and replacement JSON for the last composition or
+        /// acceptance receipt. Apply before publication so the marker and store describe the changed bytes.</param>
+        internal async Task<Fixture> CreateAsync(Through stage, bool patch = false, bool includeProducer = false,
+            (string Field, string Value)? receiptFault = null)
         {
+            if (receiptFault is not null && stage < Through.Composition)
+                throw new ArgumentException("A receipt fault requires a composition or acceptance.", nameof(receiptFault));
+
             var baseline = await BaselineAsync(patch, stage);
             return await CoverageFanInFixture.PrepareAsync(new Fixture(baseline), async row =>
             {
@@ -1098,14 +1089,37 @@ public sealed class CoverageFanInWorkflowTests(CoverageFanInWorkflowTests.FaultI
                 }
                 if (stage >= Through.Capture)
                     await row.PublishGenerationAsync(row.Policy, row.Captured, "capture",
-                        CoverageFanInFixture.ReadPayloads(baseline.Captured), replace: false);
+                        Payloads(baseline.Captured), replace: false);
                 if (stage >= Through.Composition)
                     await row.PublishGenerationAsync(row.Policy, row.Composed, "composition",
-                        CoverageFanInFixture.ReadPayloads(baseline.Composed), replace: false);
+                        Payloads(baseline.Composed, stage == Through.Composition ? receiptFault : null, "verification.json"), replace: false);
                 if (stage >= Through.Acceptance)
                     await row.PublishGenerationAsync(row.Policy, row.Accepted, "acceptance",
-                        CoverageFanInFixture.ReadPayloads(baseline.Accepted), replace: false);
+                        Payloads(baseline.Accepted, receiptFault, "acceptance.json"), replace: false);
             });
+        }
+
+        // Only completed, immutable baseline directories reach this method. Publication reads the
+        // buffers without modifying them. A fault gets a private dictionary and a new receipt buffer.
+        private IReadOnlyDictionary<string, byte[]> Payloads(string directory,
+            (string Field, string Value)? fault = null, string? receipt = null)
+        {
+            if (!_payloads.TryGetValue(directory, out var files))
+                _payloads.Add(directory, files = CoverageFanInFixture.ReadPayloads(directory));
+            if (fault is not { } edit) return files;
+
+            ArgumentNullException.ThrowIfNull(receipt);
+            var node = JsonNode.Parse(files[receipt])!;
+            var path = edit.Field.Split('.');
+            var parent = node;
+            foreach (var part in path[..^1]) parent = parent is JsonArray ? parent[int.Parse(part)]! : parent[part]!;
+            var replacement = JsonNode.Parse(edit.Value);
+            if (parent is JsonArray) parent[int.Parse(path[^1])] = replacement;
+            else parent[path[^1]] = replacement;
+            return new Dictionary<string, byte[]>(files, StringComparer.Ordinal)
+            {
+                [receipt] = JsonSerializer.SerializeToUtf8Bytes(node)
+            };
         }
 
         /// <inheritdoc />

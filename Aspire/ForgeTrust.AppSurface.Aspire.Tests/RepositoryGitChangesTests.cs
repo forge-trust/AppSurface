@@ -803,19 +803,19 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
     /// from the first Git command onward. Parser-only cases do not start Git.</remarks>
     public sealed class RepositoryTemplate : IDisposable
     {
-        private readonly Lazy<string> _source;
+        private readonly Lazy<Action<string>> _copy;
 
         /// <summary>Allocates class-owned scratch without invoking Git.</summary>
         public RepositoryTemplate()
         {
-            _source = new(CreateSource);
+            _copy = new(() => TestGitCommandRunner.PrepareFixtureCopy(CreateSource()));
         }
 
         /// <summary>Parent of the immutable source and its private sibling copies.</summary>
         internal string Workspace { get; } = Directory.CreateTempSubdirectory("repository-git-changes-").FullName;
 
         /// <summary>Copies the configured repository into an unused case directory.</summary>
-        internal void CopyTo(string destination) => TestGitCommandRunner.CopyFixtureRepository(_source.Value, destination);
+        internal void CopyTo(string destination) => _copy.Value(destination);
 
         private string CreateSource()
         {

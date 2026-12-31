@@ -2940,7 +2940,7 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var root = TestPathUtils.PathUnder(parent ?? _root, Guid.NewGuid().ToString("N"));
         // Copy the full repository so each case keeps a private, remote-free Git state.
-        TestGitCommandRunner.CopyFixtureRepository(repositoryTemplate.Root, root);
+        repositoryTemplate.CopyTo(root);
         var nuGetConfigPath = TestPathUtils.PathUnder(root, ".git", "fixture-nuget.config");
         await File.WriteAllTextAsync(nuGetConfigPath, "<configuration />");
         return new Fixture(root, repositoryTemplate.Head, nuGetConfigPath, repositoryTemplate.ProbeSdkAsync);
@@ -3080,8 +3080,9 @@ public sealed class LocalEvidenceWorkflowTests(
         private readonly string _initialHost = DotnetHost.Resolve(null);
         private byte[]? _sdkPin;
 
-        /// <summary>Read-only baseline for fixture copies. Tests never run in this directory.</summary>
-        internal string Root => _root ?? throw new InvalidOperationException("Repository template was not initialized.");
+        /// <summary>Copies the seeded worktree and private Git state into a fresh, case-owned directory.</summary>
+        internal Action<string> CopyTo { get; private set; } = null!;
+
         /// <summary>Commit shared by the copies before each case changes its local inputs.</summary>
         internal string Head { get; private set; } = string.Empty;
 
@@ -3160,6 +3161,7 @@ public sealed class LocalEvidenceWorkflowTests(
                 });
                 Head = repository.Head;
                 ComparisonTip = (await GitAsync(root, "commit-tree", "HEAD^{tree}", "-p", Head, "-m", "new comparison tip")).Trim();
+                CopyTo = TestGitCommandRunner.PrepareFixtureCopy(root);
                 // Relative SDK search paths could select different installations in identical copies.
                 var pin = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(root, "global.json"));
                 using var configuration = JsonDocument.Parse(pin);

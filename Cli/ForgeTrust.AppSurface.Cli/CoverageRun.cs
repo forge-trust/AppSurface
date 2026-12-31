@@ -2401,10 +2401,63 @@ internal sealed partial class CoverageRunWorkflow
                 throw new InvalidDataException($"Duplicate project timing '{projectPath.GetString()}' in {path}.");
             }
 
-            timings[key] = seconds;
+            timings[key] = EstimateScheduledSeconds(project, seconds);
         }
 
         return timings;
+    }
+
+    /// <summary>Estimates active wall time for longest-first ordering without feeding queue delays into the next run.</summary>
+    /// <param name="project">One prior project row, including optional dispatcher offsets in milliseconds.</param>
+    /// <param name="seconds">Reported end-to-end duration, retained for older or incomplete timing data.</param>
+    /// <returns>Whole seconds spent listing or testing, counting overlapping commands once and excluding idle gaps.</returns>
+    private static long EstimateScheduledSeconds(JsonElement project, long seconds)
+    {
+        project.TryGetProperty("hosts", out var hosts);
+        project.TryGetProperty("listings", out var listings);
+        if (hosts.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            if (listings.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+                && (listings.ValueKind != JsonValueKind.Array || listings.GetArrayLength() != 0))
+                return seconds;
+            return TryInterval(project, out var command)
+                ? Math.Min(seconds, (command.Finish - command.Start) / 1000)
+                : seconds;
+        }
+
+        // Split rows span from first launch to last finish, including gaps. Require the full
+        // partition (one unfiltered listing plus one listing per host) before using its detail.
+        if (hosts.ValueKind != JsonValueKind.Array || hosts.GetArrayLength() == 0
+            || listings.ValueKind != JsonValueKind.Array || listings.GetArrayLength() != hosts.GetArrayLength() + 1)
+            return seconds;
+
+        var intervals = new List<(long Start, long Finish)>();
+        foreach (var row in listings.EnumerateArray().Concat(hosts.EnumerateArray()))
+        {
+            if (!TryInterval(row, out var interval)) return seconds;
+            intervals.Add(interval);
+        }
+
+        intervals.Sort();
+        long active = 0;
+        long end = 0;
+        foreach (var (start, finish) in intervals)
+        {
+            if (finish <= end) continue;
+            active += finish - Math.Max(start, end);
+            end = finish;
+        }
+        return Math.Min(seconds, active / 1000);
+
+        static bool TryInterval(JsonElement row, out (long Start, long Finish) interval)
+        {
+            interval = default;
+            return row.ValueKind == JsonValueKind.Object
+                && row.TryGetProperty("startMs", out var start) && start.ValueKind == JsonValueKind.Number
+                && start.TryGetInt64(out interval.Start) && interval.Start >= 0
+                && row.TryGetProperty("finishMs", out var finish) && finish.ValueKind == JsonValueKind.Number
+                && finish.TryGetInt64(out interval.Finish) && interval.Finish >= interval.Start;
+        }
     }
 
     private static bool ShouldBuild(CoverageRunRequest request, CoverageProjectResolution resolution) =>

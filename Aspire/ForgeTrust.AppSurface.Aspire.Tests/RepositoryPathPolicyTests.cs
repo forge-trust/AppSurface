@@ -2635,7 +2635,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             foreach (var (relativePath, content) in files)
                 await fixture.WriteAsync(relativePath, content);
 
-            await fixture.GitAsync("init", "--quiet", "--initial-branch=main");
+            await fixture.GitAsync("init", "--quiet", "--initial-branch=main", "--template=");
             await fixture.GitAsync("add", "--all");
             await fixture.GitCommitAsync("base path-policy repository");
             return fixture;
@@ -2773,7 +2773,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         private Task<string> GitCommitAsync(string message) => GitAsync(
             "-c", "user.name=AppSurface path policy tests",
             "-c", "user.email=appsurface-path-policy@example.invalid",
-            "-c", "commit.gpgsign=false",
+            "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
             "commit", "--quiet", "--all", "-m", message);
 
         /// <summary>Creates a net10.0 SDK project with optional test classification and project-relative source links.</summary>

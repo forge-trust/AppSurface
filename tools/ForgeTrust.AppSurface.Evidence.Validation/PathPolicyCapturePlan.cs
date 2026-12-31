@@ -37,7 +37,7 @@ internal sealed record PathPolicyCapturePlan(
     /// <param name="configuration">Build configuration shared by the inventory and captures.</param>
     /// <param name="graph">Latest evaluated project references and output locations.</param>
     /// <param name="pending">Uncaptured owners in selection order, including fallback owners.</param>
-    /// <param name="eligible">Direct selections that have not been isolated by a restored batch filter.</param>
+    /// <param name="eligible">Direct and staged owners that have not been isolated by a restored batch filter.</param>
     /// <param name="cancellationToken">Cancels project graph traversal.</param>
     /// <returns>A schedule for this inventory only. The SDK still validates batch membership after restore.</returns>
     internal static PathPolicyCapturePlan Create(string snapshotRoot, string configuration, PathPolicyProjectGraph graph,

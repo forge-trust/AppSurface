@@ -14,6 +14,12 @@ For eligible split projects, identifiable standard xUnit v2 `MemberData` and `Cl
 
 The built-in in-process Evidence producer creates its own request and retains the empty-map default. It does not inherit CLI arguments or producer-policy settings. An EvidenceHost wrapper that invokes the CLI can pass `--resource-capacity` through to that coverage command. The [Evidence producer guide](../ForgeTrust.AppSurface.Evidence.Cli/README.md) describes its independent configuration surface. This internal request property and dispatcher do not add a consumer API or an Evidence policy field.
 
+The [longest-first scheduler](../../Cli/ForgeTrust.AppSurface.Cli/README.md#longest-first-timing-estimates)
+uses the union of completed listing and execution intervals to estimate a project's active time.
+Keep the dispatcher offsets relative to the same run start. Subtracting only `resourceWaitMs` from
+elapsed time would still charge the project for time spent waiting solely for a process slot.
+The original `seconds` field remains the elapsed duration and supplies the fallback for incomplete history.
+
 ## Test reload snapshots
 
 [Parallel test hosts](../../Cli/ForgeTrust.AppSurface.Cli/README.md#coverage-run-test-hosts) use the same snapshot for partition checks and collection. A solution or explicit project build can replace settings or change the host declarations. Both are evaluated again before discovery. Projects that declare multiple target frameworks continue to use one invocation.

@@ -19,7 +19,8 @@ public sealed class TestGitCommandRunnerTests
             File.WriteAllText(index, "original index");
             File.WriteAllText(file, "original source");
 
-            TestGitCommandRunner.CopyFixtureRepository(source, target);
+            var copyTo = TestGitCommandRunner.PrepareFixtureCopy(source);
+            copyTo(target);
             Assert.True(Directory.Exists(TestPathUtils.PathUnder(target, ".git", "hooks")));
             var copy = TestPathUtils.PathUnder(target, ".git", "index");
             Assert.Equal("original index", File.ReadAllText(copy));
@@ -27,8 +28,17 @@ public sealed class TestGitCommandRunnerTests
             File.WriteAllText(TestPathUtils.PathUnder(target, "source.cs"), "updated source");
             Assert.Equal("original index", File.ReadAllText(index));
             Assert.Equal("original source", File.ReadAllText(file));
-            Assert.Throws<InvalidOperationException>(() => TestGitCommandRunner.CopyFixtureRepository(source, target));
+            Assert.Throws<InvalidOperationException>(() => copyTo(target));
             Assert.Equal("updated index", File.ReadAllText(copy));
+
+            var second = TestPathUtils.PathUnder(root.FullName, "second");
+            copyTo(second);
+            Assert.True(Directory.Exists(TestPathUtils.PathUnder(second, ".git", "hooks")));
+            Assert.Equal("original index", File.ReadAllText(TestPathUtils.PathUnder(second, ".git", "index")));
+            Assert.Equal("original source", File.ReadAllText(TestPathUtils.PathUnder(second, "source.cs")));
+            File.WriteAllText(TestPathUtils.PathUnder(second, ".git", "index"), "second index");
+            Assert.Equal("updated index", File.ReadAllText(copy));
+            Assert.Equal("original index", File.ReadAllText(index));
         }
         finally
         {

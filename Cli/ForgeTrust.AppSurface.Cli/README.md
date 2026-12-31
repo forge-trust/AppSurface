@@ -681,6 +681,19 @@ The v1 contract assumes selected test projects use VSTest and are already instru
 
 Exclusive projects always run first, in stable input order, so resource-sensitive suites do not wait for an ordinary parallel batch to drain. The remaining projects use input order by default. For repositories with enough projects for long-tail timing to matter, pass `--schedule longest-first` so non-exclusive projects with longer prior durations start first after exclusive projects complete. The first run usually has no timing history and keeps unknown projects in input order; later runs can reuse the previous output directory's `timings.json` automatically.
 
+#### Longest-first timing estimates
+
+The scheduler uses each project's active command time from the previous [timings file](#coverage-run-artifacts).
+For one test process it uses the interval from `startMs` to `finishMs`. For [split projects](#coverage-run-test-hosts)
+it combines the listing and host intervals, counts overlaps once and leaves out gaps between commands.
+It rounds down to whole seconds after combining the intervals. A project that waited ten minutes for
+a slot and ran for thirty seconds contributes a thirty-second estimate to the next run.
+
+The plan records this estimate in `scheduledSeconds`, bounded by the previous project's elapsed `seconds`.
+Older rows and rows without complete, valid command intervals use `seconds` directly. A split row needs
+one unfiltered listing and one listing per host. Explicit priorities and exclusive projects keep their
+precedence. To measure an entire run, use the elapsed time of the coverage command.
+
 #### Resource capacities for shared test environments
 
 Use resource capacities when selected projects or test hosts share a bounded external service such as one database or browser pool. A capacity applies across all applicable workloads in one `coverage run` invocation. Separate invocations have separate budgets and do not coordinate with one another. An unsplit project is one workload, regardless of its test count.
@@ -1186,7 +1199,7 @@ Pitfalls:
 - **The project's JUnit file is removed when the hosts' files cannot be combined**, for example when one is not JUnit XML. The run prints `Test hosts: Junit results for <project> could not be combined` and publishes no JUnit file for that project, so `--no-clean` cannot leave an earlier run's file in its place.
 - **Automatic hang diagnostics read one results directory.** When a host fails, the last-started-test summary comes from the first failing host whose tests started. A host that stopped with `ASCOV146` before its tests started is skipped, unless every failing host did.
 - **A crash can leave a `bin.host-<name>-<id>` directory in the project directory.** It is safe to delete when no coverage run is active.
-- **A project's `seconds` in `timings.json` includes scheduling waits, including host and resource waits.** In a parallel run that is longer than the same project would take alone, and `--schedule longest-first` reads that value on the next run.
+- **A project's `seconds` in `timings.json` includes host and resource waits.** Use the [longest-first timing estimate](#longest-first-timing-estimates) to understand how command time affects the next run's order.
 - **A test that depends on the literal directory name `bin` in its own base path sees `bin.host-<name>-<id>` instead.** Read the name from the path, or keep that test out of hosted projects.
 - **More hosts is not always faster.** Each host is a full test process with its own children. Measure before raising `--test-host-parallelism` above the default.
 

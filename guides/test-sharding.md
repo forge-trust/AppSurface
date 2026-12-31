@@ -148,8 +148,10 @@ before composing the imported report. Aggregate-only and supplementary policies 
 
 The [workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInWorkflowTests.cs)
 prepare each history only through the last required stage. A source-only case can borrow the
-patch checkout without running capture, composition or acceptance. Publish prerequisite payloads
-in the case's own store before testing replacement. For transport faults, copy the original native
+patch checkout without running capture, composition or acceptance. Read completed baseline payloads
+once per directory. For a receipt fault, replace the receipt in a private copy of the file map
+before publishing it. The case's own marker and store must describe the altered bytes. Tests
+of replacement still publish a healthy generation first. For transport faults, copy the original native
 capture before changing any bytes. Run the clean verification before the source-change probe
 on the same accepted generation and check its files after each read.
 
@@ -354,6 +356,12 @@ Use one compiler log to check that both restore warnings and standard-output not
 out of the JSON result. For staged programs, check direct selection with ordinary inventory
 and owner expansion with a response file. Both must bind each program to the shared seed
 without pulling the other program into its compilation.
+
+For [explicit fixture owners](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyFixturePlan.cs),
+request only staged files. Selecting an ordinary source too can hide a missed batch. Check the
+inventory and batch counts, each owner's classification and the separate compilation for each group.
+Keep one sibling out of the request and prove that it participates in binding without producing a result.
+
 An explicit reference and one created by a build target can share this setup. Keep the case
 where restore first reveals the target separate so the initial traversal must stop and replan.
 Check the two-framework ordering restore once with no response files. A separate graph
@@ -425,7 +433,8 @@ collections on the two existing xUnit threads. The `native-consumer` host runs
 that need exclusive access to process state. These fixtures can share a successful `dotnet --info`
 identity only when their local [SDK pin](https://github.com/forge-trust/AppSurface/blob/main/global.json), launcher, environment and command options
 match. Changes to the pin or SDK search paths require live queries. Recheck binary hashes, Git
-state and configuration on every capture.
+state and configuration on every capture. Prepare the [Git copy inventory](../tests/ForgeTrust.AppSurface.Testing/TestGitCommandRunner.cs)
+after creating the comparison commit. Each case still gets private files, objects, refs and index.
 When a test only advances the comparison ref, copy the template's empty child commit with
 the repository. Update the private ref from the expected baseline without checking out another
 branch. For queue tests, create the archive and receipt once, then check their bytes after

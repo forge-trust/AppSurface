@@ -123,7 +123,9 @@ The [project graph](./PathPolicyProjectGraph.cs) indexes dependencies and consum
 
 The [capture plan](./PathPolicyCapturePlan.cs) orders all pending owners, including fallbacks, before grouping eligible selections. [Compiler capture](./PathPolicyCompilerBatch.cs) recomputes the plan when restore or the batch filter changes the graph. The validator groups compatible SDK projects by target framework, lockfile and consumer import settings. Within a group, it batches owners that do not depend on one another. Independent consumers can share a dependency build. Each batch restores its dependency graph and builds with up to four MSBuild nodes.
 
-Within one snapshot and configuration, the [compiler workspace](./PathPolicyCompilation.cs) caches completed captures by absolute project path and target framework. A project selected both directly and as a fallback uses one capture per framework. Fallback alone neither admits a project to a batch nor expands the set of requested sources. An empty compiler response leaves the cache entry open for individual capture. Metadata references are shared only within one completed batch because a later build can overwrite a dependency at the same path.
+Within one snapshot and configuration, the [compiler workspace](./PathPolicyCompilation.cs) caches completed captures by absolute project path and target framework. A project selected through several routes uses one capture per framework. An empty compiler response leaves the cache entry open for individual capture. Metadata references are shared only within one completed batch because a later build can overwrite a dependency at the same path.
+
+The [fixture plan](./PathPolicyFixturePlan.cs) identifies the compiler owner for each requested mapped or declared group. These owners can enter the same checked batches as directly selected projects, even when no ordinary compile item was requested. Each group still binds separately against its owner's model. Unrequested siblings participate in binding and produce findings only when the owner is expanded. A nearest-project fallback alone cannot enter a batch or expand the source selection.
 
 The SDK's default source glob can pick up generated assembly attributes from a nested project's `obj` directory. Before starting batches, the [validator](./PathPolicyCompilerBatch.cs) captures enclosing projects individually, working from the outermost directory inward. It follows references on both sides of the overlap, so an unselected parent still builds through its actual caller. The plan includes [explicit fixture owners and nearest projects](./PathPolicyCompilation.cs) for sources missing from evaluation. Compiler inputs still determine which late sources belong to each project. When one build requires both projects, MSBuild controls the reference order. Such projects should exclude nested build outputs from their source globs.
 
@@ -1275,9 +1277,10 @@ if the CLI stops bundling the provider. The tamper fixture override cannot suppl
 The [child protocol tests](../../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceChildProtocolCoverageTests.cs)
 serialize real process and pipe checks.
 
-Optional
-`--coverage-schedule-timings <timings.json>` forwards duration hints to `coverage run --schedule-timings`;
-both `run` and `collect-coverage` resolve relative hint paths against the caller's current directory before
+The optional `--coverage-schedule-timings <timings.json>` forwards duration hints to the
+[longest-first scheduler](../../Cli/ForgeTrust.AppSurface.Cli/README.md#longest-first-timing-estimates).
+Preserve the listing and test command offsets so the next run can exclude queue time.
+Both `run` and `collect-coverage` resolve relative hint paths against the caller's current directory before
 starting collection in the selected repository. Use an absolute path when invoking from automation.
 Without history, projects without a priority retain their input order.
 

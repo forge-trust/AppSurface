@@ -175,10 +175,12 @@ internal static partial class PathPolicyCompilation
         PathPolicyStagedPrograms.AddMappings(snapshotRoot, fixtures);
         var fixturePlan = new PathPolicyFixturePlan(snapshotRoot, fixtures, requestedByFullPath.ContainsKey,
             graph.Projects, expandedProjectPaths);
-        var selectedKeys = projectSelections.Select(item => item.Key).ToArray();
-        // An explicit mapping takes precedence over the nearest project, even for nested builds.
+        // Staged sources require their owner's compiler model even without a direct Compile hit.
+        // Admit those owners to the same checked batches without expanding their source selections.
+        var selectedKeys = projectSelections.Select(item => item.Key).Union(fixturePlan.Owners).ToArray();
+        // A nearest project is only a candidate until its actual compiler inputs claim the source.
         unclaimed.ExceptWith(fixtures.Keys);
-        var fallbackKeys = fixturePlan.Owners.Union(LateCaptureKeys(graph, unclaimed)).ToArray();
+        var fallbackKeys = LateCaptureKeys(graph, unclaimed).ToArray();
         options.ReportProgress?.Invoke($"capturing {selectedKeys.Length} selected project contexts and {scriptSelections.Count} file-based entries");
         if (options.SolutionBuild is { } solutionBuild)
         {
