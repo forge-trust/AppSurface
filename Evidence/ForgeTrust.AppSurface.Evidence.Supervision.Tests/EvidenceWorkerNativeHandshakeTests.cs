@@ -6,9 +6,72 @@ using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 
-/// <summary>Exercises worker handshake rejection through actual unprivileged Linux Unix sockets.</summary>
+/// <summary>Exercises worker control socket ownership on Unix and handshake rejection on Linux.</summary>
 public sealed class EvidenceWorkerNativeHandshakeTests
 {
+    [UnixSocketFact]
+    public async Task CancelledConnectClosesTheTransferredSocketBeforeSend()
+    {
+        using var listener = new LocalListener();
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        var handle = socket.SafeHandle;
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            EvidenceLinuxWorkerSupervisor.OpenControlStreamAsync(socket, listener.Path,
+                (_, _) => throw new InvalidOperationException("Unexpected send after cancellation."), caller.Token));
+
+        Assert.True(handle.IsClosed);
+        Assert.False(listener.Listener.Poll(0, SelectMode.SelectRead));
+    }
+
+    [UnixSocketFact]
+    public async Task RejectedRequestClosesTheStreamWithoutSendingBytes()
+    {
+        using var listener = new LocalListener();
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        NetworkStream? connected = null;
+
+        var rejection = await Assert.ThrowsAsync<EvidenceAdmissionException>(() =>
+            EvidenceLinuxWorkerSupervisor.OpenControlStreamAsync(socket, listener.Path, (stream, token) =>
+            {
+                connected = stream;
+                return EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(stream, 123, 456, new { op = "stop" }, token);
+            }, deadline.Token));
+
+        Assert.Equal("ASEVD402", rejection.Code);
+        Assert.NotNull(connected);
+        Assert.False(connected.CanWrite);
+        using var peer = await listener.Listener.AcceptAsync(deadline.Token);
+        Assert.Equal(0, await peer.ReceiveAsync(new byte[1].AsMemory(), SocketFlags.None, deadline.Token));
+    }
+
+    [UnixSocketFact]
+    public async Task SuccessfulSendTransfersTheLiveReplyStreamToTheCaller()
+    {
+        using var listener = new LocalListener();
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var handle = socket.SafeHandle;
+        using var stream = await EvidenceLinuxWorkerSupervisor.OpenControlStreamAsync(socket, listener.Path,
+            (channel, token) => EvidenceLinuxWorkerSupervisor.WriteControlRequestAsync(channel, 123, 123, new { op = "stop" }, token),
+            deadline.Token);
+        using var peer = await listener.Listener.AcceptAsync(deadline.Token);
+        using var server = new NetworkStream(peer, ownsSocket: false);
+        var expected = "{\"op\":\"stop\"}\n"u8.ToArray();
+        var received = new byte[expected.Length];
+        await server.ReadExactlyAsync(received, deadline.Token);
+        Assert.Equal(expected, received);
+        await server.WriteAsync("{\"ok\":true}\n"u8.ToArray(), deadline.Token);
+        var reply = await EvidenceLinuxWorkerSupervisor.ReadControlResponseAsync(stream, deadline.Token);
+        Assert.True(reply.GetProperty("ok").GetBoolean());
+
+        stream.Dispose();
+        Assert.True(handle.IsClosed);
+    }
+
     [LinuxUnprivilegedSocketFact]
     public async Task ConnectAsync_RejectsAnUnprivilegedPeerBeforeSendingReady()
     {

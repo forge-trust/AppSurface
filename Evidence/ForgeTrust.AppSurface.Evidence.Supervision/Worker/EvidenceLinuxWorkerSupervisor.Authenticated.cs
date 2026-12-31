@@ -144,17 +144,36 @@ internal sealed partial class EvidenceLinuxWorkerSupervisor
         var path = _socketPath;
 #endif
         var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        NetworkStream? stream = null;
-        try
+        return await OpenControlStreamAsync(socket, path, SendAsync, cancellationToken).ConfigureAwait(false);
+
+        Task SendAsync(NetworkStream stream, CancellationToken token)
         {
-            await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
-            var peerPid = RequireRootPeer(socket);
+            var peerPid = RequireRootPeer(stream.Socket);
 #if EVIDENCE_PRIVATE_N04
             // Retain the PID observed on this exact connection for the isolated fixture only.
             Console.Error.WriteLine(FormattableString.Invariant($"{LinuxSlotNegativeObservation.BrokerPeerPrefix}{peerPid}"));
 #endif
+            return WriteControlRequestAsync(stream, _brokerPid, peerPid, request, token);
+        }
+    }
+
+    /// <summary>Owns a fresh Unix socket until the request succeeds and the caller takes the response stream.</summary>
+    /// <remarks>This transport helper grants no admission. The worker checks the live peer and pinned broker
+    /// in its private send operation before writing any bytes. Failure at either stage closes the connection.</remarks>
+    /// <param name="socket">Unconnected socket whose ownership transfers on entry.</param>
+    /// <param name="path">Unix endpoint for this request.</param>
+    /// <param name="send">Operation on the connected stream, using the original cancellation token.</param>
+    /// <param name="cancellationToken">Deadline shared by connection and send.</param>
+    /// <returns>The caller-owned stream, still open for the reply.</returns>
+    internal static async Task<NetworkStream> OpenControlStreamAsync(Socket socket, string path,
+        Func<NetworkStream, CancellationToken, Task> send, CancellationToken cancellationToken)
+    {
+        NetworkStream? stream = null;
+        try
+        {
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
             stream = new NetworkStream(socket, ownsSocket: true);
-            await WriteControlRequestAsync(stream, _brokerPid, peerPid, request, cancellationToken).ConfigureAwait(false);
+            await send(stream, cancellationToken).ConfigureAwait(false);
             return stream;
         }
         catch

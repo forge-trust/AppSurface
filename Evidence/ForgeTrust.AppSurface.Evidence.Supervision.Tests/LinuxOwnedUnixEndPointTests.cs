@@ -353,15 +353,15 @@ public sealed class LinuxOwnedUnixEndPointTests
             catch (Exception error) when (SupervisionCleanup.Recoverable(error)) { failure ??= error; }
         }
     }
+}
 
-    // Unsupported platforms are explicitly skipped. A skipped case is not an executed socket regression.
-    private sealed class UnixSocketFactAttribute : FactAttribute
+/// <summary>Runs local socket regressions on supported Unix hosts without claiming worker qualification.</summary>
+internal sealed class UnixSocketFactAttribute : FactAttribute
+{
+    public UnixSocketFactAttribute()
     {
-        public UnixSocketFactAttribute()
-        {
-            if (!Socket.OSSupportsUnixDomainSockets
-                || !(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()))
-                Skip = "Requires supported unprivileged UNIX sockets; no kernel custody acceptance is claimed.";
-        }
+        if (!Socket.OSSupportsUnixDomainSockets
+            || !(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()))
+            Skip = "Requires supported unprivileged UNIX sockets; no kernel custody acceptance is claimed.";
     }
 }
