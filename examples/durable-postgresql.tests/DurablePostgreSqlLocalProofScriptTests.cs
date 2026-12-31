@@ -17,7 +17,7 @@ public sealed class DurablePostgreSqlLocalProofScriptTests
         var script = File.ReadAllText(scriptPath);
 
         Assert.Contains("check-prerequisites.sh", script, StringComparison.Ordinal);
-        Assert.Contains("postgres:16.5@sha256:", script, StringComparison.Ordinal);
+        Assert.Contains("postgres:16.16@sha256:", script, StringComparison.Ordinal);
         Assert.Contains("durable schema apply", script, StringComparison.Ordinal);
         Assert.Contains("APPSURFACE_DURABLE_MIGRATION_CONNECTION", script, StringComparison.Ordinal);
         Assert.Contains("Durable/configure-postgresql-roles.sql", script, StringComparison.Ordinal);

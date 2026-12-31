@@ -3,7 +3,7 @@ set -euo pipefail
 set -m
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-POSTGRES_IMAGE="postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877"
+POSTGRES_IMAGE="postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
 DATABASE_NAME="appsurface_durable_example"
 CONTAINER_NAME="appsurface-durable-proof-$$"
 MIGRATION_OWNER_ROLE="appsurface_durable_owner"
@@ -158,7 +158,7 @@ else
   PUBLISH_ARGUMENT="127.0.0.1::5432"
 fi
 
-printf '[run-local-proof] starting disposable PostgreSQL 16.5\n'
+printf '[run-local-proof] starting disposable PostgreSQL 16.16\n'
 run_foreground docker run --detach --rm \
   --name "$CONTAINER_NAME" \
   --env POSTGRES_PASSWORD="$POSTGRES_ADMIN_PASSWORD" \

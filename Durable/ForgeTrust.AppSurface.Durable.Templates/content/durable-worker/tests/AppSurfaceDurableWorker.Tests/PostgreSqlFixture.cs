@@ -894,7 +894,7 @@ internal sealed class PostgreSqlFixture : IAsyncDisposable
             FixtureBudgets.ImagePull).ConfigureAwait(false);
         if (pull.ExitCode != 0 || pull.StandardOutputTruncated || pull.StandardErrorTruncated)
         {
-            throw new InvalidOperationException("The pinned PostgreSQL 16.5 image could not be acquired within the 300-second pull budget.");
+            throw new InvalidOperationException("The pinned PostgreSQL 16.16 image could not be acquired within the 300-second pull budget.");
         }
     }
 

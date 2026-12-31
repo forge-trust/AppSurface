@@ -13,12 +13,12 @@ PostgreSQL transaction, and when process-loss recovery must use explicit leases,
 and provider-safety policy. Choose a larger workflow platform for arbitrary deterministic replay, child workflows, or
 unbounded fan-out. PostgreSQL is this provider's sole durable truth.
 
-The verified database floor is PostgreSQL 16+; default verification and strict CI tests are pinned to PostgreSQL 16.5 via `postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877`.
+The verified database floor is PostgreSQL 16+; default verification and strict CI tests are pinned to PostgreSQL 16.16 via `postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084`.
 
 For a new .NET 10 application with an externally activated Work-only host, use the
 [Durable worker start guide](../../start-here/durable-worker.md) and
 [`ForgeTrust.AppSurface.Durable.Templates`](../ForgeTrust.AppSurface.Durable.Templates/README.md). The generated
-Docker-backed proof owns a disposable database and uses the pinned PostgreSQL 16.5 image; an ordinary host run still
+Docker-backed proof owns a disposable database and uses the pinned PostgreSQL 16.16 image; an ordinary host run still
 requires operator-owned schema, StoreId, epoch, and complete role-manifest setup. For continuous processing, retain
 the explicit `AddWorkerHost()` route in [Run a worker host](#run-a-worker-host).
 

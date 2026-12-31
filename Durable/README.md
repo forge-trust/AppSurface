@@ -225,7 +225,7 @@ application explicitly adds one bounded polling host through
 continuous activation. It adds no public endpoint, dashboard, or automatic migration.
 
 The minimum supported PostgreSQL compatibility floor is PostgreSQL 16 or newer (`server_version_num >= 160000`); CI and default strict proof
-use `postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877`.
+use `postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084`.
 
 ## Slice 7 discovery and reconciliation
 

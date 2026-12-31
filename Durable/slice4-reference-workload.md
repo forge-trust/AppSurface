@@ -18,7 +18,7 @@ certifies child Work process loss after an effect permit.
 
 Historically, this workload also executes against
 `postgres:17.5@sha256:aadf2c0696f5ef357aa7a68da995137f0cf17bad0bf6e1f17de06ae5c769b302` for preserved evidence.
-Current default strict verification uses `postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877`.
+Current default strict verification uses `postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084`.
 Use a disposable database. The workload exercises the forward-only Flow protocol introduced through `0003_flow_protocol`,
 but the current provider schema must be applied through `0012_work_execution_policy.sql` and the compatible package
 reader/writer floor is schema 12; child Work discovery remains the capability introduced by

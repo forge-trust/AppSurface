@@ -26,7 +26,7 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 internal static class DurableTestContainer
 {
     /// <summary>The PostgreSQL image, pinned by digest so every run uses the same server build.</summary>
-    internal const string Image = "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
+    internal const string Image = "postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084";
 
     /// <summary>How long a container may take to start before the start is cancelled.</summary>
     internal static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(60);

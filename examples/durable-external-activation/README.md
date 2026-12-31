@@ -81,7 +81,7 @@ installed schema and epoch and does not apply migrations or grants.
 
 ## Executable local first start
 
-This walkthrough creates a disposable PostgreSQL 16.5 database, applies schema version 11 explicitly, configures the
+This walkthrough creates a disposable PostgreSQL 16.16 database, applies schema version 11 explicitly, configures the
 canonical four-role boundary, accepts one typed Work item, then wakes the passive host and verifies the persisted
 result. Run the commands from the repository root in one Bash session so exported configuration and the receipt
 remain available to later steps. The walkthrough uses only loopback ports and Docker's `trust` authentication for
@@ -115,7 +115,7 @@ set -euo pipefail
 PG_CONTAINER="appsurface-durable-activation-$(openssl rand -hex 8)"
 PG_CONTAINER_CREATED=0
 POSTGRES_PORT="${APPSURFACE_DURABLE_LOCAL_PORT:-54329}"
-POSTGRES_IMAGE='postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877'
+POSTGRES_IMAGE='postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084'
 HOST_PROJECT='examples/durable-external-activation/DurableExternalActivationExample.csproj'
 HOST_DLL='examples/durable-external-activation/bin/Release/net10.0/DurableExternalActivationExample.dll'
 BASE_URL='http://127.0.0.1:5080'

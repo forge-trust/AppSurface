@@ -23,7 +23,7 @@ internal sealed class DurablePreflightArtifactProof
     private const string ProviderRecipePath = "contentFiles/any/any/configure-postgresql-roles.sql";
     private const string ProofKind = "issue-845-exact-package-disposable-postgresql-consumer";
     private const string ProofSuccessMarker = "issue-845-proof=passed";
-    private const string PostgresImage = "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
+    private const string PostgresImage = "postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084";
     private const string OwnerRole = "appsurface_durable_owner";
     private const string StoreId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaa8450";
     private const string ActiveEpoch = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbb8450";
