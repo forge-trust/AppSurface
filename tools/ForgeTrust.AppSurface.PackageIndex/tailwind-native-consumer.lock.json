@@ -6,23 +6,23 @@
         "type": "Direct",
         "requested": "[0.0.0-ci.local, )",
         "resolved": "0.0.0-ci.local",
-        "contentHash": "ALZ/5QNE+lXuA2vY8jZHOeiGrxaEMJxH2UCIfLzcjxb0garSgb/KxUHmdehU2bIokK+JYu2ircyQmH24Ig1RAQ==",
+        "contentHash": "NsjmDc9fnPrmBQnRNfHI+1h/MALayKoTWIYloI2sbBg4S+8sTR0706AxmuknIS/ze9dzsW2uHcTmRuB2PxBUmQ==",
         "dependencies": {
-          "CliWrap": "3.12.0",
+          "CliWrap": "3.12.1",
           "ForgeTrust.AppSurface.Core": "0.0.0-ci.local"
         }
       },
       "CliWrap": {
         "type": "Transitive",
-        "resolved": "3.12.0",
-        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
+        "resolved": "3.12.1",
+        "contentHash": "hUtOhrMFX0glcTicUsW4q/J4gK3RnvMItSgKyCTOu+zdcZ6OV4qHbqSO9reetHFtX3yCI9AuvRp328BHaIC+PQ=="
       },
       "ForgeTrust.AppSurface.Core": {
         "type": "Transitive",
         "resolved": "0.0.0-ci.local",
-        "contentHash": "GQM4UVwW/wjOOjPhocDMzXrEfSxa2eLPMusCZ4Bbk4IRykMd5gdV247PXDFnT3pknIhFx3TQ3FYtql5lr/JtVA==",
+        "contentHash": "Mqk4nWg2QFl0UqQBFVEN9u2+BWmuoS+g7hmIICShPwWKv8SSX8GqYo+EZCkgFbOGdXNzd8ZfhYcRXYZUZEJmLA==",
         "dependencies": {
-          "CliWrap": "3.12.0",
+          "CliWrap": "3.12.1",
           "Microsoft.Extensions.DependencyInjection": "10.0.16",
           "Microsoft.Extensions.DependencyInjection.Abstractions": "10.0.16",
           "Microsoft.Extensions.Hosting": "10.0.16",

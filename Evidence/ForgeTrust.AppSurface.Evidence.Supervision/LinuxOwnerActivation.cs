@@ -236,6 +236,10 @@ internal sealed class LinuxOwnerActivation : IDisposable
 
     /// <summary>Gets the generation derived from the actual current systemd unit, not from request JSON.</summary>
     internal Guid RunId { get; }
+#if EVIDENCE_PRIVATE_OWNER
+    /// <summary>Gets the original owner process start ticks for independent private fixture readback.</summary>
+    internal ulong OwnerStartTicks => _identity.SampledFacts.Stat.StartTimeTicks;
+#endif
     /// <summary>Gets the actual selected owner name.</summary>
     internal LinuxUnitName Unit => LinuxUnitName.Create(LinuxUnitRole.Owner, RunId);
     /// <summary>Gets the original job remainder after rechecking live owner/guard and independent lifetime.</summary>

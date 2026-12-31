@@ -1,3 +1,7 @@
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N13 || EVIDENCE_PRIVATE_N14
+#define OBSERVE_WORKER_PHASE
+#endif
+
 using System.Security.Cryptography;
 
 using ForgeTrust.AppSurface.Evidence.Contracts;
@@ -147,14 +151,14 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
         return group;
     }
 
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
-    private Task<bool>? _cancellationPhase;
+#if OBSERVE_WORKER_PHASE
+    private Task<bool>? _workerPhase;
 
     /// <summary>Requires the on-time first phase frame from this worker's original stderr collector.</summary>
     /// <remarks>The READY handler owns this wait. A missing frame never triggers a signal.</remarks>
-    internal async Task WaitForCancellationPhaseAsync(CancellationToken token)
+    internal async Task WaitForWorkerPhaseAsync(CancellationToken token)
     {
-        var phase = _cancellationPhase ?? throw LinuxSystemdBackend.InvalidControl();
+        var phase = _workerPhase ?? throw LinuxSystemdBackend.InvalidControl();
         if (!await phase.WaitAsync(token).ConfigureAwait(false))
             throw LinuxSystemdBackend.InvalidControl();
     }
@@ -273,6 +277,18 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
         return new(completion.Task);
     }
 
+#if EVIDENCE_PRIVATE_N10 || EVIDENCE_PRIVATE_N15
+    // A private start hold still owns the original bus connection. The caller disposes
+    // this temporary identity without publishing it as the started worker.
+    private async Task<LinuxProcessIdentity> CapturePendingLeaderAsync(CancellationToken token)
+    {
+        var running = await WaitForRunningMainAsync(_recipe!, ct => _backend!.ReadUnitAsync(Unit, ct),
+            RequireOutputNotFailed, token).ConfigureAwait(false);
+        return LinuxProcessIdentity.CaptureWorker(running.MainPid, _accountData.WorkerUid,
+            _accountData.WorkerGid, Unit, token);
+    }
+#endif
+
     private async Task StartCoreAsync(CancellationToken token)
     {
         try
@@ -285,7 +301,9 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
             _outputDeadline.CancelAfter(_owner.Remaining);
             _pipes = LinuxOutputPipes.Create();
 #if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09
-            _cancellationPhase = _pipes.ObserveCancellationPhase();
+            _workerPhase = _pipes.ObserveWorkerPhase(LinuxAllocationCancellation.PhaseFrame(LinuxRunWorkspace.SlotCase));
+#elif EVIDENCE_PRIVATE_N13 || EVIDENCE_PRIVATE_N14
+            _workerPhase = _pipes.ObserveWorkerPhase(System.Text.Encoding.ASCII.GetBytes(ActivatedFrame));
 #elif EVIDENCE_PRIVATE_N12
             _pipes.ObserveDescendant();
 #endif
@@ -320,6 +338,8 @@ internal sealed partial class LinuxWorkerProcess : IAsyncDisposable
                     Interlocked.Exchange(ref _dispatchAttempted, 1); // Before ambiguous OS I/O.
 #if EVIDENCE_PRIVATE_N10
                     return HoldStartReplyAsync(_backend.StartWorkerAsync(_recipe, ct), ct);
+#elif EVIDENCE_PRIVATE_N15
+                    return HoldPendingOwnerStartAsync(_backend.StartWorkerAsync(_recipe, ct), ct);
 #else
                     return _backend.StartWorkerAsync(_recipe, ct);
 #endif

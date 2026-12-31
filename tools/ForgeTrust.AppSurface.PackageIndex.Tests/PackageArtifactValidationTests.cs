@@ -15,7 +15,7 @@ public sealed partial class PackageArtifactValidationTests : IDisposable
     // Keep fixture expectations independent of the production StableDocsDependencyContract.
     private const string AngleSharpVersion = "1.11.4";
     private const string AngleSharpCssVersion = "1.6.2";
-    private const string HtmlSanitizerVersion = "11.0.103";
+    private const string HtmlSanitizerVersion = "11.0.113";
     private const string StableDocsDependencyElements = $"""
         <dependency id="AngleSharp" version="[{AngleSharpVersion}]" />
         <dependency id="AngleSharp.Css" version="[{AngleSharpCssVersion}]" />

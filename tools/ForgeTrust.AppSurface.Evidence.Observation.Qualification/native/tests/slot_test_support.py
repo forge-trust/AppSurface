@@ -129,3 +129,32 @@ def shutdown_members(case, members, data, descriptor):
         members["logs/n01.stderr"] += (encode(failure, lf=True)
             + b"ASEVD410: The protected empty Observation execution or final cleanup could not be established."
               b" Fix: use an explicit mode and supported protected worker. See start-here/evidencehost.md.\n")
+
+
+OWNERS = ("N13", "N14", "N15")
+
+
+def owner_members(case, members, descriptor):
+    """Independent phase and terminal records, including a skipped same-generation restart for N15."""
+    pending, suspended = case == "N15", case == "N14"
+    if pending:
+        del members["negative-descriptor.json"]
+    common = dict(control=case, generation=GENERATION, owner_pid=124, owner_ticks=987123,
+                  worker_pid=123, worker_ticks=987654)
+    phase = dict(common, schema="issue779-owner-phase-v1", source=descriptor["subject_revision"],
+                 base=descriptor["base_revision"], workflow=descriptor["workflow_identity"],
+                 entry_sha256=descriptor["entry_sha256"], policy_sha256=POLICY, accounts=list(ACCOUNT_IDS),
+                 descriptor_sha256=None if pending else digest(members["negative-descriptor.json"]),
+                 phase="pending-start" if pending else "activated",
+                 pending_job="/org/freedesktop/systemd1/job/17" if pending else None)
+    members["logs/n01.stderr"] = encode(phase, lf=True)
+    end = 130_000_000 if suspended else 15_000_000
+    retry = dict(before_us=9_000_000, after_us=16_000_000, condition=False, new_exec=False)
+    terminal = dict(common, schema="issue779-owner-terminal-v1", phase_sha256=digest(members["logs/n01.stderr"]),
+                    owner_unit=f"appsurface-evidence-owner-{GENERATION}.service", worker_unit=descriptor["unit"],
+                    binds_to=True, after=True, guard_inode=1234, signal=19 if suspended else 9, active_us=10_000_000,
+                    signal_us=14_000_000, suspended_us=129_000_000 if suspended else None, joined_us=end+500_000,
+                    owner_exit_us=end, result="timeout" if suspended else "signal", code=2, status=15 if suspended else 9,
+                    worker_exit_us=end+50_000, groups_empty=True, retry=retry if pending else None, native_authority=False)
+    members["logs/observer.stdout"] = encode(terminal, lf=True)
+    members["logs/observer.stderr"] = b""

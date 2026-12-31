@@ -320,11 +320,13 @@ public sealed partial class AlpineResolutionTests
         await Reject(KeycloakFailureCode.DigestMismatch, () => Acquire(fixture.Trust));
     }
 
-    /// <summary>Reopen must derive the ARM64 exception from the same independently authorized synthetic base.</summary>
-    [Fact]
-    public async Task ReopenRevalidatesCorrettoBeforeGrantingTheModuleException()
+    /// <summary>Reopen must derive the module allowance from the same independently authorized synthetic base.</summary>
+    [Theory]
+    [InlineData("arm64", Arm64ModuleBytes)]
+    [InlineData("amd64", Amd64ModuleBytes)]
+    public async Task ReopenRevalidatesCorrettoBeforeGrantingTheModuleException(string architecture, long currentSize)
     {
-        using var fixture = new Candidate("arm64", ModuleLayer(CurrentSize + 5));
+        using var fixture = new Candidate(architecture, ModuleLayer(currentSize + 5));
         var first = Journal(fixture);
         using var candidate = await Preview(fixture, first);
         var directory = fixture.Path("corretto");
@@ -336,7 +338,7 @@ public sealed partial class AlpineResolutionTests
         await Reject(KeycloakFailureCode.ProvenanceRejected, () =>
             KeycloakSecurity.ReopenRuntimeAsync(directory, plan.ResolutionDigest!, denied, first));
         using var reopened = await KeycloakSecurity.ReopenRuntimeAsync(directory, plan.ResolutionDigest!, fixture.Trust, first);
-        Assert.Equal(CurrentSize + 5, reopened.Corretto!.Modules.Length);
+        Assert.Equal(currentSize + 5, reopened.Corretto!.Modules.Length);
         Assert.Equal(plan.Corretto!.Modules.Sha256, reopened.Corretto.Modules.Sha256);
     }
 

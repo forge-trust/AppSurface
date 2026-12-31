@@ -469,11 +469,17 @@ internal sealed class LinuxEmptyObservationControlServer
                     // or unjoined task can outlive its existing request and worker deadline.
                     if (committedReady)
                     {
-                        await _worker.WaitForCancellationPhaseAsync(io.Token).ConfigureAwait(false);
+                        await _worker.WaitForWorkerPhaseAsync(io.Token).ConfigureAwait(false);
                         var identity = _worker.RequireWorker(io.Token);
                         var checkpoint = _workspace.CaptureAllocationCheckpoint(_owner, _accounts, io.Token);
                         AllocationSignal = LinuxAllocationCancellation.Send(_worker, identity, _owner, io.Token);
                         AllocationCheckpoint = checkpoint;
+                    }
+#elif EVIDENCE_PRIVATE_N13 || EVIDENCE_PRIVATE_N14
+                    if (operation == EvidenceControlOperation.Ready)
+                    {
+                        await _worker.WaitForWorkerPhaseAsync(io.Token).ConfigureAwait(false);
+                        _worker.ReportActivatedWorker(io.Token);
                     }
 #endif
                 }

@@ -140,7 +140,7 @@ public sealed partial class RealmAdoptionTests
             return Task.FromResult(true);
         }
 
-        public Task<bool> StopAndVerifyAsync(CancellationToken token)
+        public Task<bool> StopAndVerifyAsync(bool transferVerified, CancellationToken token)
         {
             Stopped = true;
             if (fault == "stop-error") throw new InvalidOperationException(Credentials.AdminPassword);

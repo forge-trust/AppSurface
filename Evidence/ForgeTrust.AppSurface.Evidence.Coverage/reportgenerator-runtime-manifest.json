@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "component": "ReportGenerator",
-  "version": "5.6.4",
+  "version": "5.6.5",
   "targetFramework": "net10.0",
   "entryPoint": "ReportGenerator.dll",
   "files": [
@@ -63,15 +63,15 @@
     },
     {
       "path": "ReportGenerator.Core.dll",
-      "sha256": "c57310e2f429b858090133df877db2871aec36108614fb5a80bbef955bd253d3"
+      "sha256": "db6a9a8359bba1409c941b9f2b5eedabd8cd7193d1f50fef1d652b12446f7275"
     },
     {
       "path": "ReportGenerator.Core.xml",
-      "sha256": "e5f9224b7781cab2c4f1b9379b51da193de1244940eab163d107378a793962ba"
+      "sha256": "d67fde7e97f72f1a37a7d4afcfb397d4ce99d6817bc41ce59dfed09f57305775"
     },
     {
       "path": "ReportGenerator.DotnetCorePluginLoader.dll",
-      "sha256": "ac9951fb23fc40cd8cea577b3bd9a5e8d50b37af45a7a5926d3bc7ecb1bf9ea4"
+      "sha256": "28b58e60a13f1f9ad766a5e654e87438ddfed4eaf23dca4e1f6d6321cf0bc95b"
     },
     {
       "path": "ReportGenerator.DotnetCorePluginLoader.xml",
@@ -79,19 +79,19 @@
     },
     {
       "path": "ReportGenerator.MSBuild.dll",
-      "sha256": "f2d66eb2fadb2e2d4f99b3cdf400662c5574c262bc75fe85357fd776ef0144cb"
+      "sha256": "88261e5281e4861a26f8657615d141bf01a1c93ecaf525799a523745e3450509"
     },
     {
       "path": "ReportGenerator.deps.json",
-      "sha256": "ca74d2b6425a82fc5b3d305a630aae4bd9aa316a70245d86dbaef938cd2edde3"
+      "sha256": "1a990b839725bf848ee52cb0e24e36f0b4a08060f6375013e796d9e53a77b88a"
     },
     {
       "path": "ReportGenerator.dll",
-      "sha256": "71936dcdee69636275f957106e7292cf34ff80ef3b7b687d24106d7632418ec4"
+      "sha256": "61e6a1efadec243c5aded5423a5e8f6f74f9bb2f97ac0e34307e9b0e414774c3"
     },
     {
       "path": "ReportGenerator.exe",
-      "sha256": "8d1ddc4349073087f575298ef114b187874f4a8dac01e47dce8244ea89214a56"
+      "sha256": "34743d4ff5c809da67248ec70ebb492415923ff72b64e2c1d95c3798cf3245d4"
     },
     {
       "path": "ReportGenerator.runtimeconfig.json",

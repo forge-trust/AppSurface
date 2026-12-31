@@ -7,10 +7,11 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak;
 
 /// <summary>
 /// In-memory evidence measured from the authorized runtime archive. A final image must retain
-/// every compressed layer in order, every uncompressed diff ID and the original regular file.
+/// its platform, every compressed layer in order, every uncompressed diff ID and the original regular file.
 /// No recipe field, image label or local tag supplies this evidence.
 /// </summary>
-internal sealed record CorrettoBase(ImmutableArray<string> Layers, ImmutableArray<string> DiffIds, ObservedFile Modules, string? JavaHome)
+internal sealed record CorrettoBase(string Platform, ImmutableArray<string> Layers, ImmutableArray<string> DiffIds,
+    ObservedFile Modules, string? JavaHome)
 {
     internal const string Home = "usr/lib/jvm/java-21-amazon-corretto";
     internal const string ModulePath = Home + "/lib/modules";
@@ -25,10 +26,10 @@ internal sealed record CorrettoBase(ImmutableArray<string> Layers, ImmutableArra
         && header[257..263].SequenceEqual("ustar\0"u8)
         && header[345..500].IndexOfAnyExcept((byte)0) < 0;
 
-    /// <summary>Reject substituted, missing, reordered and recompressed layers before granting any member allowance.</summary>
+    /// <summary>Require the measured platform and ordered layers before granting any member allowance.</summary>
     internal void RequirePrefix(string platform, JsonElement layers, ImmutableArray<string> diffIds)
     {
-        if (platform != "linux/arm64" || !diffIds.AsSpan().StartsWith(DiffIds.AsSpan())
+        if (platform != Platform || !diffIds.AsSpan().StartsWith(DiffIds.AsSpan())
             || !LayerDigests(layers).AsSpan().StartsWith(Layers.AsSpan()))
             throw new InvalidDataException("Image does not retain the verified Corretto base.");
     }
@@ -51,7 +52,7 @@ internal sealed class CorrettoModuleCheck(CorrettoBase? expected)
     internal bool AllowInLayer(int layer) => !seen && (expected is null || expected.Modules.Layer == layer);
 
     /// <summary>Complete only after the reader verifies every blob, layer budget and diff ID.</summary>
-    internal CorrettoBase? Finish(JsonElement layers, ImmutableArray<string> diffIds, string? javaHome,
+    internal CorrettoBase? Finish(string platform, JsonElement layers, ImmutableArray<string> diffIds, string? javaHome,
         IReadOnlyDictionary<string, ObservedFile> merged)
     {
         if (unresolved.Count != 0)
@@ -60,7 +61,7 @@ internal sealed class CorrettoModuleCheck(CorrettoBase? expected)
             || OciReader.Ancestors(modules.Path).Any(p => !merged.TryGetValue(p, out var parent) || parent.Type != "directory")
             || (expected is not null && (modules != expected.Modules || javaHome != expected.JavaHome)))
             throw new InvalidDataException("Corretto modules differ from the verified base.");
-        return expected is null ? new(CorrettoBase.LayerDigests(layers), diffIds, modules, javaHome) : null;
+        return expected is null ? new(platform, CorrettoBase.LayerDigests(layers), diffIds, modules, javaHome) : null;
     }
 
     /// <summary>

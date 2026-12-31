@@ -26,6 +26,16 @@ internal sealed record EvidenceAllocationFailureDiagnostic(EvidenceAllocationPha
 /// <remarks>The qualification executable has no Trusted or producer dispatch path.</remarks>
 internal static partial class EvidenceObservationWorkerExecution
 {
+#if EVIDENCE_PRIVATE_N13 || EVIDENCE_PRIVATE_N14
+    private static async Task HoldActivatedWorkerAsync(EvidenceLinuxWorkerSupervisor worker, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        Console.Error.Write(LinuxWorkerProcess.ActivatedFrame);
+        await Task.Delay(worker.JobRemaining, token).ConfigureAwait(false);
+        throw new InvalidOperationException("The private owner fixture outlived its job allowance.");
+    }
+#endif
+
     private static async Task<EvidenceManifest> RunAuthenticatedAsync(EvidenceLinuxWorkerSupervisor worker,
         CancellationToken callerCancellation, Action<EvidenceAllocationFailureDiagnostic>? diagnosticSink)
     {
@@ -102,6 +112,11 @@ internal static partial class EvidenceObservationWorkerExecution
                 throw new EvidenceAdmissionException("ASEVD409", "Fresh output allocation or activation failed.");
             }
 
+#if EVIDENCE_PRIVATE_N13 || EVIDENCE_PRIVATE_N14
+            // Only an authenticated worker with a real activated slot can reach this point.
+            // Keep the original job bound. Returning from the hold cannot authorize collection.
+            await HoldActivatedWorkerAsync(worker, callerCancellation).ConfigureAwait(false);
+#endif
             workerPhase = LinuxObservationWorkerPhase.Cleanup;
             var (ownedWorkStopped, cleanupCompleted) = await StopAndOpenCollectionAsync(
                 execution, budget, admission.LatchFailure).ConfigureAwait(false);

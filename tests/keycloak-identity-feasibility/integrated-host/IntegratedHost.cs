@@ -65,7 +65,9 @@ internal static class IntegratedHost
             resolutionSha256 = launch.Plan.ResolutionDigest,
             contextDigest = launch.Context.Digest,
             sourceImage = new { source.Platform, source.Index, source.PlatformManifest, source.ConfigDigest, source.DiffIds },
+            inputImages = launch.Inspection.InputImages,
             image = launch.Inspection.Image,
+            theme = review.Profile.ThemeName,
             entrypoint = launch.Plan.Recipe.EntrypointPath,
             launchDigest = HarborLaunchDigest(review.Profile),
             wrapperSha256 = review.Profile.EntrypointSha256,
@@ -74,6 +76,7 @@ internal static class IntegratedHost
         });
         await beforeStart(projection, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
+        launch.Context.Verify(cancellationToken);
         return await run.RunAsync(builder.Build(), cancellationToken);
     }
 

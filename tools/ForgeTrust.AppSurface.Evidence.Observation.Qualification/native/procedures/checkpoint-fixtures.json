@@ -1,7 +1,4 @@
 {
-  "None": {
-    "scriptSha256": "6bea4883a8a9225dec12eb20f5522b28d53b31274f25c0092ed7e5c81c83093f"
-  },
   "N04": {
     "scriptSha256": "4db536d59f41f46b828777e6d55677bb52c8c6cef2c4fdd6308f7201a0de43b3"
   },
@@ -28,5 +25,17 @@
   },
   "N12": {
     "scriptSha256": "9ce8bdef59026a702bab9096d64f660172a86b825e0744d4bd0faa2d79c19904"
+  },
+  "N13": {
+    "scriptSha256": "b775103f1be851f3816da10f6e113b2705361c264019f5b641c099c55dfa8c4d"
+  },
+  "N14": {
+    "scriptSha256": "b71bfc7c048a3ada32cdfa72d9a507d6c58c920df6bd797e2c023545113fa978"
+  },
+  "N15": {
+    "scriptSha256": "9f37bfac1671a99bb7d0479fb39827ec03ca05358f6f1c3483083e3739c30983"
+  },
+  "None": {
+    "scriptSha256": "6bea4883a8a9225dec12eb20f5522b28d53b31274f25c0092ed7e5c81c83093f"
   }
 }

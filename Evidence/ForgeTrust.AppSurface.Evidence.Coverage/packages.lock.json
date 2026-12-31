@@ -4,15 +4,15 @@
     "net10.0": {
       "CliWrap": {
         "type": "Direct",
-        "requested": "[3.12.0, )",
-        "resolved": "3.12.0",
-        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
+        "requested": "[3.12.1, )",
+        "resolved": "3.12.1",
+        "contentHash": "hUtOhrMFX0glcTicUsW4q/J4gK3RnvMItSgKyCTOu+zdcZ6OV4qHbqSO9reetHFtX3yCI9AuvRp328BHaIC+PQ=="
       },
       "ReportGenerator": {
         "type": "Direct",
-        "requested": "[5.6.4, )",
-        "resolved": "5.6.4",
-        "contentHash": "l7ws50ruKc0+Y8DTEA24aenfhP0rNgF9NWfg1fWo/dtiIddZY0i9c99FNf40rKXBIuI4+SboMgS81l9p3Db9Vw=="
+        "requested": "[5.6.5, )",
+        "resolved": "5.6.5",
+        "contentHash": "r3GuvEOhjj3P+i/4lcnj1BI4m/2SGyiD9V8g4Zb6GCrtGp/mdAE0voj9ZsD0i3hPdH9WerzP5WwjwbttuAukhw=="
       },
       "Microsoft.Extensions.Configuration": {
         "type": "Transitive",
@@ -226,7 +226,7 @@
       "forgetrust.appsurface.core": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "Microsoft.Extensions.Hosting": "[10.0.16, )",
           "Microsoft.Extensions.Logging.Console": "[10.0.16, )"
         }

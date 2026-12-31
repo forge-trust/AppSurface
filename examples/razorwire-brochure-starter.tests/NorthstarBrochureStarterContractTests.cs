@@ -175,7 +175,7 @@ public sealed class NorthstarBrochureStarterContractTests
             .Select(element => (Id: element.Attribute("Include")?.Value, Version: element.Attribute("Version")?.Value))
             .OrderBy(reference => reference.Id, StringComparer.Ordinal);
         Assert.Equal(
-            [("CliWrap", "3.12.0"), ("ForgeTrust.RazorWire", "$(RazorWirePackageVersion)")],
+            [("CliWrap", "3.12.1"), ("ForgeTrust.RazorWire", "$(RazorWirePackageVersion)")],
             references);
 
         var module = File.ReadAllText(RepositoryFileLocator.Find(

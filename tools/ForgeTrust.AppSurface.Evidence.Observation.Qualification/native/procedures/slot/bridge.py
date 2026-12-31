@@ -30,6 +30,9 @@ CASE_SETS = {
     "N10": ("N10",),
     "N11": ("N11",),
     "N12": ("N12",),
+    "N13": ("N13",),
+    "N14": ("N14",),
+    "N15": ("N15",),
 }
 QUALIFICATION_ENTRY = "ForgeTrust.AppSurface.Evidence.Observation.Qualification.dll"
 N03_RESULT_PARSER = C1 / "procedures/parsers/check_n03_result.py"
@@ -146,7 +149,12 @@ def load_records(case, capture, source_root, *, deadline):
         return load_modules(paths, capture, source_root, deadline=deadline)["baseline_records"]
     paths["check_slot_identity"] = C1 / "procedures/parsers/check_slot_identity.py"
     paths["private_records"] = HERE / "records-private.py"
-    paths["case_records"] = HERE / ("records-shutdown.py" if case in ("N10", "N11", "N12") else "records-collision.py")
+    if case in ("N13", "N14", "N15"):
+        paths["case_records"] = HERE / "records-owner.py"
+    elif case in ("N10", "N11", "N12"):
+        paths["case_records"] = HERE / "records-shutdown.py"
+    else:
+        paths["case_records"] = HERE / "records-collision.py"
     return load_modules(paths, capture, source_root, deadline=deadline)["case_records"]
 
 
