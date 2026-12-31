@@ -454,7 +454,7 @@ public sealed class CoverageFanInApplicabilityTests(
         AssertV3NotApplicable(applicability.Primary.Branch, changedLines: 0);
         AssertV3NotApplicable(applicability.Composed.Line, changedLines: 0);
         AssertV3NotApplicable(applicability.Composed.Branch, changedLines: 0);
-        using var metadata = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Accepted, "diff-metadata.json")));
+        using var metadata = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Accepted, "diff-metadata.json")));
         Assert.Equal(empty, metadata.RootElement.GetProperty("empty").GetBoolean());
         var changes = metadata.RootElement.GetProperty("changes").EnumerateArray().ToArray();
         if (empty)
