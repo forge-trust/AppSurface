@@ -10,28 +10,40 @@ namespace ForgeTrust.AppSurface.Aspire.Tests;
 /// <summary>Exercises the compiled protected consumer through real plan resolution, preparation and execution.</summary>
 public sealed class EvidenceHostTrustedReleaseTests : IDisposable
 {
+    private const string InvalidEnvelope = "reuse.envelope_invalid";
     private const string Canary = "private-fixture-value";
     private const ReleaseAccess Allowed = ReleaseAccess.ReadTool | ReleaseAccess.ReadSubject | ReleaseAccess.WriteArtifacts;
+
+    // Model separate protected inventory and provider snapshots. Neither reads the candidate plan.
+    private static ReleaseRun ExpectedRun { get; } = new(
+        Repository: "owner/repository", Workflow: "release.yml", RunId: 42, Attempt: 1,
+        TrustedRevision: new string('a', 40), SubjectRevision: new string('b', 40),
+        ToolRootId: "protected-tool", SubjectRootId: "candidate", ArtifactRootId: "retained-output",
+        AssetSha256: EvidenceDigest.Sha256(Encoding.UTF8.GetBytes(Canary)));
+
+    private static ExecutionEnvelope Current { get; } = new(
+        Run: new ReleaseRun(
+            Repository: "owner/repository", Workflow: "release.yml", RunId: 42, Attempt: 1,
+            TrustedRevision: new string('a', 40), SubjectRevision: new string('b', 40),
+            ToolRootId: "protected-tool", SubjectRootId: "candidate", ArtifactRootId: "retained-output",
+            AssetSha256: EvidenceDigest.Sha256(Encoding.UTF8.GetBytes(Canary))),
+        Runner: "linux-x64", Verifier: "asset-release/1", Producer: "asset-digest/1", Access: Allowed, SecretCount: 0);
+
+    private readonly EvidencePlan _expectedPlan = TrustedEvidenceHost.ExpectedPlan(ExpectedRun);
     private readonly string _root = Directory.CreateTempSubdirectory("trusted-evidence-").FullName;
     private readonly MemoryStream _asset = new(Encoding.UTF8.GetBytes(Canary), writable: false);
     private int _opens;
 
-    // Model separate protected inventory and provider snapshots. Neither reads the candidate plan.
-    private static ReleaseRun Expected => new("owner/repository", "release.yml", 42, 1, new string('a', 40),
-        new string('b', 40), "protected-tool", "candidate", "retained-output", EvidenceDigest.Sha256(Encoding.UTF8.GetBytes(Canary)));
-
-    private static ExecutionEnvelope Current => new(
-        new ReleaseRun("owner/repository", "release.yml", 42, 1, new string('a', 40), new string('b', 40),
-            "protected-tool", "candidate", "retained-output", EvidenceDigest.Sha256(Encoding.UTF8.GetBytes(Canary))),
-        "linux-x64", "asset-release/1", "asset-digest/1", Allowed, 0);
+    private EvidencePolicy ExpectedPolicy => Assert.IsType<EvidencePolicy>(_expectedPlan.PolicySnapshot);
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MatchingReleaseChecksTheAssetAndRecordsOnlyTheSupportedClaim(bool observationOnly)
     {
-        var expected = TrustedEvidenceHost.ExpectedPlan(Expected);
-        var submitted = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(expected));
+        var producer = Assert.Single(_expectedPlan.Profile.Producers);
+        Assert.Equal(Current.Producer, $"{producer.Id}/{producer.Version}");
+        var submitted = EvidenceCanonicalJson.Deserialize<EvidencePlan>(EvidenceCanonicalJson.Serialize(_expectedPlan));
         var manifest = await RunAsync(Current, submitted, observationOnly);
 
         Assert.Equal(1, _opens);
@@ -42,68 +54,62 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
         Assert.Equal(EvidenceEnvelopeStatus.ValidatedNotAttested, manifest.EnvelopeStatus);
         Assert.Equal(observationOnly ? EvidenceClaimKind.ObservationOnly : EvidenceClaimKind.ReleaseComplete, manifest.ClaimKind);
         Assert.Equal(observationOnly ? EvidenceClaimEligibility.Informational : EvidenceClaimEligibility.ReleaseGate, manifest.Eligibility);
-        Assert.True(EvidenceManifestBuilder.Verify(expected, manifest));
-        Assert.Equal(!observationOnly, EvidenceManifestBuilder.VerifyForGate(expected, manifest));
-        Assert.DoesNotContain(Canary, Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(manifest)), StringComparison.Ordinal);
+        Assert.True(EvidenceManifestBuilder.Verify(_expectedPlan, manifest));
+        Assert.Equal(!observationOnly, EvidenceManifestBuilder.VerifyForGate(_expectedPlan, manifest));
+        AssertManifestOmitsCanary(manifest);
 
-        var nextAttempt = TrustedEvidenceHost.ExpectedPlan(Expected with { Attempt = 2 });
+        var nextAttempt = TrustedEvidenceHost.ExpectedPlan(ExpectedRun with { Attempt = 2 });
         Assert.False(EvidenceManifestBuilder.Verify(nextAttempt, manifest));
     }
 
-    [Theory]
-    [InlineData("policy", "reuse.envelope_invalid")]
-    [InlineData("scope", "reuse.envelope_invalid")]
-    [InlineData("implementation-version", "reuse.envelope_invalid")]
-    [InlineData("producer-id", "ASEVD303")]
-    [InlineData("resource-id", "ASEVD302")]
-    public async Task InternallyConsistentReplacementCannotSelectTheControlPlane(string change, string code)
-    {
-        var expected = TrustedEvidenceHost.ExpectedPlan(Expected);
-        var policy = expected.PolicySnapshot!;
-        var profile = expected.Profile;
-        var producer = Assert.Single(profile.Producers);
-        var obligation = Assert.Single(profile.Obligations);
-        var resource = Assert.Single(profile.Resources);
-        switch (change)
-        {
-            case "policy":
-                policy = policy with { Version = Canary };
-                break;
-            case "scope":
-                profile = profile with { Scope = EvidenceProfileScope.Targeted };
-                break;
-            case "implementation-version":
-                profile = profile with { Producers = [producer with { Version = "2" }] };
-                break;
-            case "producer-id":
-                profile = profile with
-                {
-                    Producers = [producer with { Id = Canary }],
-                    Obligations = [obligation with { RequiredProducerIds = [Canary] }],
-                };
-                break;
-            case "resource-id":
-                profile = profile with
-                {
-                    Resources = [resource with { Id = Canary }],
-                    Producers = [producer with { RequiredResources = [Canary] }],
-                };
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(change));
-        }
+    [Fact]
+    public Task ChangedPolicyVersionIsRejected() =>
+        AssertReplacementRejectedAsync(ExpectedPolicy with { Version = Canary }, InvalidEnvelope);
 
-        var replacement = new EvidencePlanner().ResolveProfile(policy with { Profiles = [profile] }, profile.Id);
-        Assert.NotEqual(expected.PlanDigest, replacement.PlanDigest);
-        await AssertRejectedBeforeOpenAsync(Current, replacement, code);
+    [Fact]
+    public Task DowngradeToTargetedScopeIsRejected()
+    {
+        var profile = _expectedPlan.Profile with { Scope = EvidenceProfileScope.Targeted };
+        return AssertReplacementRejectedAsync(ExpectedPolicy with { Profiles = [profile] }, InvalidEnvelope);
+    }
+
+    [Fact]
+    public Task ChangedProducerVersionIsRejected()
+    {
+        var producer = Assert.Single(_expectedPlan.Profile.Producers) with { Version = "2" };
+        var profile = _expectedPlan.Profile with { Producers = [producer] };
+        return AssertReplacementRejectedAsync(ExpectedPolicy with { Profiles = [profile] }, InvalidEnvelope);
+    }
+
+    [Fact]
+    public Task SubstitutedProducerIsRejectedEvenWhenTheObligationMatches()
+    {
+        var profile = _expectedPlan.Profile;
+        var replacement = profile with
+        {
+            Producers = [Assert.Single(profile.Producers) with { Id = Canary }],
+            Obligations = [Assert.Single(profile.Obligations) with { RequiredProducerIds = [Canary] }],
+        };
+        return AssertReplacementRejectedAsync(ExpectedPolicy with { Profiles = [replacement] }, "ASEVD303");
+    }
+
+    [Fact]
+    public Task SubstitutedResourceIsRejectedEvenWhenTheProducerRequiresIt()
+    {
+        var profile = _expectedPlan.Profile;
+        var replacement = profile with
+        {
+            Resources = [Assert.Single(profile.Resources) with { Id = Canary }],
+            Producers = [Assert.Single(profile.Producers) with { RequiredResources = [Canary] }],
+        };
+        return AssertReplacementRejectedAsync(ExpectedPolicy with { Profiles = [replacement] }, "ASEVD302");
     }
 
     [Fact]
     public async Task InvalidPolicyReplayKeepsCandidateIdentifiersOutOfDiagnostics()
     {
-        var plan = TrustedEvidenceHost.ExpectedPlan(Expected);
-        var policy = plan.PolicySnapshot! with { ConservativeProfileId = Canary };
-        var draft = plan with
+        var policy = ExpectedPolicy with { ConservativeProfileId = Canary };
+        var draft = _expectedPlan with
         {
             PolicySnapshot = policy,
             PolicyDigest = EvidenceDigest.CanonicalSha256(policy),
@@ -125,67 +131,72 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
         await AssertRejectedBeforeOpenAsync(Current with { Run = previous }, TrustedEvidenceHost.ExpectedPlan(previous));
     }
 
-    [Theory]
-    [InlineData("repository")]
-    [InlineData("workflow")]
-    [InlineData("run")]
-    [InlineData("attempt")]
-    [InlineData("trusted-revision")]
-    [InlineData("subject-revision")]
-    [InlineData("tool-root")]
-    [InlineData("subject-root")]
-    [InlineData("artifact-root")]
-    [InlineData("asset-digest")]
-    public async Task ExecutionIdentityMustMatchTheIndependentlyExpectedRun(string field)
-    {
-        var run = Current.Run;
-        var changed = field switch
-        {
-            "repository" => run with { Repository = "owner/Repository" },
-            "workflow" => run with { Workflow = Canary },
-            "run" => run with { RunId = 43 },
-            "attempt" => run with { Attempt = 2 },
-            "trusted-revision" => run with { TrustedRevision = new string('c', 40) },
-            "subject-revision" => run with { SubjectRevision = new string('c', 40) },
-            "tool-root" => run with { ToolRootId = Canary },
-            "subject-root" => run with { SubjectRootId = Canary },
-            "artifact-root" => run with { ArtifactRootId = Canary },
-            "asset-digest" => run with { AssetSha256 = new string('d', 64) },
-            _ => throw new ArgumentOutOfRangeException(nameof(field)),
-        };
-        await AssertRejectedBeforeOpenAsync(Current with { Run = changed }, TrustedEvidenceHost.ExpectedPlan(Expected));
-    }
+    [Fact]
+    public Task RepositoryCaseChangeIsRejected() => AssertRunRejectedAsync(Current.Run with { Repository = "owner/Repository" });
 
-    [Theory]
-    [InlineData("missing")]
-    [InlineData("runner")]
-    [InlineData("verifier")]
-    [InlineData("producer")]
-    [InlineData("missing-access")]
-    [InlineData("extra-access")]
-    [InlineData("unknown-projection")]
-    [InlineData("secret")]
-    public async Task ExecutionRequiresExactlyTheProtectedCapabilities(string field)
-    {
-        var changed = field switch
-        {
-            "missing" => null,
-            "runner" => Current with { Runner = Canary },
-            "verifier" => Current with { Verifier = Canary },
-            "producer" => Current with { Producer = Canary },
-            "missing-access" => Current with { Access = Allowed & ~ReleaseAccess.ReadSubject },
-            "extra-access" => Current with { Access = Allowed | (ReleaseAccess)8 },
-            "unknown-projection" => Current with { SecretCount = null },
-            "secret" => Current with { SecretCount = 1 },
-            _ => throw new ArgumentOutOfRangeException(nameof(field)),
-        };
-        await AssertRejectedBeforeOpenAsync(changed, TrustedEvidenceHost.ExpectedPlan(Expected));
-    }
+    [Fact]
+    public Task DifferentWorkflowIsRejected() => AssertRunRejectedAsync(Current.Run with { Workflow = Canary });
+
+    [Fact]
+    public Task DifferentRunIsRejected() => AssertRunRejectedAsync(Current.Run with { RunId = 43 });
+
+    [Fact]
+    public Task DifferentAttemptIsRejected() => AssertRunRejectedAsync(Current.Run with { Attempt = 2 });
+
+    [Fact]
+    public Task DifferentTrustedRevisionIsRejected() => AssertRunRejectedAsync(Current.Run with { TrustedRevision = new string('c', 40) });
+
+    [Fact]
+    public Task DifferentSubjectRevisionIsRejected() => AssertRunRejectedAsync(Current.Run with { SubjectRevision = new string('c', 40) });
+
+    [Fact]
+    public Task DifferentToolRootIsRejected() => AssertRunRejectedAsync(Current.Run with { ToolRootId = Canary });
+
+    [Fact]
+    public Task DifferentSubjectRootIsRejected() => AssertRunRejectedAsync(Current.Run with { SubjectRootId = Canary });
+
+    [Fact]
+    public Task DifferentArtifactRootIsRejected() => AssertRunRejectedAsync(Current.Run with { ArtifactRootId = Canary });
+
+    [Fact]
+    public Task DifferentAssetDigestIsRejected() => AssertRunRejectedAsync(Current.Run with { AssetSha256 = new string('d', 64) });
+
+    [Fact]
+    public Task MissingEnvelopeIsRejected() =>
+        AssertRejectedBeforeOpenAsync(null, _expectedPlan);
+
+    [Fact]
+    public Task DifferentRunnerIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { Runner = Canary }, _expectedPlan);
+
+    [Fact]
+    public Task DifferentVerifierIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { Verifier = Canary }, _expectedPlan);
+
+    [Fact]
+    public Task DifferentProducerIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { Producer = Canary }, _expectedPlan);
+
+    [Fact]
+    public Task MissingReadAccessIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { Access = Allowed & ~ReleaseAccess.ReadSubject }, _expectedPlan);
+
+    [Fact]
+    public Task AdditionalAccessIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { Access = Allowed | (ReleaseAccess)8 }, _expectedPlan);
+
+    [Fact]
+    public Task UnknownSecretCountIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { SecretCount = null }, _expectedPlan);
+
+    [Fact]
+    public Task ProjectedSecretIsRejected() =>
+        AssertRejectedBeforeOpenAsync(Current with { SecretCount = 1 }, _expectedPlan);
 
     [Fact]
     public async Task MatchingButIncompleteRunFactsCannotAuthorizeARelease()
     {
-        var run = Expected;
+        var run = ExpectedRun;
         ReleaseRun[] invalid =
         [
             run with { Repository = "" },
@@ -199,13 +210,12 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
             run with { SubjectRevision = new string('g', 40) },
             run with { AssetSha256 = Canary },
         ];
-        var plan = TrustedEvidenceHost.ExpectedPlan(run);
-        foreach (var incomplete in invalid)
+        await Assert.AllAsync(invalid, async incomplete =>
         {
             var error = await Assert.ThrowsAsync<ArgumentException>(() => TrustedEvidenceHost.RunAsync(
-                incomplete, Current with { Run = incomplete }, plan, OpenAsync, Options));
+                incomplete, Current with { Run = incomplete }, _expectedPlan, OpenAsync, Options));
             Assert.DoesNotContain(Canary, error.ToString(), StringComparison.Ordinal);
-        }
+        });
         Assert.Equal(0, _opens);
     }
 
@@ -213,8 +223,8 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
     public async Task ObservationRequestCannotSkipTheRequiredVerification()
     {
         var failure = await Assert.ThrowsAsync<EvidenceHostException>(() =>
-            RunAsync(null, TrustedEvidenceHost.ExpectedPlan(Expected), observationOnly: true));
-        Assert.Equal("reuse.envelope_invalid", failure.Code);
+            RunAsync(null, _expectedPlan, observationOnly: true));
+        Assert.Equal(InvalidEnvelope, failure.Code);
         Assert.Equal(0, _opens);
     }
 
@@ -222,7 +232,7 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
     public async Task CancellationBeforePreparationPreventsAssetAccess()
     {
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => TrustedEvidenceHost.RunAsync(
-            Expected, Current, TrustedEvidenceHost.ExpectedPlan(Expected), OpenAsync, Options,
+            ExpectedRun, Current, _expectedPlan, OpenAsync, Options,
             cancellationToken: new CancellationToken(canceled: true)));
         Assert.Equal(0, _opens);
     }
@@ -232,25 +242,21 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
     {
         using var caller = new CancellationTokenSource();
         using var input = new CancellingAsset(caller);
-        var plan = TrustedEvidenceHost.ExpectedPlan(Expected);
-
-        var manifest = await TrustedEvidenceHost.RunAsync(Expected, Current, plan,
+        var manifest = await TrustedEvidenceHost.RunAsync(ExpectedRun, Current, _expectedPlan,
             _ => ValueTask.FromResult<Stream>(input), Options, cancellationToken: caller.Token);
 
         Assert.True(caller.IsCancellationRequested);
         Assert.False(input.CanRead);
         Assert.Equal(EvidenceProducerOutcome.Cancelled, Assert.Single(manifest.ProducerResults).Outcome);
         Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
-        Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, manifest));
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(_expectedPlan, manifest));
     }
 
     [Fact]
     public async Task SuccessfulDigestCannotOverrideFailedAssetCleanup()
     {
         using var input = new FailingCloseAsset();
-        var plan = TrustedEvidenceHost.ExpectedPlan(Expected);
-
-        var manifest = await TrustedEvidenceHost.RunAsync(Expected, Current, plan,
+        var manifest = await TrustedEvidenceHost.RunAsync(ExpectedRun, Current, _expectedPlan,
             _ => ValueTask.FromResult<Stream>(input), Options);
 
         Assert.False(input.CanRead);
@@ -258,28 +264,27 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
         Assert.False(manifest.Metrics.CleanupCompleted);
         Assert.Contains("reuse.cleanup_failed", manifest.Metrics.CleanupDiagnostic, StringComparison.Ordinal);
         Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
-        Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, manifest));
-        Assert.DoesNotContain(Canary, Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(manifest)), StringComparison.Ordinal);
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(_expectedPlan, manifest));
+        AssertManifestOmitsCanary(manifest);
     }
 
     [Fact]
     public async Task ResourceFailureCannotProjectExceptionTextOrCloseTheObligation()
     {
-        var plan = TrustedEvidenceHost.ExpectedPlan(Expected);
-        var manifest = await TrustedEvidenceHost.RunAsync(Expected, Current, plan,
+        var manifest = await TrustedEvidenceHost.RunAsync(ExpectedRun, Current, _expectedPlan,
             _ => ValueTask.FromException<Stream>(new IOException(Canary)), Options);
 
         Assert.Equal(EvidenceProducerOutcome.Unavailable, Assert.Single(manifest.ProducerResults).Outcome);
         Assert.Empty(manifest.ClosedObligationIds);
-        Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, manifest));
-        Assert.DoesNotContain(Canary, Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(manifest)), StringComparison.Ordinal);
+        Assert.False(EvidenceManifestBuilder.VerifyForGate(_expectedPlan, manifest));
+        AssertManifestOmitsCanary(manifest);
     }
 
     [Fact]
     public async Task MatchingOnlyTheUnreadSuffixCannotSatisfyTheAssetCheck()
     {
         _asset.Position = 1;
-        var expected = Expected with { AssetSha256 = EvidenceDigest.Sha256(_asset.ToArray().AsSpan(1)) };
+        var expected = ExpectedRun with { AssetSha256 = EvidenceDigest.Sha256(_asset.ToArray().AsSpan(1)) };
         var plan = TrustedEvidenceHost.ExpectedPlan(expected);
         var manifest = await TrustedEvidenceHost.RunAsync(expected, Current with { Run = expected }, plan, OpenAsync, Options);
 
@@ -292,7 +297,7 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
     [Fact]
     public async Task FailedDigestCheckWithholdsTheClaimAndKeepsInputOutOfDiagnostics()
     {
-        var expected = Expected with { AssetSha256 = new string('a', 64) };
+        var expected = ExpectedRun with { AssetSha256 = new string('a', 64) };
         var plan = TrustedEvidenceHost.ExpectedPlan(expected);
         var manifest = await TrustedEvidenceHost.RunAsync(expected, Current with { Run = expected }, plan, OpenAsync, Options);
 
@@ -302,7 +307,7 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
         Assert.Equal(EvidenceProducerOutcome.Failed, Assert.Single(manifest.ProducerResults).Outcome);
         Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
         Assert.False(EvidenceManifestBuilder.VerifyForGate(plan, manifest));
-        Assert.DoesNotContain(Canary, Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(manifest)), StringComparison.Ordinal);
+        AssertManifestOmitsCanary(manifest);
     }
 
     private sealed class CancellingAsset(CancellationTokenSource caller) : MemoryStream
@@ -329,7 +334,7 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
     };
 
     private Task<EvidenceManifest> RunAsync(ExecutionEnvelope? current, EvidencePlan plan, bool observationOnly = false) =>
-        TrustedEvidenceHost.RunAsync(Expected, current, plan, OpenAsync, Options, observationOnly);
+        TrustedEvidenceHost.RunAsync(ExpectedRun, current, plan, OpenAsync, Options, observationOnly);
 
     private ValueTask<Stream> OpenAsync(CancellationToken token)
     {
@@ -338,7 +343,20 @@ public sealed class EvidenceHostTrustedReleaseTests : IDisposable
         return ValueTask.FromResult<Stream>(_asset);
     }
 
-    private async Task AssertRejectedBeforeOpenAsync(ExecutionEnvelope? current, EvidencePlan plan, string code = "reuse.envelope_invalid")
+    private static void AssertManifestOmitsCanary(EvidenceManifest manifest) =>
+        Assert.DoesNotContain(Canary, Encoding.UTF8.GetString(EvidenceCanonicalJson.Serialize(manifest)), StringComparison.Ordinal);
+
+    private async Task AssertReplacementRejectedAsync(EvidencePolicy policy, string code)
+    {
+        var replacement = new EvidencePlanner().ResolveProfile(policy, _expectedPlan.Profile.Id);
+        Assert.NotEqual(_expectedPlan.PlanDigest, replacement.PlanDigest);
+        await AssertRejectedBeforeOpenAsync(Current, replacement, code);
+    }
+
+    private Task AssertRunRejectedAsync(ReleaseRun run) =>
+        AssertRejectedBeforeOpenAsync(Current with { Run = run }, _expectedPlan);
+
+    private async Task AssertRejectedBeforeOpenAsync(ExecutionEnvelope? current, EvidencePlan plan, string code = InvalidEnvelope)
     {
         var error = await Assert.ThrowsAsync<EvidenceHostException>(() => RunAsync(current, plan));
         Assert.Equal(code, error.Code);

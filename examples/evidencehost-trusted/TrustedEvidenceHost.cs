@@ -34,7 +34,8 @@ internal static class TrustedEvidenceHost
     private const string Producer = "asset-digest";
     private const string Resource = "release-input";
     private const string Assertion = "digest-matches";
-    private const string Implementation = Producer + "/1";
+    private const string ProducerVersion = "1";
+    private const string Implementation = Producer + "/" + ProducerVersion;
     private const ReleaseAccess Allowed = ReleaseAccess.ReadTool | ReleaseAccess.ReadSubject | ReleaseAccess.WriteArtifacts;
 
     /// <summary>Resolves the fixed release profile and binds its policy version to the protected run and permissions.</summary>
@@ -61,7 +62,7 @@ internal static class TrustedEvidenceHost
     {
         var profile = new EvidenceProfile(Profile, EvidenceProfileScope.Release,
             [new(Resource, "completion", 30, [])],
-            [new(Producer, "custom", "1", [Resource], [Assertion], [], 30)],
+            [new(Producer, "custom", ProducerVersion, [Resource], [Assertion], [], 30)],
             [new("asset-integrity", "release", "Check the selected release asset.", [Producer], Assertion)]);
         var policy = new EvidencePolicy("asset-release", EvidenceDigest.CanonicalSha256(requirements),
             Profile, [profile], [new("all", "**", Profile)]);
