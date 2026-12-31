@@ -11,14 +11,17 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 public sealed class CoverageFanInRuntimeLocatorTests
 {
+    private const string ExpectedVersion = "5.6.5";
+    private const string ExpectedTargetFramework = "net10.0";
+
     [Fact]
     public void ResolveReportGeneratorDllReturnsCompletePinnedAssemblyRelativePayload()
     {
         var locator = new StrictReportGeneratorRuntimeLocator();
         var payload = locator.ResolveRuntime(AppContext.BaseDirectory);
 
-        Assert.Equal("5.6.4", payload.Version);
-        Assert.Equal("net10.0", payload.TargetFramework);
+        Assert.Equal(ExpectedVersion, payload.Version);
+        Assert.Equal(ExpectedTargetFramework, payload.TargetFramework);
         Assert.Equal(GetRuntimeDirectory(AppContext.BaseDirectory), payload.RootDirectory);
         Assert.True(File.Exists(payload.EntryPointPath));
         Assert.True(File.Exists(payload.DependencyManifestPath));
@@ -220,7 +223,7 @@ public sealed class CoverageFanInRuntimeLocatorTests
     }
 
     private static string GetRuntimeDirectory(string assemblyDirectory)
-        => TestPathUtils.PathUnder(assemblyDirectory, "appsurface-coverage-runtime", "reportgenerator", "5.6.4", "net10.0");
+        => TestPathUtils.PathUnder(assemblyDirectory, "appsurface-coverage-runtime", "reportgenerator", ExpectedVersion, ExpectedTargetFramework);
 
     private sealed class TemporaryDirectory(string path) : IDisposable
     {

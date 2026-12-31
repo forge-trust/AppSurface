@@ -20,7 +20,7 @@ downloaded binary before packing its intentional native payload.
 ## CliWrap
 
 - Component: CliWrap
-- Version: `3.12.0`
+- Version: `3.12.1`
 - License: MIT
 - Project: https://github.com/Tyrrrz/CliWrap
 - Packaged payload path: `build/tasks/CliWrap.dll`

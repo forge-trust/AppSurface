@@ -4,7 +4,7 @@ Issue: https://github.com/forge-trust/AppSurface/issues/299
 
 ## Decision
 
-Use [Acornima](https://www.nuget.org/packages/Acornima/1.9.6) for [JavaScript public API harvesting](../../../ForgeTrust.AppSurface.Docs/README.md#javascript-public-api-harvesting).
+Use [Acornima](https://www.nuget.org/packages/Acornima/1.9.7) for [JavaScript public API harvesting](../../../ForgeTrust.AppSurface.Docs/README.md#javascript-public-api-harvesting).
 
 The original spike kept the dependency in `ForgeTrust.AppSurface.Docs.Tests` only while the parser decision was still being proven. The product harvester now references Acornima from `ForgeTrust.AppSurface.Docs`, keeps this probe as regression coverage, and ships third-party notice material with the package.
 
@@ -21,7 +21,7 @@ The original spike kept the dependency in `ForgeTrust.AppSurface.Docs.Tests` onl
 
 | Question | Result |
 | --- | --- |
-| Parser package | `Acornima` `1.9.6` |
+| Parser package | `Acornima` `1.9.7` |
 | Supported ECMAScript version | `ParserOptions.EcmaVersion` supports through `ES17` / `ES2026`, with `Latest` as the default. |
 | Block comment spans | Available through `ParserOptions.OnComment`; `Comment.Range` gives zero-based start/end and `Comment.ContentRange` gives the comment body. |
 | AST node spans | Available on every `Node` through `Start`, `End`, `Range`, and `Location`. |

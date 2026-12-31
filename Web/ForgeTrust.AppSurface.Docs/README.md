@@ -3908,11 +3908,15 @@ The sanitizer update also covers [CSS class filtering](https://github.com/mganss
 and [style element processing](https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-c6vv-7gh5-8942).
 The [Docs allowlist](https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs/Services/AppSurfaceDocsHtmlSanitizer.cs) leaves both of those features disabled.
 
+[HtmlSanitizer 11.0.113](https://github.com/mganss/HtmlSanitizer/releases/tag/v11.0.113)
+also fixes CSS filtering and includes the [nested CSS URL fix](https://github.com/mganss/HtmlSanitizer/security/advisories/GHSA-hghf-74v8-gm74).
+Docs continues to strip inline `style` attributes and `<style>` elements. Keep presentation in the host stylesheet.
+
 The [central package catalog](../../Directory.Packages.props) pins all three dependencies together.
 Existing applications can keep their registration and configuration unchanged.
 
 - `AngleSharp` `[1.11.4]`
-- `HtmlSanitizer` `[11.0.103]`
+- `HtmlSanitizer` `[11.0.113]`
 - `AngleSharp.Css` `[1.6.2]`
 
 Upgrade `HtmlSanitizer`, `AngleSharp`, and `AngleSharp.Css` together. The brackets prevent NuGet from silently selecting a different dependency graph. The [package artifact verification workflow](../../packages/README.md#maintainer-notes) requires every Docs dependency container in a stable package to contain all three exact identities once, rejecting missing, duplicate, versionless, prerelease, or ranged entries. It also restores the freshly packed Docs artifact in an independent locked consumer and records its mapped source configuration, lock file, assets graph, and SHA-512 evidence. [Issue #682](https://github.com/forge-trust/AppSurface/issues/682) established the stable graph verification policy.

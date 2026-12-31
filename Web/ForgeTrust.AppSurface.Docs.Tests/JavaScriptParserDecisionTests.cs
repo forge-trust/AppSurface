@@ -165,7 +165,7 @@ public sealed class JavaScriptParserDecisionTests
             ?? throw new InvalidOperationException("Acornima nuspec metadata was not found.");
         var license = metadata.Element(NuGetNuspecNamespace + "license");
 
-        Assert.Equal("1.9.6", packageVersion);
+        Assert.Equal("1.9.7", packageVersion);
         Assert.Equal("expression", license?.Attribute("type")?.Value);
         Assert.Equal("BSD-3-Clause", license?.Value);
 

@@ -10,9 +10,9 @@
       },
       "CliWrap": {
         "type": "Direct",
-        "requested": "[3.12.0, )",
-        "resolved": "3.12.0",
-        "contentHash": "1nP3DbZV71dsmwEICkv4B+JVaXIcWKba82RDT4/zmYQw5887anaYv4elXwqQUgjvaz+dFimsao0suJRSpqk3qw=="
+        "requested": "[3.12.1, )",
+        "resolved": "3.12.1",
+        "contentHash": "hUtOhrMFX0glcTicUsW4q/J4gK3RnvMItSgKyCTOu+zdcZ6OV4qHbqSO9reetHFtX3yCI9AuvRp328BHaIC+PQ=="
       },
       "coverlet.collector": {
         "type": "Direct",
@@ -448,7 +448,7 @@
       "forgetrust.appsurface.core": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "Microsoft.Extensions.Hosting": "[10.0.16, )",
           "Microsoft.Extensions.Logging.Console": "[10.0.16, )"
         }
@@ -456,7 +456,7 @@
       "forgetrust.appsurface.docs": {
         "type": "Project",
         "dependencies": {
-          "Acornima": "[1.9.6, )",
+          "Acornima": "[1.9.7, )",
           "AngleSharp": "[1.11.4, 1.11.4]",
           "AngleSharp.Css": "[1.6.2, 1.6.2]",
           "ForgeTrust.AppSurface.Auth": "[0.1.0, )",
@@ -468,7 +468,7 @@
           "ForgeTrust.AppSurface.Web": "[0.1.0, )",
           "ForgeTrust.AppSurface.Web.Tailwind": "[0.1.0, )",
           "ForgeTrust.RazorWire": "[0.1.0, )",
-          "HtmlSanitizer": "[11.0.103, 11.0.103]",
+          "HtmlSanitizer": "[11.0.113, 11.0.113]",
           "Markdig": "[1.8.0, )",
           "Microsoft.CodeAnalysis.CSharp": "[5.0.0, )",
           "TextMateSharp": "[3.0.2, )",
@@ -523,7 +523,7 @@
       "forgetrust.appsurface.web.tailwind": {
         "type": "Project",
         "dependencies": {
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "ForgeTrust.AppSurface.Core": "[0.1.0, )"
         }
       },
@@ -541,7 +541,7 @@
         "dependencies": {
           "AngleSharp": "[1.11.4, 1.11.4]",
           "CliFx": "[3.0.1, )",
-          "CliWrap": "[3.12.0, )",
+          "CliWrap": "[3.12.1, )",
           "ForgeTrust.AppSurface.Auth.AspNetCore.DevAuth": "[0.1.0, )",
           "ForgeTrust.AppSurface.Console": "[0.1.0, )",
           "ForgeTrust.AppSurface.Web": "[0.1.0, )",
@@ -551,9 +551,9 @@
       },
       "Acornima": {
         "type": "CentralTransitive",
-        "requested": "[1.9.6, )",
-        "resolved": "1.9.6",
-        "contentHash": "drXiNGY35YBc3hKR/ajaFgU7pS/ZjM0vgr4nzady8Zjte7Rrv2GlX5Dg5/Jy3VmTQ0UHxKl4aghzI82zlnSgtg=="
+        "requested": "[1.9.7, )",
+        "resolved": "1.9.7",
+        "contentHash": "CncfiSNoZk75J0L/YadF9/U8BEEPrwPQTTn6tW3NwP8Abt0i2F1fs4vuCVP9rVUdN8+aKWs0Mia6SugPG8jskw=="
       },
       "AngleSharp.Css": {
         "type": "CentralTransitive",
@@ -572,12 +572,12 @@
       },
       "HtmlSanitizer": {
         "type": "CentralTransitive",
-        "requested": "[11.0.103, 11.0.103]",
-        "resolved": "11.0.103",
-        "contentHash": "b1fY7I03XOSLI20MF9cCl52DSV6iKOOT50VECQvr5pZLh4jPt23i8+k8ndd83aRuwmr7lXwYyRCWjuXD1DDxwg==",
+        "requested": "[11.0.113, 11.0.113]",
+        "resolved": "11.0.113",
+        "contentHash": "qX5rHIm1HbFC2KWNwPIFQ6ZgWxKDBrXWgRw/Nxj4niSyAReamK/Mzkwg1khFNN2KVNxNGTSsf+hyzxeBvWK1SA==",
         "dependencies": {
-          "AngleSharp": "1.11.3",
-          "AngleSharp.Css": "1.6.1"
+          "AngleSharp": "1.11.4",
+          "AngleSharp.Css": "1.6.2"
         }
       },
       "Markdig": {

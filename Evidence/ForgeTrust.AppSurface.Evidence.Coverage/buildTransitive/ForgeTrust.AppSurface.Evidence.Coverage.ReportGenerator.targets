@@ -1,8 +1,9 @@
 <Project>
   <PropertyGroup>
-    <_AppSurfaceCoverageReportGeneratorOutputRoot>appsurface-coverage-runtime/reportgenerator/5.6.4/net10.0</_AppSurfaceCoverageReportGeneratorOutputRoot>
+    <_AppSurfaceCoverageReportGeneratorRuntimePath>reportgenerator/5.6.5/net10.0</_AppSurfaceCoverageReportGeneratorRuntimePath>
+    <_AppSurfaceCoverageReportGeneratorOutputRoot>appsurface-coverage-runtime/$(_AppSurfaceCoverageReportGeneratorRuntimePath)</_AppSurfaceCoverageReportGeneratorOutputRoot>
     <_AppSurfaceCoverageReportGeneratorPackageTargetFramework>net10.0</_AppSurfaceCoverageReportGeneratorPackageTargetFramework>
-    <_AppSurfaceCoverageReportGeneratorPackageRoot>tools/$(_AppSurfaceCoverageReportGeneratorPackageTargetFramework)/any/reportgenerator/5.6.4/net10.0</_AppSurfaceCoverageReportGeneratorPackageRoot>
+    <_AppSurfaceCoverageReportGeneratorPackageRoot>tools/$(_AppSurfaceCoverageReportGeneratorPackageTargetFramework)/any/$(_AppSurfaceCoverageReportGeneratorRuntimePath)</_AppSurfaceCoverageReportGeneratorPackageRoot>
     <_AppSurfaceCoverageReportGeneratorSourceRoot Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' == 'true'">$(PkgReportGenerator)/tools/net10.0</_AppSurfaceCoverageReportGeneratorSourceRoot>
     <_AppSurfaceCoverageReportGeneratorManifestSource Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' == 'true'">$(MSBuildThisFileDirectory)../reportgenerator-runtime-manifest.json</_AppSurfaceCoverageReportGeneratorManifestSource>
     <_AppSurfaceCoverageReportGeneratorSourceRoot Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' != 'true'">$(MSBuildThisFileDirectory)../$(_AppSurfaceCoverageReportGeneratorPackageRoot)</_AppSurfaceCoverageReportGeneratorSourceRoot>
@@ -29,7 +30,9 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(AppSurfaceCoverageReportGeneratorSourceBuild)' != 'true'">
-    <Content Include="$(_AppSurfaceCoverageReportGeneratorSourceRoot)/**/*">
+    <!-- Keep the manifest explicit so a missing file still fails the copy. -->
+    <Content Include="$(_AppSurfaceCoverageReportGeneratorSourceRoot)/**/*"
+             Exclude="$(_AppSurfaceCoverageReportGeneratorManifestSource)">
       <Link>$(_AppSurfaceCoverageReportGeneratorOutputRoot)/%(RecursiveDir)%(Filename)%(Extension)</Link>
       <TargetPath>$(_AppSurfaceCoverageReportGeneratorOutputRoot)/%(RecursiveDir)%(Filename)%(Extension)</TargetPath>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
