@@ -247,6 +247,7 @@ public sealed class VerifierContractTests
         AssertExpectedExitCode(result, expectedExitCode);
         fixture.AssertStageSummaryReason(expectedReason);
         fixture.AssertNoChildrenRemain();
+        fixture.AssertReadinessDelayReaped();
         fixture.AssertFailureEvidenceIsSafe();
     }
 
@@ -614,7 +615,10 @@ public sealed class VerifierContractTests
             startInfo.Environment["TMPDIR"] = TemporaryDirectory;
             startInfo.Environment["VERIFIER_FIXTURE_MODE"] = Mode;
             startInfo.Environment["VERIFIER_FIXTURE_EVENTS"] = EventsPath;
-            var readinessDelayRelease = Mode == "resistant-child-delayed-readiness"
+            // The child can be ready while Bash is still running a foreground probe. An INT
+            // sent to Bash alone can be lost there. Signal the timeout fixture during its
+            // interruptible readiness wait, leaving ordinary timeout tests on the real clock.
+            var readinessDelayRelease = Mode == "resistant-child-delayed-readiness" || (Mode == "timeout" && signal is not null)
                 ? TestPathUtils.PathUnder(Root, "release-readiness-delay")
                 : null;
             if (readinessDelayRelease is not null)
@@ -1141,7 +1145,7 @@ public sealed class VerifierContractTests
               return
             fi
 
-            # Hold one external command open until the test observes the cleanup handler.
+            # Hold the delay until the test sends its signal or completes the repeated-signal check.
             bash -c '
               printf "readiness-delay %s\n" "$$" >> "$VERIFIER_FIXTURE_EVENTS"
               limit=$((SECONDS + 20))
