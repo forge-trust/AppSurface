@@ -1186,7 +1186,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         // Two distinct one-byte files must fit exactly, even when their contents are identical.
         // Following an alias twice would exhaust this budget. Deduplicating by digest would fit in one.
-        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await RepositoryGitChanges.ReadIgnoredDirectoriesAsync(fixture.Root, CancellationToken.None);
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         await LocalEvidenceInputFingerprint.CaptureIgnoredFilesAsync(fixture.Root, files, ignored, 2, CancellationToken.None);
         Assert.Equal(files[TestPathUtils.PathUnder(alias, "dependency")],

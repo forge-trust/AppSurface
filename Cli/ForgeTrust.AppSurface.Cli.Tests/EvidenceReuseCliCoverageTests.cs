@@ -760,13 +760,20 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
             var before = await ExplainAsync(plan);
             Assert.Equal("Miss", before.Status);
             Assert.NotNull(before.ProducerKey);
-            var undeclared = producer with { Inputs = new(["global.json", "sample.slnx", project], []) };
-            var refused = await ExplainAsync(CreatePlan(profile with { Producers = [undeclared] }));
-            Assert.Equal("reuse.reload_unavailable", refused.Reason);
-            Assert.Null(refused.ProducerKey);
-            await File.WriteAllTextAsync(file, original + " ");
-            Assert.NotEqual(before.ProducerKey, (await ExplainAsync(plan)).ProducerKey);
-            await File.WriteAllTextAsync(file, original);
+            // Exercise each settings property once. The missing collector case uses the
+            // same RunSettingsFilePath and fails before the build can change that file.
+            if (hasCollector)
+            {
+                var undeclared = producer with { Inputs = new(["global.json", "sample.slnx", project], []) };
+                var refused = await ExplainAsync(CreatePlan(profile with { Producers = [undeclared] }));
+                Assert.Equal("reuse.reload_unavailable", refused.Reason);
+                Assert.Null(refused.ProducerKey);
+                await File.WriteAllTextAsync(file, original + " ");
+                var edited = await ExplainAsync(plan);
+                Assert.NotNull(edited.ProducerKey);
+                Assert.NotEqual(before.ProducerKey, edited.ProducerKey);
+                await File.WriteAllTextAsync(file, original);
+            }
             Assert.False(Directory.Exists(store));
             Assert.Null(runner.TestArguments);
             var result = await resolver.RunAsync(plan, null, "sample.slnx", TestPathUtils.PathUnder(repository.Root, "run"),
@@ -778,6 +785,8 @@ public sealed class EvidenceReuseCliCoverageTests(EvidenceRepositoryTemplate tem
                 Assert.Contains("ASCOV113", failure.Diagnostic, StringComparison.Ordinal);
                 Assert.Null(runner.TestArguments);
                 var refusedReceipt = Assert.Single(result.Decisions);
+                Assert.Equal(before.ProducerKey, refusedReceipt.ProducerKey);
+                Assert.Equal(original, await File.ReadAllTextAsync(file));
                 Assert.Equal("reuse.inventory-result-not-passed", refusedReceipt.Reason);
                 Assert.Equal("suppressed", refusedReceipt.Publication);
                 queries.AssertRepeatedEvaluation(testOutput);

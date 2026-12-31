@@ -25,10 +25,12 @@ internal readonly record struct ProjectCaptureKey(string ProjectPath, string Tar
 /// <param name="IndividualFirst">Ordered captures required before nested builds can write generated sources.</param>
 /// <param name="Batches">Compatible groups in build order. Any remaining owners load individually on demand.</param>
 /// <param name="RequiresOrderingRestore">Whether the initial inventory needs a restore before the first capture.</param>
+/// <param name="SharedRestoreCandidates">Absolute project paths eligible for a traversal with matching restore properties.</param>
 internal sealed record PathPolicyCapturePlan(
     IReadOnlyList<ProjectCaptureKey> IndividualFirst,
     (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] Batches,
-    bool RequiresOrderingRestore)
+    bool RequiresOrderingRestore,
+    IReadOnlySet<string> SharedRestoreCandidates)
 {
     /// <summary>Orders all pending owners before restricting shared builds to eligible selections.</summary>
     /// <param name="snapshotRoot">Absolute snapshot root for fixture and import policy.</param>
@@ -42,13 +44,27 @@ internal sealed record PathPolicyCapturePlan(
         IReadOnlyList<ProjectCaptureKey> pending, IReadOnlySet<ProjectCaptureKey> eligible, CancellationToken cancellationToken)
     {
         var (first, remaining) = OrderCaptures(pending, graph, cancellationToken);
-        var batches = SelectCompatibleBatches(snapshotRoot, configuration, remaining.Where(eligible.Contains),
-            graph, cancellationToken).ToArray();
+        // The capture import is a global property. Keep it out of the entire build graph
+        // of any owner that relies on its own import or has a nonstandard build context.
+        var individual = graph.IndividualProjects(item =>
+            PathPolicyFixtureFeed.GetPackageFamily(RelativePath(snapshotRoot, item.ProjectPath)) is not null, cancellationToken);
+        var candidates = remaining.Where(item => eligible.Contains(item) && !individual.Contains(item.ProjectPath));
+        var batches = SelectCompatibleBatches(snapshotRoot, configuration, candidates, graph, cancellationToken).ToArray();
 
         // A shared traversal restores all its owners before compiling. Separate builds can reveal an
         // enclosing dependency only after a nested build has already written generated sources.
         var singleBatch = batches.Length == 1 && batches[0].Projects.Length == pending.Count;
-        return new(first, batches, pending.Count > 1 && !singleBatch && graph.NestedProjects.Count > 0);
+        var requiresRestore = pending.Count > 1 && !singleBatch && graph.NestedProjects.Count > 0;
+        var shared = new HashSet<string>(PathComparer);
+        if (requiresRestore)
+        {
+            // Batch owners already restore through a NuGet traversal. An individually compiled
+            // owner can join only when the traversal preserves its project entry point semantics.
+            shared.UnionWith(batches.SelectMany(batch => batch.Projects).Select(key => key.ProjectPath));
+            shared.UnionWith(pending.Select(key => key.ProjectPath).Where(path =>
+                !individual.Contains(path) && graph.Projects[path].CanShareOrderingRestore));
+        }
+        return new(first, batches, requiresRestore, shared);
     }
 
     /// <summary>Orders captures whose default source globs could pick up a nested project's generated attributes.</summary>
@@ -97,13 +113,8 @@ internal sealed record PathPolicyCapturePlan(
         string snapshotRoot, string configuration, IEnumerable<ProjectCaptureKey> selections,
         PathPolicyProjectGraph graph, CancellationToken cancellationToken)
     {
-        // The capture import is a global property. Keep it out of the entire build graph
-        // of any owner that relies on its own import or has a nonstandard build context.
-        var individual = graph.IndividualProjects(item =>
-            PathPolicyFixtureFeed.GetPackageFamily(RelativePath(snapshotRoot, item.ProjectPath)) is not null, cancellationToken);
-        var groups = selections.Where(item => !individual.Contains(item.ProjectPath))
-            .GroupBy(item => PathPolicyBuildSettings.ForCapture(item.ProjectPath, RelativePath(snapshotRoot, item.ProjectPath),
-                configuration, item.TargetFramework));
+        var groups = selections.GroupBy(item => PathPolicyBuildSettings.ForCapture(item.ProjectPath,
+            RelativePath(snapshotRoot, item.ProjectPath), configuration, item.TargetFramework));
         foreach (var group in groups)
         {
             // A reference can drop TargetFramework before early imports. Running the same project as

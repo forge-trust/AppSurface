@@ -13,7 +13,7 @@ internal enum PathPolicyStageKind
 {
     /// <summary>Shared project or file-based item evaluation.</summary>
     Inventory,
-    /// <summary>One discovery or framework query for a project with an automatic response file.</summary>
+    /// <summary>One SDK inventory process for a response-file scope, including direct fallback queries.</summary>
     ResponseFileInventory,
     /// <summary>Restore performed separately to determine build order.</summary>
     Restore,
@@ -270,53 +270,98 @@ internal static partial class PathPolicyCompilation
     private static async Task<PathPolicyProjectGraph> EvaluateProjectsAsync(CompilerWorkspace workspace,
         IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
     {
-        var shared = new List<string>();
-        var inventories = new List<ProjectInventory>(projectPaths.Count);
-        // The SDK can load a response file above the snapshot when invoked on a project directly.
         var responses = new ResponseFileLookup();
+        var ordinary = new List<string>();
+        var entries = new List<(string Project, ResponseFiles Files)>();
         foreach (var project in projectPaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (responses.AppliesTo(project))
-                inventories.Add(await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
+            var files = responses.ForProject(project);
+            if (files == default)
+                ordinary.Add(project);
             else
-                shared.Add(project);
+                entries.Add((project, files));
         }
 
-        if (shared.Count > 0)
-            inventories.AddRange(await EvaluateSharedProjectsAsync(workspace, shared, cancellationToken).ConfigureAwait(false));
-        return new PathPolicyProjectGraph(inventories);
+        // Keep the original capture order even when owners from a scope are interleaved.
+        var evaluated = new Dictionary<string, ProjectInventory>(PathComparer);
+        foreach (var scope in entries.GroupBy(entry => entry.Files, entry => entry.Project))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (scope.Key.CanForward)
+            {
+                var batch = await EvaluateSharedProjectsAsync(workspace, scope.ToArray(), scope.Key, cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (var inventory in batch)
+                    evaluated.Add(inventory.ProjectPath, inventory);
+            }
+            else
+            {
+                foreach (var project in scope)
+                    evaluated.Add(project, await EvaluateResponseFileProjectAsync(workspace, project, cancellationToken).ConfigureAwait(false));
+            }
+        }
+        var shared = ordinary.Count == 0 ? [] : await EvaluateSharedProjectsAsync(workspace,
+            ordinary.ToArray(), default, cancellationToken).ConfigureAwait(false);
+        return new PathPolicyProjectGraph(entries.Select(entry => evaluated[entry.Project]).Concat(shared));
+    }
+
+    /// <summary>The two automatic files applied by MSBuild, in precedence order. Default means neither applies.</summary>
+    /// <param name="DirectoryFile">Nearest Directory.Build.rsp, possibly above the snapshot.</param>
+    /// <param name="ProjectFile">MSBuild.rsp beside the project, never inherited from a parent directory.</param>
+    private readonly record struct ResponseFiles(string? DirectoryFile, string? ProjectFile)
+    {
+        /// <summary>Whether both paths survive MSBuild environment expansion and quoted include parsing literally.</summary>
+        internal bool CanForward => IsLiteral(DirectoryFile) && IsLiteral(ProjectFile);
+
+        private static bool IsLiteral(string? path) => path is null || path.IndexOfAny(['%', '"', '\r', '\n']) < 0;
+
+        /// <summary>Lets the SDK read the original files and nested includes from a private driver directory.</summary>
+        internal async Task WriteForwardsAsync(string directory, CancellationToken token)
+        {
+            // Even a project-only response needs an empty directory response to stop the
+            // driver inheriting an unrelated Directory.Build.rsp from its scratch ancestors.
+            await File.WriteAllTextAsync(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile),
+                DirectoryFile is null ? string.Empty : $"@\"{DirectoryFile}\"", token).ConfigureAwait(false);
+            if (ProjectFile is not null)
+                await File.WriteAllTextAsync(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile),
+                    $"@\"{ProjectFile}\"", token).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Finds automatic MSBuild response files, probing each shared ancestor once per pass.</summary>
     /// <param name="root">Last directory to check, inclusive. Omit for SDK inventory. Solution capture checks only the snapshot.</param>
     private sealed class ResponseFileLookup(string? root = null)
     {
-        private readonly Dictionary<string, bool> _directoryResponses = new(PathComparer);
+        private readonly Dictionary<string, string?> _directoryResponses = new(PathComparer);
 
-        /// <summary>Checks the project's own MSBuild.rsp and the Directory.Build.rsp files in scope.</summary>
-        internal bool AppliesTo(string project)
+        /// <summary>Checks whether solution capture must defer to the project's own command line.</summary>
+        internal bool AppliesTo(string project) => ForProject(project) != default;
+
+        /// <summary>Identifies projects that can share discovery without mixing response properties.</summary>
+        internal ResponseFiles ForProject(string project)
         {
             var directory = Path.GetDirectoryName(project)!;
-            return File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile))
-                || HasDirectoryResponseFile(directory);
+            var local = PathUtils.PathUnder(directory, PathPolicyBuildSettings.ProjectResponseFile);
+            return new(DirectoryResponseFile(directory), File.Exists(local) ? local : null);
         }
 
-        private bool HasDirectoryResponseFile(string directory)
+        private string? DirectoryResponseFile(string directory)
         {
             if (_directoryResponses.TryGetValue(directory, out var found))
                 return found;
 
-            found = File.Exists(PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile))
-                || (!PathComparer.Equals(directory, root) && Path.GetDirectoryName(directory) is { } parent
-                    && HasDirectoryResponseFile(parent));
+            var path = PathUtils.PathUnder(directory, PathPolicyBuildSettings.DirectoryResponseFile);
+            if (File.Exists(path))
+                found = path;
+            else if (!PathComparer.Equals(directory, root) && Path.GetDirectoryName(directory) is { } parent)
+                found = DirectoryResponseFile(parent);
             _directoryResponses.Add(directory, found);
             return found;
         }
     }
 
-    // Automatic response files belong to the command-line entry project. Neither loading
-    // it in a ProjectCollection nor building it beneath a traversal driver reads those switches.
+    // Query the actual entry point when an absolute response path cannot be forwarded literally.
     private static async Task<ProjectInventory> EvaluateResponseFileProjectAsync(CompilerWorkspace workspace,
         string project, CancellationToken cancellationToken)
     {
@@ -346,13 +391,23 @@ internal static partial class PathPolicyCompilation
     }
 
     private static async Task<ProjectInventory[]> EvaluateSharedProjectsAsync(CompilerWorkspace workspace,
-        IReadOnlyCollection<string> projectPaths, CancellationToken cancellationToken)
+        string[] projectPaths, ResponseFiles responses, CancellationToken cancellationToken)
     {
         // Keep project paths out of the MSBuild command line and item syntax. The task
         // shares imports across ordinary projects without running their build targets.
-        var stage = new SdkStage(PathPolicyStageKind.Inventory, StageName("items", Guid.NewGuid().ToString("N")),
-            EvaluationTimeout, "MSBuild item evaluation", workspace.Configuration);
-        var driver = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".proj");
+        var hasResponses = responses != default;
+        var stage = new SdkStage(hasResponses ? PathPolicyStageKind.ResponseFileInventory : PathPolicyStageKind.Inventory,
+            StageName("items", Guid.NewGuid().ToString("N")), EvaluationTimeout, "MSBuild item evaluation",
+            hasResponses ? RelativePath(workspace.SnapshotRoot, projectPaths[0]) : workspace.Configuration,
+            ResolveOwner: detail => projectPaths.Where(path => detail.Contains(path, StringComparison.Ordinal))
+                .Select(path => RelativePath(workspace.SnapshotRoot, path)).FirstOrDefault());
+        var directory = workspace.ScratchRoot;
+        if (hasResponses)
+        {
+            directory = Directory.CreateDirectory(PathUtils.PathUnder(directory, stage.Name)).FullName;
+            await responses.WriteForwardsAsync(directory, cancellationToken).ConfigureAwait(false);
+        }
+        var driver = PathUtils.PathUnder(directory, hasResponses ? "inventory.proj" : stage.Name + ".proj");
         var inputs = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".json");
         var output = PathUtils.PathUnder(workspace.ScratchRoot, stage.Name + ".result.json");
         // MSBuildThisFileDirectory can decode a literal percent sequence in the scratch root.
@@ -368,7 +423,7 @@ internal static partial class PathPolicyCompilation
             </Project>
             """, cancellationToken);
         var request = new PathPolicyInventoryRequest(workspace.SnapshotRoot, workspace.Configuration, projectPaths,
-            workspace.ProjectSettings.DocsOverlayPath);
+            workspace.ProjectSettings.DocsOverlayPath, hasResponses);
         await File.WriteAllTextAsync(inputs, JsonSerializer.Serialize(request), cancellationToken);
         var start = PackedProofProcess.CreateStartInfo(workspace.Dotnet,
             ["msbuild", driver, "-nologo", "-verbosity:quiet", "-target:Inventory"], workspace.SnapshotRoot);

@@ -168,7 +168,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
 
         Assert.Null(recheck.CleanTrackedHead);
         Assert.Equal(100, recheck.Paths.Count);
-        Assert.Equal((await _collector.CollectLocalAsync(_root, head, CancellationToken.None)).SourceDigest, recheck.SourceDigest);
+        Assert.Equal((await _collector.CollectLocalAsync(_root, head, CancellationToken.None, cleanTrackedHead: null)).SourceDigest, recheck.SourceDigest);
     }
 
     [Fact]
@@ -181,6 +181,8 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Write("new.txt", "untracked");
         var pinned = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
         Assert.Equal(head, pinned.CleanTrackedHead);
+        var full = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, cleanTrackedHead: null);
+        Assert.Equal(full.SourceDigest, pinned.SourceDigest);
         var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(head, named.ComparisonCommit);
         Assert.Equal(head, pinned.BaseCommit);
@@ -194,14 +196,38 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
 
         Git("checkout", "-q", "comparison");
         var ahead = CommitAll("next");
+        var inventory = await RepositoryGitChanges.ReadIgnoredDirectoriesAsync(_root, CancellationToken.None);
+        Assert.Equal(ahead, inventory.HeadCommit);
+        Assert.Equal(ahead, await RepositoryGitChanges.ResolveLocalBaseAsync(_root, ahead, CancellationToken.None, inventory));
+        Assert.Equal(head, await RepositoryGitChanges.ResolveLocalBaseAsync(_root, head, CancellationToken.None, inventory));
+        Assert.Equal(head, await RepositoryGitChanges.ResolveLocalBaseAsync(_root, "HEAD^", CancellationToken.None, inventory));
         var advanced = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(ahead, advanced.HeadCommit);
+        var initial = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.Equal(advanced.SourceDigest, initial.SourceDigest);
         Assert.Equal(["new.txt", "other.txt"], advanced.Paths.Select(path => path.Path));
         Git("checkout", "-q", "--detach", head);
         var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(ahead, moved.ComparisonCommit);
         Assert.Equal(head, moved.BaseCommit);
         Assert.Empty(moved.Paths);
+    }
+
+    [Fact]
+    public void IgnoredDirectoryStatus_SeparatesBranchMetadataFromIgnoredPaths()
+    {
+        var head = new string('a', 64);
+        byte[] status = [.. Encoding.UTF8.GetBytes($"# branch.oid {head}\0# branch.head "), 0xff, 0,
+            .. "! folder/Bin/\0? untracked/obj/\0! ignored/\0! folder/obj/log\0"u8];
+        var inventory = RepositoryGitChanges.ParseIgnoredDirectoryStatus(status);
+
+        Assert.Equal(head, inventory.HeadCommit);
+        Assert.Equal(["folder/Bin/", "ignored/"], inventory.Confirmed.Order(StringComparer.Ordinal));
+        Assert.Equal("folder/Bin", Assert.Single(inventory.BuildDirectories));
+        Assert.Null(RepositoryGitChanges.ParseIgnoredDirectoryStatus("# branch.oid (initial)\0"u8).HeadCommit);
+        Assert.Null(RepositoryGitChanges.ParseIgnoredDirectoryStatus("! folder/obj/\0"u8).HeadCommit);
+        Assert.Throws<FormatException>(() => RepositoryGitChanges.ParseIgnoredDirectoryStatus("# branch.oid bad"u8));
+        Assert.Throws<FormatException>(() => RepositoryGitChanges.ParseIgnoredDirectoryStatus("! folder/obj/"u8));
     }
 
     [Fact]
@@ -227,6 +253,27 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
 
         Assert.DoesNotContain("nested/", paths);
         Assert.Contains("nested/ignored.tmp", paths);
+    }
+
+    [Fact]
+    public async Task ListIgnoredPathsAsync_ChecksUnconfirmedParentsAlongsideKnownBuildDirectories()
+    {
+        Initialize();
+        Write(".gitignore", "nested/*.tmp\nbin/\nother/*\n");
+        Write("nested/ignored.tmp", "ignored\n");
+        Write("bin/output.dll", "generated");
+        Write("other/ignored.tmp", "ignored");
+        var inventory = await RepositoryGitChanges.ReadIgnoredDirectoriesAsync(_root, CancellationToken.None);
+
+        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None, inventory);
+
+        Assert.Contains("bin/", inventory.Confirmed);
+        Assert.DoesNotContain("nested/", paths);
+        Assert.Contains("nested/ignored.tmp", paths);
+        Assert.Contains("bin/", paths);
+        Assert.Contains("other/ignored.tmp", paths);
+        var independent = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+        Assert.Equal(independent, paths);
     }
 
     [Fact]

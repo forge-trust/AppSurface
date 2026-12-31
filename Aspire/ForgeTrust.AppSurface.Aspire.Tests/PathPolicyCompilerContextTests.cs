@@ -251,7 +251,7 @@ public sealed class PathPolicyCompilerContextTests
 
         var context = Assert.Single(await scratch.LoadAsync([source], projectSettings: settings));
 
-        Assert.Equal(responseFile ? 2 : 0, scratch.Stages.ResponseFileQueries);
+        Assert.Equal(responseFile ? 1 : 0, scratch.Stages.ResponseFileQueries);
         Assert.Equal(project, context.Owner.EntryPath);
         Assert.Equal("DocsConsumer", GetDeclaredTypeName(context));
         var overlay = settings.GetDocsOverlayArgument(project);
@@ -433,39 +433,36 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(unowned);
     }
 
-    [Theory]
-    [InlineData(CandidatePackageVersion)]
-    [InlineData(PreviousPackageVersion)]
-    public async Task LoadAsync_UsesVerifiedPackageInputsForCompatibilityCompilerCapture(string version)
+    [Fact]
+    public async Task LoadAsync_UsesVerifiedPackageInputsForCandidateAndHistoricalCompilerCaptures()
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
         var packageInputs = TestPathUtils.PathUnder(scratch.Root, "inputs");
-        var isCandidate = version == CandidatePackageVersion;
-        var typeName = isCandidate ? "CandidateConfig" : "HistoricalConfig";
-        WriteCompatibilityPackages(packageInputs, config: (version, typeName));
+        WriteCompatibilityPackages(packageInputs, includeCompilerAssemblies: true);
         var inputs = PathPolicyCompatibilityInputs.Load(packageInputs, CompatibilitySnapshot, "Release", CompatibilityPackageInventory);
-        string[] projects = isCandidate
-            ? ["tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj"]
-            : ["tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj",
-               "tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj"];
+        (string Project, string Version, string TypeName)[] projects =
+        [
+            ("tests/config-key-compatibility/candidate-bootstrap/CandidateBootstrap.csproj", CandidatePackageVersion, "CandidateConfig"),
+            ("tests/config-key-compatibility/previous-consumer/PreviousConsumer.csproj", PreviousPackageVersion, "HistoricalConfig"),
+            ("tests/config-key-compatibility/previous-provider-plugin/PreviousProviderPlugin.csproj", PreviousPackageVersion, "HistoricalConfig"),
+        ];
         using var inventoryReader = File.OpenText(CompatibilityPackageInventory);
         var inventory = ConfigCompatibilityPackageInventory.Read(inventoryReader);
-        var versionProperty = isCandidate
-            ? inventory.Single(package => package.Id == "ForgeTrust.AppSurface.Config").VersionProperty
-            : "AppSurfacePackageVersion";
-        var condition = isCandidate
-            ? string.Join(" Or ", inventory.Select(package => $"'$({package.VersionProperty})' != '[{version}]'"))
-            : $"'$(AppSurfacePackageVersion)' != '[{version}]'";
+        var candidateVersionProperty = inventory.Single(package => package.Id == "ForgeTrust.AppSurface.Config").VersionProperty;
         const string authoredLock = """{"version":1,"dependencies":{"net10.0":{}}}""";
-        var sources = new Dictionary<string, (string Project, string LockFile)>(StringComparer.Ordinal);
-        foreach (var project in projects)
+        var sources = new Dictionary<string, (string Project, string LockFile, string TypeName)>(StringComparer.Ordinal);
+        foreach (var (project, version, typeName) in projects)
         {
             Assert.True(PathPolicyCompatibilityInputs.AppliesTo(project));
             var fixture = Path.GetDirectoryName(project)!;
             var source = TestPathUtils.RelativePath(fixture, "Input.cs").Replace('\\', '/');
             var lockFile = TestPathUtils.PathUnder(snapshot, fixture, "packages.lock.json");
-            sources.Add(source, (project, lockFile));
+            sources.Add(source, (project, lockFile, typeName));
+            var versionProperty = version == CandidatePackageVersion ? candidateVersionProperty : "AppSurfacePackageVersion";
+            var condition = version == CandidatePackageVersion
+                ? string.Join(" Or ", inventory.Select(package => $"'$({package.VersionProperty})' != '[{version}]'"))
+                : $"'$(AppSurfacePackageVersion)' != '[{version}]'";
             WriteFile(snapshot, project, $"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
@@ -499,11 +496,12 @@ public sealed class PathPolicyCompilerContextTests
         var progress = new List<string>();
         var contexts = await scratch.LoadAsync(sources.Keys, reportProgress: progress.Add, projectSettings: settings);
         Assert.Equal(1, preparations);
-        Assert.Equal(1, scratch.Stages.Inventory);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 0, Individual: 3, ForcedCaptures: 0),
+            scratch.Stages);
         Assert.Contains("checking fixture and fallback source ownership", progress);
         Assert.Contains("captured project context 1", progress);
         Assert.Equal(sources.Count, contexts.Count);
-        foreach (var (source, (project, lockFile)) in sources)
+        foreach (var (source, (project, lockFile, typeName)) in sources)
         {
             var context = Assert.Single(contexts, item => item.Path == source);
             Assert.Equal("BootstrapCompilerInput", GetDeclaredTypeName(context));
@@ -708,7 +706,7 @@ public sealed class PathPolicyCompilerContextTests
     }
 
     private static void WriteCompatibilityPackages(string root, string configuration = "Release",
-        (string Version, string TypeName)? config = null)
+        bool includeCompilerAssemblies = false)
     {
         var rows = new List<string>
         {
@@ -721,10 +719,10 @@ public sealed class PathPolicyCompilerContextTests
             {
                 var package = $"{family}/{id}.{version}.nupkg";
                 var path = TestPathUtils.PathUnder(root, package);
-                if (id == "ForgeTrust.AppSurface.Config" && config is { } fixture && fixture.Version == version)
+                if (includeCompilerAssemblies && id == "ForgeTrust.AppSurface.Config")
                 {
                     Directory.CreateDirectory(TestPathUtils.PathUnder(root, family));
-                    WriteConfigCompilerPackage(path, version, fixture.TypeName);
+                    WriteConfigCompilerPackage(path, version, family == "candidate" ? "CandidateConfig" : "HistoricalConfig");
                 }
                 else
                     WriteFile(root, package, package);
@@ -983,7 +981,10 @@ public sealed class PathPolicyCompilerContextTests
         var isolated = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "other", "Other.csproj"), "net10.0");
         ProjectCaptureKey[] pending = [child, isolated, peer, parent];
         var graph = new PathPolicyProjectGraph(pending.Select(key =>
-            new ProjectInventory(key.ProjectPath, true, [new(key.TargetFramework, [], [])])));
+            new ProjectInventory(key.ProjectPath, true, [new(key.TargetFramework, [], [])])
+            {
+                CanShareOrderingRestore = key == parent,
+            }));
         var eligible = new HashSet<ProjectCaptureKey> { peer, child };
 
         var plan = PathPolicyCapturePlan.Create(root, "Debug", graph, pending, eligible, CancellationToken.None);
@@ -993,6 +994,7 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal([child, peer], batch.Projects);
         Assert.Equal("Debug", batch.Settings.Configuration);
         Assert.True(plan.RequiresOrderingRestore);
+        Assert.True(plan.SharedRestoreCandidates.SetEquals([parent.ProjectPath, child.ProjectPath, peer.ProjectPath]));
 
         // After the individual owners finish, the one remaining traversal restores both owners itself.
         var remaining = PathPolicyCapturePlan.Create(root, "Debug", graph, [child, peer], eligible,
@@ -1000,6 +1002,7 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(remaining.IndividualFirst);
         Assert.Equal([child, peer], Assert.Single(remaining.Batches).Projects);
         Assert.False(remaining.RequiresOrderingRestore);
+        Assert.Empty(remaining.SharedRestoreCandidates);
     }
 
     [Theory]
@@ -1137,7 +1140,7 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync([], expandOwners: [project]);
 
         Assert.Equal(["Consumer", "Library", "Response"], contexts.Select(GetDeclaredTypeName));
-        Assert.Equal(2, scratch.Stages.ResponseFileQueries);
+        Assert.Equal(1, scratch.Stages.ResponseFileQueries);
     }
 
     private const string EarlyImportSource = "Unrelated/Source.cs";
@@ -1290,9 +1293,9 @@ public sealed class PathPolicyCompilerContextTests
     public async Task LoadAsync_KeepsRestoreWarningsAndBuildNoticesOutOfIndividualCompilerResults()
     {
         using var scratch = new ScratchDirectory("compiler,outputs");
-        const string source = "Library/Source.cs";
-        WriteFile(scratch.Snapshot, "Library/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
-        WriteFile(scratch.Snapshot, "Library/Library.csproj", """
+        const string source = "Library%HOME%/Source.cs";
+        WriteFile(scratch.Snapshot, "Library%HOME%/Directory.Build.rsp", "-p:DefineConstants=FROM_RESPONSE");
+        WriteFile(scratch.Snapshot, "Library%HOME%/Library.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
               <Target Name="WarnDuringRestore" BeforeTargets="Restore">
@@ -1312,6 +1315,8 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync([source]);
 
         Assert.Equal("Library", GetDeclaredTypeName(Assert.Single(contexts)));
+        // Forwarding a path containing percent signs could expand an environment variable.
+        Assert.Equal(2, scratch.Stages.ResponseFileQueries);
         Assert.Equal(1, scratch.Stages.Individual);
         var logs = TestPathUtils.PathUnder(scratch.CompilerScratch, "path-policy-logs");
         var capture = Assert.Single(Directory.EnumerateFiles(logs, "path-policy-compile-*.log"));
@@ -1437,8 +1442,8 @@ public sealed class PathPolicyCompilerContextTests
             var finding = Assert.Single(PathPolicyRules.Scan(BoundModel(context), CancellationToken.None));
             Assert.Equal("Path.Combine", finding.Rule);
         }
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 1, Individual: 3, ForcedCaptures: 0,
-            ResponseFileQueries: 5), scratch.Stages);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 3, Batches: 1, Individual: 3, ForcedCaptures: 0,
+            ResponseFileQueries: 2), scratch.Stages);
     }
 
     [Fact]
@@ -1446,11 +1451,13 @@ public sealed class PathPolicyCompilerContextTests
     {
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
-        WriteFile(snapshot, "Packages/Directory.Build.rsp", "-p:IncludeLink=true");
+        // Both files must participate. The project switch overrides the ancestor default.
+        WriteFile(snapshot, "Packages/Directory.Build.rsp", "-p:IncludeLink=true\n-p:Owner=Directory");
+        WriteFile(snapshot, "Packages/Library/MSBuild.rsp", "-p:Owner=Library");
         WriteFile(snapshot, "Packages/Library/Library.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <ItemGroup Condition="'$(IncludeLink)' == 'true'">
+              <ItemGroup Condition="'$(IncludeLink)' == 'true' and '$(Owner)' == 'Library'">
                 <Compile Include="../../Shared/Linked.cs" />
               </ItemGroup>
             </Project>
@@ -1472,6 +1479,7 @@ public sealed class PathPolicyCompilerContextTests
 
         Assert.Equal(["Consumer", "Other", "Linked"], contexts.Select(GetDeclaredTypeName));
         var stages = scratch.Stages;
+        Assert.Equal(1, stages.ResponseFileQueries);
         Assert.Equal(0, stages.Batches);
         Assert.Equal(3, stages.Individual);
     }
@@ -1483,11 +1491,44 @@ public sealed class PathPolicyCompilerContextTests
         var snapshot = scratch.Snapshot;
         WriteFile(scratch.Root, "Directory.Build.rsp", "-p:MultiTarget=true");
         WriteFile(snapshot, "Library/Library.csproj", ResponseSelectedFrameworks);
+        WriteFile(snapshot, "Other folder/Related.csproj", ResponseSelectedFrameworks);
         WriteFile(snapshot, "Library/Source.cs", "public class Library { }");
 
         var contexts = await scratch.LoadAsync(["Library/Source.cs"]);
 
         Assert.Equal(["net10.0", "netstandard2.1"], contexts.Select(context => context.Owner.TargetFramework));
+        Assert.Equal(1, scratch.Stages.ResponseFileQueries);
+        var inventoryPath = Assert.Single(Directory.EnumerateFiles(scratch.CompilerScratch, "path-policy-items-*.result.json"));
+        var inventory = JsonSerializer.Deserialize<ProjectInventory[]>(await File.ReadAllTextAsync(inventoryPath))!;
+        Assert.Equal(2, inventory.Length);
+        Assert.All(inventory, project =>
+        {
+            Assert.False(project.CanBatch);
+            Assert.False(project.CanShareOrderingRestore);
+            Assert.True(project.MayWriteReferences);
+            Assert.Equal(["net10.0", "netstandard2.1"], project.Contexts.Select(item => item.TargetFramework));
+        });
+    }
+
+    [Fact]
+    public async Task LoadAsync_IdentifiesTheFailingProjectInASharedResponseScope()
+    {
+        using var scratch = new ScratchDirectory();
+        var snapshot = scratch.Snapshot;
+        WriteFile(snapshot, "Directory.Build.rsp", "-p:CheckImport=true");
+        WriteFile(snapshot, "First/First.csproj", MinimalSdkProject);
+        WriteFile(snapshot, "First/Source.cs", "public class First { }");
+        WriteFile(snapshot, "Second/Second.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <Import Project="Missing.targets" Condition="'$(CheckImport)' == 'true'" />
+            </Project>
+            """);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            scratch.LoadAsync(["First/Source.cs"]));
+
+        Assert.StartsWith("MSBuild item evaluation failed for 'Second/Second.csproj'", error.Message, StringComparison.Ordinal);
+        Assert.Equal(1, scratch.Stages.ResponseFileQueries);
     }
 
     [Fact]
@@ -1906,10 +1947,9 @@ public sealed class PathPolicyCompilerContextTests
         AssertTypeFromAssembly(contexts[3], "Child", "Child");
         Assert.All(contexts, context => Assert.DoesNotContain(BoundModel(context).Compilation.GetDiagnostics(),
             item => item.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
-        // The overlap alone must put the parent first. Its restore stays separate from the
-        // two transitive batches, which share one restore without any response-file queries.
+        // The parent shares NuGet's restore with both transitive batches but must still compile first.
         Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0,
-            Restores: 2), scratch.Stages);
+            Restores: 1), scratch.Stages);
     }
 
     [Fact]
@@ -1959,9 +1999,9 @@ public sealed class PathPolicyCompilerContextTests
         var child = Assert.Single(contexts, context => context.Path == "fallback/nested/Child.cs");
         Assert.Equal("fallback/nested/Child.csproj", child.Owner.EntryPath);
         Assert.Equal("Child", GetDeclaredTypeName(child));
-        // Each response owner repeats both discovery and framework evaluation after the ordering restore.
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 10, Batches: 1, Individual: 5,
-            ForcedCaptures: 0, Restores: 6, ResponseFileQueries: 8), scratch.Stages);
+        // Each scope gets one discovery process before restore and another with the restored imports.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 1, Individual: 5,
+            ForcedCaptures: 0, Restores: 4, ResponseFileQueries: 4), scratch.Stages);
     }
 
     [Fact]
@@ -1998,8 +2038,8 @@ public sealed class PathPolicyCompilerContextTests
             contexts.Select(context => context.Owner.TargetFramework));
         // The explicit project reference already orders Consumer before the nested projects.
         // Only the restore-dependent caller needs a response file to force an individual restore.
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 1, Individual: 3,
-            ForcedCaptures: 0, Restores: 4, ResponseFileQueries: 4), scratch.Stages);
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 4, Batches: 1, Individual: 3,
+            ForcedCaptures: 0, Restores: 3, ResponseFileQueries: 2), scratch.Stages);
     }
 
     [Fact]
@@ -2157,7 +2197,8 @@ public sealed class PathPolicyCompilerContextTests
         var contexts = await scratch.LoadAsync(["Library/Source.cs"], expandOwners: ["src/nested/Child.csproj"]);
 
         Assert.Equal(["netstandard2.1", "net10.0"], contexts.Select(context => context.Owner.TargetFramework));
-        Assert.Equal(2, scratch.Stages.Restores);
+        // Both locks must be honored in one traversal despite the different inner frameworks.
+        Assert.Equal(1, scratch.Stages.Restores);
     }
 
     [Fact]
@@ -2166,9 +2207,10 @@ public sealed class PathPolicyCompilerContextTests
         using var scratch = new ScratchDirectory();
         var snapshot = scratch.Snapshot;
         WriteFile(snapshot, "src/Parent.csproj", MinimalSdkProject);
-        WriteFile(snapshot, "src/nested/Child.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+        WriteFile(snapshot, "src/nested/Child.csproj", MinimalSdkProject);
+        // The entry project looks ordinary until its imports are evaluated.
+        WriteFile(snapshot, "src/nested/Directory.Build.targets", """
+            <Project>
               <Target Name="RejectRestore" BeforeTargets="Restore">
                 <Error Text="Child restore failed" />
               </Target>
@@ -2750,7 +2792,7 @@ public sealed class PathPolicyCompilerContextTests
             ? await scratch.LoadAsync([], expandOwners: [project])
             : await scratch.LoadAsync([lifecycleSource, renamedProbeSource]);
 
-        Assert.Equal(responseFile ? 2 : 0, scratch.Stages.ResponseFileQueries);
+        Assert.Equal(responseFile ? 1 : 0, scratch.Stages.ResponseFileQueries);
         Assert.Equal(1, scratch.Stages.Individual);
         Assert.Equal(0, scratch.Stages.ForcedCaptures);
         string[] selected = expandOwner ? [seedReceipt, lifecycleSource, renamedProbeSource] : [lifecycleSource, renamedProbeSource];

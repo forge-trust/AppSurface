@@ -34,7 +34,7 @@ internal static partial class PathPolicyCompilation
                 firstPass = false;
                 if (plan.RequiresOrderingRestore)
                 {
-                    await RestoreForOrderingAsync(workspace, pending, plan.Batches, cancellationToken).ConfigureAwait(false);
+                    await RestoreForOrderingAsync(workspace, pending, plan.SharedRestoreCandidates, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
             }
@@ -63,23 +63,27 @@ internal static partial class PathPolicyCompilation
     }
 
     /// <summary>Exposes restore-dependent references across all pending builds before any of them can write compiler outputs.</summary>
-    /// <remarks>Only owners admitted to shared traversals can share an ordering restore. NuGet selects
-    /// frameworks per project, so combine traversals with identical restore properties across frameworks.
-    /// Compiler capture still uses each original framework and rechecks the restored graph.</remarks>
+    /// <remarks>A nested project's generated sources can force separate compiler captures without
+    /// requiring separate restores. Group ordinary SDK entry points by their outer restore properties.
+    /// Keep response files, fixture feeds and custom restore hooks on the original entry project.</remarks>
     private static async Task RestoreForOrderingAsync(CompilerWorkspace workspace, ProjectCaptureKey[] pending,
-        (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] batches, CancellationToken cancellationToken)
+        IReadOnlySet<string> sharedCandidates, CancellationToken cancellationToken)
     {
-        foreach (var compatible in batches.GroupBy(batch => batch.Settings.ForOrderingRestore()))
+        var owners = pending.DistinctBy(key => key.ProjectPath, PathComparer).ToArray();
+        var shared = owners.Where(key => sharedCandidates.Contains(key.ProjectPath))
+            .GroupBy(key => PathPolicyBuildSettings.ForCapture(key.ProjectPath,
+                RelativePath(workspace.SnapshotRoot, key.ProjectPath), workspace.Configuration));
+        var restored = new HashSet<string>(PathComparer);
+        foreach (var compatible in shared.Where(group => group.Count() >= PathPolicyBatchDecision.MinimumOwners))
         {
-            var projects = compatible.SelectMany(batch => batch.Projects).DistinctBy(key => key.ProjectPath, PathComparer);
             var driver = PathUtils.PathUnder(workspace.ScratchRoot, Guid.NewGuid().ToString("N") + ".proj");
-            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(projects).ToString(), cancellationToken);
+            await File.WriteAllTextAsync(driver, CreateRestoreTraversal(compatible).ToString(), cancellationToken);
             await RestoreAsync(compatible.Key.RestoreArguments(driver), workspace.Configuration).ConfigureAwait(false);
+            restored.UnionWith(compatible.Select(key => key.ProjectPath));
         }
 
         // One restore covers all frameworks of an individual entry and preserves its response files and feed.
-        var individual = pending.Except(batches.SelectMany(batch => batch.Projects));
-        foreach (var project in individual.Select(key => key.ProjectPath).Distinct(PathComparer))
+        foreach (var project in owners.Select(key => key.ProjectPath).Where(path => !restored.Contains(path)))
         {
             var entry = RelativePath(workspace.SnapshotRoot, project);
             var settings = PathPolicyBuildSettings.ForCapture(project, entry, workspace.Configuration,

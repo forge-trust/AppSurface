@@ -220,6 +220,11 @@ Keep each case's reports and published files outside the checkout. Run public ac
 verification with live processes, and exercise the full public workflow in the success cases.
 Always use live processes for tests of checkout, environment or SDK changes.
 
+In the [applicability tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs),
+keep an empty comparison separate from a patch with no added lines. One real commit can
+delete a file, rename another and add an empty file. Check each record's kind, old and new
+paths and empty ranges, then independently verify the accepted result.
+
 The [native workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInNativeWorkflowTests.cs)
 commit their two revisions once and [copy the repository](https://github.com/forge-trust/AppSurface/blob/main/tests/ForgeTrust.AppSurface.Testing/README.md#run-git-in-repository-fixtures)
 before any restore. Copying `obj` would carry absolute paths into other cases. Each test still runs
@@ -298,6 +303,9 @@ Check the exact process sequence after each filter so a repeated build identifie
 Create a new runner when changing source or build inputs. Keep the build-failure and lock-drift
 checks independent. [Early reuse refusals](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceReuseSessionCoverageTests.cs)
 can use an absent root when the invalid options must fail before any repository or store access.
+The [producer session tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceProducerReuseSessionTests.cs)
+copy an uncommitted input into each private checkout. A linked worktree gets its version from
+the committed tree. Keep keys distinct when reading two producers' state in one repository namespace.
 
 The [SDK discovery fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/DotnetCliTestRunSourceSdkTests.cs)
 builds one executable test assembly. Start its driver directly in a fresh process for each inherited
@@ -334,7 +342,11 @@ call binds to the framework in Release so an assembly from another caller cannot
 Exercise directory and project response files on separate owners alongside a pair of ordinary
 projects. Let the ancestor directory response select both frameworks for its nested project.
 Check its symbol in both compilations and give the other response file a distinct symbol.
-Neither symbol should reach the batch. Keep a separate check for a response above the snapshot.
+Neither symbol should reach the batch. Check that an adjacent project override and an ancestor
+default both contribute to linked-source discovery. For a response above the snapshot, check
+both frameworks on two owners in one inventory process, even when only one owner is selected.
+A malformed second project must name the failing owner. Keep an expansion-sensitive response
+path in the direct query case to exercise the separate discovery and framework processes.
 For nested builds, use independent parent globs. Put parent and child response files in
 different trees and check each owner's symbol before and after ordering restores through
 the query counts and final bindings. The ordinary projects should still share a batch.
@@ -351,7 +363,11 @@ assembly supplied the nested type. Check the flat graph and the graph with unsel
 projects against the [capture plan](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyCapturePlan.cs).
 Use the real SDK for the graph with a selected parent and assert both batch counts and individual
 captures. Keep that parent free of response files so the overlap itself must order it ahead of
-the clients. An explicit reference can likewise order a caller without extra response-file queries.
+the clients. The parent can share one ordering restore with both batches. Check a rejection
+in an imported restore hook separately so a traversal cannot silently skip that hook.
+An explicit reference can likewise order a caller without extra response-file queries.
+For compatibility inputs, put both Config versions in one verified manifest and check the
+candidate and historical type bindings in three separate compiler captures.
 To compare early imports, put the same independent owner in an individual build and
 a traversal. Keep its props in its own directory and verify both package and generated sources.
 Keep co-located selected projects in a different directory from co-located dependencies.
@@ -382,7 +398,9 @@ When editing a [Docs project](../Web/ForgeTrust.AppSurface.Docs/README.md) symbo
 include an ordinary project reference alongside the direct and transitive overlay callers. Check each unchanged caller's diagnostic and owner against the
 same Git comparison. A single project edit can add a link and enable another call in a file
 that already has an exception. Require exactly one diagnostic per file and check the approved
-call stays excluded. Check warning delivery on the existing filtered baseline build. The compiler
+call stays excluded. The filtered baseline build checks both warning delivery and a dependency
+outside the selected roots. Keep a separate comparison with zero solution roots to verify the
+supplemental build follows the same dependency without building an unrelated broken project. The compiler
 test that mixes solution and response-file owners runs without a progress observer so it also
 covers that path.
 

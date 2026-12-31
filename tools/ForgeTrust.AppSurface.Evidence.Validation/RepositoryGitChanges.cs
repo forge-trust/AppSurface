@@ -67,10 +67,19 @@ internal sealed class RepositoryGitChanges
     /// <param name="repository">Worktree root.</param>
     /// <param name="baseRevision">Comparison commit or ref to resolve for this observation.</param>
     /// <param name="ct">Cancels Git queries and file hashing.</param>
-    /// <param name="cleanTrackedHead">A previous observation's clean tracked HEAD, or null for initial collection.
+    /// <remarks>A full comparison ID can be checked against the live HEAD in one status query.
+    /// A symbolic or abbreviated revision still needs independent resolution.</remarks>
+    internal Task<RepositoryChangeSet> CollectLocalAsync(string repository, string baseRevision, CancellationToken ct) =>
+        CollectLocalAsync(repository, baseRevision, ct, IsFullObjectId(baseRevision) ? baseRevision : null);
+
+    /// <summary>Collects the same source digest with a hint about the expected tracked state.</summary>
+    /// <param name="repository">Worktree root.</param>
+    /// <param name="baseRevision">Comparison commit or ref to resolve for this observation.</param>
+    /// <param name="ct">Cancels Git queries and file hashing.</param>
+    /// <param name="cleanTrackedHead">Expected clean HEAD, or null to go directly to the diffs after a tracked edit.
     /// Only a complete, fresh Git status matching that commit can establish that both patches are still empty.</param>
     internal async Task<RepositoryChangeSet> CollectLocalAsync(string repository, string baseRevision, CancellationToken ct,
-        string? cleanTrackedHead = null)
+        string? cleanTrackedHead)
     {
         ValidationInputs.Revision(baseRevision, "--base");
         var root = Path.GetFullPath(repository);
@@ -107,6 +116,8 @@ internal sealed class RepositoryGitChanges
         };
     }
 
+    private static bool IsFullObjectId(string? value) => value is { Length: 40 or 64 } && value.All(Uri.IsHexDigit);
+
     // One live observation replaces rev-parse and two empty diff listings. Never parse paths
     // from status. Any tracked record, changed HEAD or oversized listing needs the normal diffs.
     private static async Task<bool> HasCleanTrackedHeadAsync(string root, string head, CancellationToken ct)
@@ -124,7 +135,7 @@ internal sealed class RepositoryGitChanges
     /// Staged, unstaged, unmerged and submodule records all require full patch collection.</remarks>
     internal static bool MatchesCleanTrackedHead(ReadOnlySpan<byte> status, string head)
     {
-        if (head.Length is not (40 or 64) || !head.All(Uri.IsHexDigit)) return false;
+        if (!IsFullObjectId(head)) return false;
         var prefix = StrictUtf8.GetBytes($"# branch.oid {head}\0# branch.head ");
         if (!status.StartsWith(prefix) || status[^1] != 0) return false;
         var remaining = status[prefix.Length..];
@@ -174,10 +185,16 @@ internal sealed class RepositoryGitChanges
     }
 
     /// <summary>Resolves the requested comparison revision independently of its merge base with HEAD.</summary>
-    internal static Task<string> ResolveLocalBaseAsync(string root, string revision, CancellationToken cancellationToken)
+    /// <remarks>Only a literal full ID equal to the HEAD observed in this fingerprint's scoped status
+    /// needs no further resolution. Never use the scoped path records to infer a clean checkout.</remarks>
+    internal static Task<string> ResolveLocalBaseAsync(string root, string revision, CancellationToken cancellationToken,
+        IgnoredDirectoryInventory? inventory = null)
     {
         ValidationInputs.Revision(revision, "--base");
-        return ResolveCommitAsync(root, revision, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return inventory?.HeadCommit == revision
+            ? Task.FromResult(revision)
+            : ResolveCommitAsync(root, revision, cancellationToken);
     }
 
     private static Task<string> ResolveCommitAsync(string root, string revision, CancellationToken cancellationToken) =>
@@ -188,7 +205,11 @@ internal sealed class RepositoryGitChanges
         ParsePathList(await GitBytes(root, token, "ls-files", "--cached", "--others", "--exclude-standard", "-z"));
 
     /// <summary>Lists ignored worktree inputs, excluding the local validator's output inside the test results tree.</summary>
-    internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken)
+    /// <param name="root">Worktree root.</param>
+    /// <param name="cancellationToken">Cancels Git and managed-output inventory.</param>
+    /// <param name="inventory">Optional status from this same fingerprint. Only exact positive matches are conclusive.</param>
+    internal static async Task<IReadOnlyList<string>> ListIgnoredPathsAsync(string root, CancellationToken cancellationToken,
+        IgnoredDirectoryInventory? inventory = null)
     {
         var paths = ParseFields(await GitBytes(root, cancellationToken, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"));
         // Handle TestResults separately. Whether its collapsed directory matches check-ignore
@@ -198,7 +219,10 @@ internal sealed class RepositoryGitChanges
         var resultsPrefix = resultsDirectory + "/";
         var collapsedResults = paths.Contains(resultsPrefix, StringComparer.Ordinal);
         var resultEntries = paths.RemoveAll(path => path.StartsWith(resultsPrefix, comparison));
-        var directories = paths.Where(path => path.EndsWith('/')).ToArray();
+        // A scoped status can confirm ignored ancestors too. Never infer visibility from an
+        // absent match or apply a parent's classification to a child.
+        bool NeedsCheck(string path) => path.EndsWith('/') && inventory?.Confirmed.Contains(path) != true;
+        var directories = paths.Where(NeedsCheck).ToArray();
         if (directories.Length > 0)
         {
             // --directory can report an unignored parent alongside a nested ignored directory or file.
@@ -208,7 +232,7 @@ internal sealed class RepositoryGitChanges
                 CaptureGitOutputAsync, exitOneIsSuccess: true, standardInput: request);
             var ignored = ParseFields(checkedDirectories)
                 .ToHashSet(StringComparer.Ordinal);
-            paths.RemoveAll(path => path.EndsWith('/') && !ignored.Contains(path));
+            paths.RemoveAll(path => NeedsCheck(path) && !ignored.Contains(path));
         }
 
         if (resultEntries == 0 || (resultEntries == 1 && collapsedResults && ContainsOnlyManagedOutputs(root, cancellationToken)))
@@ -853,8 +877,8 @@ internal sealed class RepositoryGitChanges
         .ThenBy(path => path.Kind, StringComparer.Ordinal)
         .ToArray();
 
-    private static string Commit(string? value) => value is { Length: 40 or 64 } && value.All(Uri.IsHexDigit)
-        ? value.ToLowerInvariant()
+    private static string Commit(string? value) => IsFullObjectId(value)
+        ? value!.ToLowerInvariant()
         : throw new FormatException("Event commit SHA must contain exactly 40 or 64 hexadecimal characters.");
     private static bool IsZero(string sha) => sha.All(c => c == '0');
     private static string ResolveFallbackHead(string head, string? workflowSha) => IsZero(head) ? Commit(workflowSha) : head;
@@ -880,13 +904,49 @@ internal sealed class RepositoryGitChanges
     }
     private static List<string> ParsePathList(ReadOnlySpan<byte> data) => ParseFields(data).Select(ValidatePath).ToList();
     /// <summary>Reads build directories that Git reports as wholly ignored in this checkout.</summary>
-    internal static async Task<IReadOnlySet<string>> ReadIgnoredBuildDirectoriesAsync(string root, CancellationToken token)
+    internal static async Task<IReadOnlySet<string>> ReadIgnoredBuildDirectoriesAsync(string root, CancellationToken token) =>
+        (await ReadIgnoredDirectoriesAsync(root, token)).BuildDirectories;
+
+    /// <summary>Positive matches from a single scoped status, valid only within the current fingerprint.</summary>
+    /// <param name="Confirmed">Exact porcelain directory names, including trailing slashes.</param>
+    /// <param name="BuildDirectories">Only wholly ignored bin and obj roots, without trailing slashes.</param>
+    /// <param name="HeadCommit">Full object ID observed with this status, or null for an unborn or unknown HEAD.</param>
+    internal sealed record IgnoredDirectoryInventory(IReadOnlySet<string> Confirmed, IReadOnlySet<string> BuildDirectories,
+        string? HeadCommit);
+
+    /// <summary>Reads build directories and any other ignored directories Git confirms in the same query.</summary>
+    /// <remarks>Always collect a fresh status for each fingerprint, including rechecks after admission.</remarks>
+    internal static async Task<IgnoredDirectoryInventory> ReadIgnoredDirectoriesAsync(string root, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException("Cannot read ignored build directories without the worktree.");
-        var status = await GitBytes(root, token, RepositoryPackageProjectPaths.GitIgnoredBuildDirectoriesArguments());
-        return RepositoryPackageProjectPaths.ParseIgnoredBuildDirectories(StrictUtf8.GetString(status));
+        var status = await GitBytes(root, token, RepositoryPackageProjectPaths.GitIgnoredBuildDirectoriesArguments(includeHead: true));
+        return ParseIgnoredDirectoryStatus(status);
+    }
+
+    /// <summary>Reads the optional HEAD and exact ignored directory names from a scoped porcelain v2 status.</summary>
+    /// <param name="status">Complete NUL-delimited output with rename detection disabled.</param>
+    /// <remarks>Branch names can contain non-UTF-8 bytes. Decode only the object ID and file records.</remarks>
+    internal static IgnoredDirectoryInventory ParseIgnoredDirectoryStatus(ReadOnlySpan<byte> status)
+    {
+        string? head = null;
+        ReadOnlySpan<byte> prefix = "# branch.oid "u8;
+        while (status.StartsWith("# "u8))
+        {
+            var end = status.IndexOf((byte)0);
+            if (end < 0) throw new FormatException("Git status header is truncated.");
+            if (status.StartsWith(prefix))
+            {
+                var id = StrictUtf8.GetString(status[prefix.Length..end]);
+                if (IsFullObjectId(id)) head = id;
+            }
+            status = status[(end + 1)..];
+        }
+        var confirmed = ParseFields(status)
+            .Where(entry => entry.StartsWith("! ", StringComparison.Ordinal) && entry.EndsWith('/'))
+            .Select(entry => entry[2..]).ToHashSet(StringComparer.Ordinal);
+        return new(confirmed, RepositoryPackageProjectPaths.SelectBuildDirectories(confirmed), head);
     }
 
     private static async Task<string> GitText(string root, CancellationToken ct, params string[] args) => StrictUtf8.GetString(await GitBytes(root, ct, args)).Trim();

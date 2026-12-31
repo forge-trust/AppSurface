@@ -356,8 +356,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 public static string Read(string root, string child) => root + child;
             }
             """;
-        var files = SolutionFixtureFiles("lib/Lib.csproj");
-        files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../shared/Linked.cs"])
+        var files = BaselineDependencyFiles("lib/Lib.csproj", "linked/Owner.csproj");
+        files["linked/packages.lock.json"] = EmptyPackageLock;
+        files["linked/Owner.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../shared/Linked.cs"])
             .Replace("</Project>", """
                 <Target Name="AddLateSource" BeforeTargets="CoreCompile">
                   <ItemGroup><Compile Include="../shared/Late.cs" /></ItemGroup>
@@ -369,10 +370,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         files["outside/Standalone.cs"] = "public class Standalone { }";
         files[linkedPath] = linkedSource;
         files[latePath] = lateSource;
-        // App needs reconstruction for a target-added input. A second project exercises compiler reuse.
-        files["lib/Existing.cs"] = "#warning Fixture diagnostic from hosted compilation\n" + PathPolicyRepository.LegacyProductionSource;
-        files["lib/Lib.csproj"] = PathPolicyRepository.ClassLibraryProject();
-        files["lib/packages.lock.json"] = EmptyPackageLock;
+        // The linked owner needs reconstruction for a target-added input. The library uses
+        // the hosted compiler and its filtered build must pull in Types through the reference.
+        files["lib/Existing.cs"] = "#warning Fixture diagnostic from hosted compilation\n" + files["lib/Existing.cs"];
         files["outside/packages.lock.json"] = EmptyPackageLock;
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
 
@@ -380,6 +380,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var changedLate = lateSource.Replace("root + child", "System.IO.Path.Join(root, child)", StringComparison.Ordinal);
         var changes = new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            ["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(),
             [linkedPath] = changedLinked,
             [latePath] = changedLate,
         };
@@ -392,7 +393,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         AssertExitCode(result, 1);
         Assert.Contains("head Release: shared solution build", result.StandardOutput, StringComparison.Ordinal);
-        Assert.Contains("head Release: solution supplied 3 distinct requested files; 1 remaining for supplemental analysis",
+        Assert.Contains("head Release: solution supplied 4 distinct requested files; 1 remaining for supplemental analysis",
             result.StandardOutput, StringComparison.Ordinal);
         Assert.True(Regex.IsMatch(result.StandardOutput,
                 @"head Release: compiler-hosted analyzer accepted [1-9][0-9]* sources for lib/Lib\.csproj"),
@@ -405,40 +406,17 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         Assert.Contains("base Release: scan complete", result.StandardOutput, StringComparison.Ordinal);
         var linkedDiagnostic = Assert.Single(result.StandardError.Split('\n'),
             line => line.StartsWith("Path policy: " + linkedPath + ":", StringComparison.Ordinal));
-        Assert.Contains("app/App.csproj|net10.0|Release", linkedDiagnostic, StringComparison.Ordinal);
+        Assert.Contains("linked/Owner.csproj|net10.0|Release", linkedDiagnostic, StringComparison.Ordinal);
         Assert.Contains("outside/Outside.csproj|net10.0|Release", linkedDiagnostic, StringComparison.Ordinal);
         Assert.Contains(latePath + ":", result.StandardError, StringComparison.Ordinal);
         Assert.DoesNotContain("lib/Existing.cs:", result.StandardError, StringComparison.Ordinal);
         Assert.DoesNotContain("|Debug", result.StandardError, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Operation_BuildSolutionKeepsBaselineDependenciesAndSupplementalOwners(bool inSolution)
+    [Fact]
+    public async Task Operation_BuildSolutionKeepsBaselineDependenciesWithOnlySupplementalOwners()
     {
-        var files = inSolution
-            ? SolutionFixtureFiles("types/Types.csproj", "consumer/Consumer.csproj")
-            : SolutionFixtureFiles("types/Types.csproj");
-        // This unrelated project is repaired by the PR. It must build at the head, but supplies
-        // no baseline finding and must not prevent comparison of the actual predecessor.
-        files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
-            <Target Name="Unrelated" BeforeTargets="CoreCompile"><Error Text="Unused baseline project" /></Target>
-            </Project>
-            """, StringComparison.Ordinal);
-        files["types/Types.csproj"] = PathPolicyRepository.ClassLibraryProject();
-        files["types/packages.lock.json"] = EmptyPackageLock;
-        files["types/Values.cs"] = """public static class Values { public const string Child = "legacy"; }""";
-        files["consumer/Consumer.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
-            <ItemGroup><ProjectReference Include="../types/Types.csproj" /></ItemGroup>
-            </Project>
-            """, StringComparison.Ordinal);
-        files["consumer/packages.lock.json"] = """
-            {"version":1,"dependencies":{"net10.0":{"types":{"type":"Project"}}}}
-            """;
-        files["consumer/Paths.cs"] = """
-            public static class Paths { public static string Read(string root) => Path.Combine(root, Values.Child); }
-            """;
+        var files = BaselineDependencyFiles();
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
         await repository.CreateBranchAsync("repair", new Dictionary<string, string>
         {
@@ -449,9 +427,36 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var result = await repository.RunBuildSolutionAsync("main");
 
         AssertExitCode(result, 0);
-        Assert.Contains($"base Release: merge-base solution filter selected {(inSolution ? 1 : 0)} project roots",
+        Assert.Contains("base Release: merge-base solution filter selected 0 project roots",
             result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("base Release: scanning 1 compiler contexts, 1 distinct files", result.StandardOutput, StringComparison.Ordinal);
+    }
+
+    // The filtered and supplemental comparisons both require a dependency that has no finding
+    // of its own. Only the filtered comparison puts the referencing library in the solution.
+    private static Dictionary<string, string> BaselineDependencyFiles(params string[] additionalProjects)
+    {
+        var files = SolutionFixtureFiles(["types/Types.csproj", .. additionalProjects]);
+        // This unrelated project is repaired by the PR. It must build at the head, but supplies
+        // no baseline finding and must not prevent comparison of the actual predecessor.
+        files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
+            <Target Name="Unrelated" BeforeTargets="CoreCompile"><Error Text="Unused baseline project" /></Target>
+            </Project>
+            """, StringComparison.Ordinal);
+        files["types/Types.csproj"] = PathPolicyRepository.ClassLibraryProject();
+        files["types/packages.lock.json"] = EmptyPackageLock;
+        files["types/Values.cs"] = """public static class Values { public const string Child = "legacy"; }""";
+        files["lib/Lib.csproj"] = PathPolicyRepository.ClassLibraryProject().Replace("</Project>", """
+            <ItemGroup><ProjectReference Include="../types/Types.csproj" /></ItemGroup>
+            </Project>
+            """, StringComparison.Ordinal);
+        files["lib/packages.lock.json"] = """
+            {"version":1,"dependencies":{"net10.0":{"types":{"type":"Project"}}}}
+            """;
+        files["lib/Existing.cs"] = """
+            public static class Paths { public static string Read(string root) => Path.Combine(root, Values.Child); }
+            """;
+        return files;
     }
 
     [Theory]

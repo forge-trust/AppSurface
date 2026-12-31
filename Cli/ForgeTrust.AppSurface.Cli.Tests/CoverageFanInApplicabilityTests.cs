@@ -436,22 +436,13 @@ public sealed class CoverageFanInApplicabilityTests(
     }
 
     [Theory]
-    [InlineData("empty", true, "", "", "")]
-    [InlineData("delete", false, "deleted", "src/Example.cs", "")]
-    [InlineData("rename", false, "renamed", "src/Example.cs", "docs/Example.cs")]
-    [InlineData("empty-file", false, "added", null, "docs/Empty.cs")]
-    public async Task V3NoAddedLinesAndExactEmptyDiffShapesAreAcceptedAsNotApplicable(
-        string shape, bool empty, string kind, string? oldPath, string newPath)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task V3NoAddedLinesAndExactEmptyDiffShapesAreAcceptedAsNotApplicable(bool empty)
     {
         using var fixture = await Fixture.CreatePrivateAsync(baseline);
-        switch (shape)
-        {
-            case "empty": fixture.UseV3Contract(diffBase: fixture.Policy.Source.Commit); break;
-            case "delete": await fixture.SelectDeletePatchAsync(); fixture.UseV3Contract(); break;
-            case "rename": await fixture.SelectRenamePatchAsync(); fixture.UseV3Contract(); break;
-            case "empty-file": await fixture.SelectEmptyFileAdditionPatchAsync(); fixture.UseV3Contract(); break;
-            default: throw new ArgumentOutOfRangeException(nameof(shape));
-        }
+        if (!empty) await fixture.SelectNoAddedLinesPatchAsync();
+        fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1));
         await fixture.ComposeAsync([]);
 
@@ -466,18 +457,26 @@ public sealed class CoverageFanInApplicabilityTests(
         using var metadata = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Accepted, "diff-metadata.json")));
         Assert.Equal(empty, metadata.RootElement.GetProperty("empty").GetBoolean());
         var changes = metadata.RootElement.GetProperty("changes").EnumerateArray().ToArray();
-        if (empty) Assert.Empty(changes);
+        if (empty)
+            Assert.Empty(changes);
         else
         {
-            var change = Assert.Single(changes);
-            Assert.Equal(kind, change.GetProperty("kind").GetString());
-            Assert.Equal(oldPath, change.GetProperty("oldPath").ValueKind == JsonValueKind.Null
-                ? null : change.GetProperty("oldPath").GetString());
-            Assert.Equal(newPath.Length == 0 ? null : newPath, change.GetProperty("newPath").ValueKind == JsonValueKind.Null
-                ? null : change.GetProperty("newPath").GetString());
-            Assert.Empty(change.GetProperty("addedRanges").EnumerateArray());
+            // No added ranges is different from an empty patch. All three records must
+            // survive acceptance and independent replay, irrespective of Git's path order.
+            Assert.Equal(3, changes.Length);
+            AssertChange("deleted", "src/Retired.cs", null);
+            AssertChange("renamed", "src/Example.cs", "docs/Example.cs");
+            AssertChange("added", null, "docs/Empty.cs");
         }
         await AssertV3ReadOnlyVerifyAsync(fixture, [], result);
+
+        void AssertChange(string kind, string? oldPath, string? newPath)
+        {
+            var change = Assert.Single(changes, item => item.GetProperty("kind").GetString() == kind);
+            Assert.Equal(oldPath, change.GetProperty("oldPath").GetString());
+            Assert.Equal(newPath, change.GetProperty("newPath").GetString());
+            Assert.Empty(change.GetProperty("addedRanges").EnumerateArray());
+        }
     }
 
     [Fact]
@@ -911,7 +910,8 @@ public sealed class CoverageFanInApplicabilityTests(
     internal enum Patch { Manifest, Worker, Replay }
 
     /// <summary>Builds each immutable SHA-1 history once. Only setup may edit these checkouts.</summary>
-    public sealed class Sha1Baseline() : CoverageFanInTestRepository(BaselineFiles, objectFormat: "sha1")
+    public sealed class Sha1Baseline() : CoverageFanInTestRepository(
+        [.. BaselineFiles, ("src/Retired.cs", "public sealed class Retired { }\n")], objectFormat: "sha1")
     {
         private readonly Dictionary<Patch, Fixture> _histories = new();
 
@@ -1116,24 +1116,15 @@ public sealed class CoverageFanInApplicabilityTests(
             await CommitPatchAsync();
         }
 
-        internal async Task SelectDeletePatchAsync()
-        {
-            File.Delete(Path.Join(Repository, "src/Example.cs"));
-            await CommitPatchAsync();
-        }
-
-        internal async Task SelectRenamePatchAsync()
-        {
-            Directory.CreateDirectory(Path.Join(Repository, "docs"));
-            await GitAsync("mv", "src/Example.cs", "docs/Example.cs");
-            await CommitPatchAsync();
-        }
-
-        internal async Task SelectEmptyFileAdditionPatchAsync()
+        /// <summary>Creates three independently identifiable changes with no surviving added lines.</summary>
+        internal async Task SelectNoAddedLinesPatchAsync()
         {
             Directory.CreateDirectory(TestPathUtils.PathUnder(Repository, "docs"));
+            File.Delete(TestPathUtils.PathUnder(Repository, "src", "Retired.cs"));
+            File.Move(TestPathUtils.PathUnder(Repository, "src", "Example.cs"),
+                TestPathUtils.PathUnder(Repository, "docs", "Example.cs"));
             File.WriteAllBytes(TestPathUtils.PathUnder(Repository, "docs", "Empty.cs"), []);
-            await GitAsync("add", "--", "docs/Empty.cs");
+            await GitAsync("add", "--", "docs/Example.cs", "docs/Empty.cs");
             await CommitPatchAsync();
         }
 
