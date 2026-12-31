@@ -1837,7 +1837,7 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         var matrix = strategy["matrix"].AsMapping();
         Assert.Single(matrix.Children);
         Assert.Equal(
-            ["None", "N04", "N05", "N06", "N07", "N08", "N09", "N10", "N11", "N12", "N13", "N14", "N15"],
+            ["None", "N04", "N05", "N06", "N07", "N08", "N09", "N10", "N11", "N12", "N13", "N14", "N15", "N16"],
             matrix["selector"].AsSequence().Select(node => node.AsScalar()));
         Assert.Equal("${{ matrix.selector }}", workerJob["env"].AsMapping()["C1_SELECTOR"].AsScalar());
         var workers = workerJob["steps"].AsSequence();

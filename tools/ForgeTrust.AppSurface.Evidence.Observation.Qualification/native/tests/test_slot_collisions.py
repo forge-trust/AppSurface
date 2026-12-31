@@ -18,7 +18,8 @@ from procedures.slot import bridge
 
 from . import REPOSITORY, ROOT, load_script
 from .fixture_test_support import CapturedProcedures, peer_members, retained_archive, write_command_receipts
-from .slot_test_support import OWNERS, SHUTDOWN, owner_members, shutdown_members, slot_identity
+from .slot_test_support import (OWNERS, SHUTDOWN, SUCCESSFUL_SHUTDOWNS, owner_members, shutdown_members,
+                                slot_identity)
 
 
 MARKER = b"ASEVDOBS:Allocate:Io\n"
@@ -105,8 +106,7 @@ def replace_frame(members, index, raw):
 # stand in for host tools and cannot establish a protected Linux result.
 LIFECYCLE_CONTROLS = r"""
 set -euo pipefail
-private=$1; log=$private; observed=0; launch_pid=; observer_pid=; n01=1; defect=$2; fixture_case=$3
-if [[ $fixture_case == N12 ]]; then n01=0; fi
+private=$1; log=$private; observed=0; launch_pid=; observer_pid=; n01=$4; defect=$2; fixture_case=$3
 worker_live_stdout=$log/observer.stdout; worker_live_stderr=$log/observer.stderr
 names=(worker subject results)
 fail() { echo "$1" >&2; exit 1; }
@@ -142,7 +142,7 @@ bounded() {
    if [[ ($fixture_case == N13 || $fixture_case == N14) && $3 == "$workspace/output" ]]; then
     printf x
     if [[ $defect == occupied-output ]]; then printf x; fi
-   elif [[ $fixture_case == N12 && $3 == "$workspace/output/evidence" ]]; then
+   elif [[ $n01 == 0 && $3 == "$workspace/output/evidence" ]]; then
     for _ in "$3"/*; do printf x; done
    elif [[ $defect == occupied-* && $3 == "$workspace/${defect#occupied-}" ]]; then printf x; fi ;;
   stat)
@@ -187,20 +187,24 @@ LIFECYCLE_FAILURES = {
     "N10": {"occupied-output": "shutdown-publication", "occupied-raw-results": "shutdown-publication",
             "descriptor": "pending-descriptor"},
     "N11": {"occupied-output": "shutdown-publication", "occupied-raw-results": "shutdown-publication"},
-    "N12": {"reused": "descendant-nss", "extra-file": "final-file-set",
-            "bad-summary": "N01-summary", "occupied-raw-results": "final-workspace"},
+    **{case: {"reused": "descendant-nss", "extra-file": "final-file-set",
+              "bad-summary": "N01-summary", "occupied-raw-results": "final-workspace"} for case in SUCCESSFUL_SHUTDOWNS},
     **{case: {"occupied-output": "owner-publication", "occupied-output/evidence": "owner-publication",
               "occupied-raw-results": "owner-publication"} for case in ("N13", "N14")},
     "N15": {"occupied-output": "owner-publication", "descriptor": "pending-descriptor"},
 }
 
 
+def expected_root_exit(case):
+    return "0" if case in SUCCESSFUL_SHUTDOWNS else "1"
+
+
 def prepare_lifecycle_workspace(root, case, members):
     for name in ("worker", "output", "raw-results", "output-original"):
         (root / name).mkdir()
-    if case in ("N09", "N12", "N13", "N14"):
+    if case in ("N09", "N13", "N14", *SUCCESSFUL_SHUTDOWNS):
         (root / "output/evidence").mkdir()
-    if case == "N12":
+    if case in SUCCESSFUL_SHUTDOWNS:
         (root / "n01.stdout").write_bytes(members["logs/n01.stdout"])
         for name in ("evidence-plan.json", "evidence-manifest.json", "evidence-summary.json"):
             (root / "output/evidence" / name).write_bytes(members["raw-" + name])
@@ -269,7 +273,8 @@ class SlotCollisionTests(CapturedProcedures):
         writer, _ = rendered_slot(rendered, "@SLOT_RESULT@\n").split(' >"$private/fixture-result.pending"')
         writer = 'try_bounded() { "$@"; }\n' + writer
         env = dict(G=gen, source_revision=source, base_revision=base, n03_helper_generation="9" * 32,
-                   n01="0" if case == "N12" else "1", n02="1", n03_exit="0", policy_sha=data["policy_sha256"],
+                   n01=expected_root_exit(case), n02="1", n03_exit="0",
+                   policy_sha=data["policy_sha256"],
                    n03_result_sha256=bridge.sha(peer["logs/n03/result.json"]),
                    owner=f"appsurface-evidence-owner-{gen}.service", worker=descriptor["unit"])
         result = subprocess.check_output(["bash", "-c", writer], env=env, timeout=5)
@@ -314,7 +319,7 @@ class SlotCollisionTests(CapturedProcedures):
                 for raw in (script, retainer, dispatch):
                     subprocess.run(["bash", "-n"], input=raw, check=True, timeout=5)
                 self.assertIn(b"--selector " + case.encode() + b" ", script)
-                if case == "N12":
+                if case in SUCCESSFUL_SHUTDOWNS:
                     self.assertIn(b"fail final-file-custody", script)
                     self.assertIn(b"fail descendant-nss", script)
                 elif case in OWNERS:
@@ -620,7 +625,8 @@ class SlotCollisionTests(CapturedProcedures):
                         (root / "output/evidence/extra").touch()
                     elif defect == "bad-summary":
                         (root / "n01.stdout").write_bytes(b"{}")
-                    result = subprocess.run(["bash", "-c", verifier, "--", temp, defect, case],
+                    result = subprocess.run(["bash", "-c", verifier, "--", temp, defect, case,
+                                             expected_root_exit(case)],
                                             capture_output=True, text=True, timeout=5)
                     if expected is not None:
                         self.assertEqual(1, result.returncode)
@@ -629,7 +635,7 @@ class SlotCollisionTests(CapturedProcedures):
                         continue
                     self.assertEqual(0, result.returncode, result.stderr)
                     self.assertEqual("peer-checks\n", result.stdout)
-                    if case == "N12":
+                    if case in SUCCESSFUL_SHUTDOWNS:
                         self.assertEqual(members["final-files.sha256"], (root / "final-files.sha256").read_bytes())
                     for name in ("negative-account-ids.tsv", "negative-descriptor.json"):
                         if name in members:
@@ -641,7 +647,7 @@ class SlotCollisionTests(CapturedProcedures):
         substitutions = dict(subject_revision="e" * 40, base_revision="f" * 40,
                              workflow_identity="another-workflow", entry_sha256="f" * 64)
         for case, category in (("N05", "slot-source-identity"), ("N11", "shutdown-descriptor"),
-                               ("N13", "owner-descriptor")):
+                               ("N13", "owner-descriptor"), ("N16", "shutdown-descriptor")):
             _, members, identity = self.members(case)
             records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
             original = members["negative-descriptor.json"]
@@ -660,7 +666,7 @@ class SlotCollisionTests(CapturedProcedures):
 
     def test_launcher_exit_requires_an_allowed_integer_for_every_family(self):
         for case, invalid in (("N04", 137), ("N05", 0), ("N09", 0), ("N12", 1), ("N13", 143),
-                              ("N14", 0), ("N15", 143)):
+                              ("N14", 0), ("N15", 143), ("N16", 1)):
             _, members, identity = self.members(case)
             records = bridge.load_records(case, self.capture, REPOSITORY, deadline=self.deadline)
             receipt = json.loads(members["fixture-result.json"])
@@ -670,7 +676,8 @@ class SlotCollisionTests(CapturedProcedures):
                     records.validate({**members, "fixture-result.json": raw}, **identity)
 
     def test_only_expected_launcher_exits_reach_the_observer_join(self):
-        allowed = {"None": (0,), "N12": (0,), "N13": (1, 137, 255), "N14": (1, 137, 143), "N15": (1, 137, 255)}
+        allowed = {"None": (0,), "N12": (0,), "N13": (1, 137, 255), "N14": (1, 137, 143),
+                   "N15": (1, 137, 255), "N16": (0,)}
         for case in bridge.CASE_SETS:
             script = bridge.checkpoint_source(case, REPOSITORY, self.capture, deadline=self.deadline)
             joins = launcher_joins(script)
@@ -776,6 +783,11 @@ class SlotCollisionTests(CapturedProcedures):
                         disposer_invoked=True),
             "N12": dict(child_pid=123, child_ticks=987653, child_group="/system.slice/other.service",
                         group_inode=0, populated_after_exit=False, output_joined_at_exit=True),
+            "N16": dict(accepted_write_committed=False, request_blocked_during_control_overlap=False,
+                        original_body_joined=False, original_request_response_committed=False,
+                        stop_write_committed=False, positive_wait_write_committed=False,
+                        exit_write_committed=False, handlers_joined=False,
+                        active_workloads=1, active_controls=1),
         }
         for case in SHUTDOWN:
             _, members, identity = self.members(case)
@@ -812,6 +824,37 @@ class SlotCollisionTests(CapturedProcedures):
         with self.assert_rejected("shutdown-stall"):
             records.validate(with_elapsed(4999), **identity)
 
+    def test_n16_requires_exact_overlap_facts_and_successful_silent_worker(self):
+        _, members, identity = self.members("N16")
+        records = bridge.load_records("N16", self.capture, REPOSITORY, deadline=self.deadline)
+        frame = json.loads(members["logs/n01.stderr"])
+        expected = frame["observation"]
+        records.validate(members, **identity)
+
+        def reject(**changes):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                records.validate(replace_frame(members, 0, bridge.canonical({**frame, **changes})), **identity)
+
+        for field, value in expected.items():
+            missing = expected.copy()
+            del missing[field]
+            reject(observation=missing)
+            # JSON booleans, integers and floats with equal Python values are distinct wire types.
+            for substitute in ((1, 1.0) if value is True else (False, 0.0)):
+                reject(observation={**expected, field: substitute})
+        reject(observation={**expected, "extra": True})
+        reject(code=0)
+        reject(stderr_bytes=1, stderr_sha256=bridge.sha(b"x"))
+        reject(control="N12")
+
+        _, n12_members, _ = self.members("N12")
+        with self.assertRaises(ValueError):
+            records.validate(n12_members, **identity)
+
+        wrong_accounts = {**members, "negative-account-ids.tsv": b"65010\t65011\t65012\t65013\t65015\n"}
+        with self.assertRaises(ValueError):
+            records.validate(wrong_accounts, **identity)
+
     def test_shutdown_cannot_substitute_generic_failures_or_partial_success(self):
         for case in SHUTDOWN:
             _, members, identity = self.members(case)
@@ -821,7 +864,7 @@ class SlotCollisionTests(CapturedProcedures):
                          "raw-evidence-plan.json", "raw-evidence-manifest.json", "raw-evidence-summary.json"):
                 with self.subTest(case=case, member=name), self.assertRaises(ValueError):
                     records.validate({**members, name: b"{}\n"}, **identity)
-            if case != "N12":
+            if case not in SUCCESSFUL_SHUTDOWNS:
                 with self.subTest(case=case), self.assertRaises(ValueError):
                     records.validate(replace_frame(members, 1, b"{}\n"), **identity)
                 continue

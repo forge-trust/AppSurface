@@ -42,7 +42,7 @@ def _root(members, case):
     raw = members["logs/n01.stderr"]
     frame, lf, tail = raw.partition(b"\n")
     require(len(raw) <= 6144 and 0 < len(frame) <= 4096 and lf and b"\r" not in raw, "shutdown-frame")
-    if case == "N12":
+    if case in ("N12", "N16"):
         require(not tail, "shutdown-success")
         _publication(members)
     else:
@@ -74,6 +74,22 @@ def _observation(case, frame, group):
                 and type(elapsed) is int and elapsed >= grace * 1000, "shutdown-stall")
         return dict(callback="resolve", grace_seconds=grace, ready_to_terminal_ms=elapsed,
                     wait_committed=True, disposer_invoked=False)
+    if case == "N16":
+        expected = {
+            "accepted_write_committed": True,
+            "request_blocked_during_control_overlap": True,
+            "original_body_joined": True,
+            "original_request_response_committed": True,
+            "stop_write_committed": True,
+            "positive_wait_write_committed": True,
+            "exit_write_committed": True,
+            "handlers_joined": True,
+            "active_workloads": 0,
+            "active_controls": 0,
+        }
+        require((code, status, length, digest) == (1, 0, 0, _digest(b"")), "shutdown-n16-terminal")
+        require_exact(observation, expected, "shutdown-n16-observation")
+        return expected
     child = require_positive(observation["child_pid"], MAX_PID)
     ticks = require_positive(observation["child_ticks"], UINT64_MAX)
     inode = require_positive(observation["group_inode"], UINT64_MAX)
@@ -87,7 +103,7 @@ def _observation(case, frame, group):
 def validate(members, *, source, base, generation, case, workflow, entry_sha256):
     """Bind shutdown, worker identity, account disposition and the case-specific terminal result."""
     try:
-        require(case in ("N10", "N11", "N12"), "shutdown-case")
+        require(case in ("N10", "N11", "N12", "N16"), "shutdown-case")
         run, policy, ids, _ = require_fixture_result(
             members, source=source, base=base, generation=generation, case=case)
         require(run != "0" * 32, "shutdown-generation")

@@ -154,7 +154,7 @@ internal static partial class LinuxEmptyObservationExecution
             }
 #endif
 #if EVIDENCE_PRIVATE_SHUTDOWN
-            // Join before sampling. Only a clean, verified Observation may carry the N12 record.
+            // Join before sampling. Only a clean, verified Observation may carry N12 or N16.
             if (!resourceCloser.HasFatalServerFault && worker is not null && owner is not null
                 && input is not null && workspace is not null && accounts is not null)
             {
@@ -179,8 +179,8 @@ internal static partial class LinuxEmptyObservationExecution
                     return owner.SampleCleanupBudget();
                 }, serverLifetime, job, owner, input, backend);
             }
-#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12
-            // A cancellation or descendant receipt additionally requires ordinary root custody, account
+#if EVIDENCE_PRIVATE_N08 || EVIDENCE_PRIVATE_N09 || EVIDENCE_PRIVATE_N12 || EVIDENCE_PRIVATE_N16
+            // These receipts additionally require ordinary root custody, account
             // deletion and actual owner closes. The original verdict is unchanged.
             var budget = await CloseResourcesAsync().ConfigureAwait(false);
             if (custody is not null && !resourceCloser.Failed)
