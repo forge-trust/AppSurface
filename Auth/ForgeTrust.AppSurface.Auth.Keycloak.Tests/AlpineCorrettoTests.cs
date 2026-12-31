@@ -9,21 +9,24 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 public sealed partial class AlpineResolutionTests
 {
     private const string Modules = "usr/lib/jvm/java-21-amazon-corretto/lib/modules";
-    private const long CurrentSize = 142_831_282;
+    private const long Arm64ModuleBytes = 142_831_282;
+    private const long Amd64ModuleBytes = 142_691_002;
     private const long Ceiling = 167_772_160;
 
     /// <summary>Only an independently bound new synthetic seed permits a five-byte increase.</summary>
-    [Fact]
-    public async Task CorrettoGrowthRequiresNewBaseAndPlanBoundResolution()
+    [Theory]
+    [InlineData("arm64", Arm64ModuleBytes)]
+    [InlineData("amd64", Amd64ModuleBytes)]
+    public async Task CorrettoGrowthRequiresNewBaseAndPlanBoundResolution(string architecture, long currentSize)
     {
-        using var fixture = new Candidate("arm64", ModuleLayer(CurrentSize));
+        using var fixture = new Candidate(architecture, ModuleLayer(currentSize));
         var current = await fixture.Resolve();
         using var plan = await KeycloakSecurity.CaptureAsync(current, fixture.Trust, fixture.Path("base"));
         var original = Assert.IsType<CorrettoBase>(plan.Corretto);
-        Assert.Equal(CurrentSize, original.Modules.Length);
+        Assert.Equal(currentSize, original.Modules.Length);
 
-        var larger = ModuleLayer(CurrentSize + 5);
-        using var next = new Candidate("arm64", larger);
+        var larger = ModuleLayer(currentSize + 5);
+        using var next = new Candidate(architecture, larger);
         var stale = next.Trust with
         {
             MaterialSha256ByIdentity = next.Trust.MaterialSha256ByIdentity.SetItem("runtime-oci",
@@ -34,10 +37,10 @@ public sealed partial class AlpineResolutionTests
         var candidate = await next.Resolve();
         using var accepted = await KeycloakSecurity.CaptureAsync(candidate, next.Trust, next.Path("updated"));
         var proof = Assert.IsType<CorrettoBase>(accepted.Corretto);
-        Assert.Equal(CurrentSize + 5, proof.Modules.Length);
+        Assert.Equal(currentSize + 5, proof.Modules.Length);
         Assert.NotEqual(original.Modules.Sha256, proof.Modules.Sha256);
         Assert.NotEqual(plan.Digest, accepted.Digest);
-        using var final = FinalImage(candidate, "arm64", "", next.RuntimeLayers);
+        using var final = FinalImage(candidate, architecture, "", next.RuntimeLayers);
         var command = Command(final);
         await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
             KeycloakSecurity.ResolveLocalImageCoreAsync("local:unbound", default, command));
@@ -48,8 +51,8 @@ public sealed partial class AlpineResolutionTests
         var check = Assert.Single(observed.Checks, x => x.Id == "runtime:corretto-modules");
         Assert.Equal(proof.Modules.Sha256, check.Expected);
         Assert.Equal(check.Expected, check.Observed);
-        var upper = Layer.Create(w => ModuleFile(w, Modules, CurrentSize + 5, 0));
-        using var overlay = FinalImage(current, "arm64", "", [.. fixture.RuntimeLayers, upper]);
+        var upper = Layer.Create(w => ModuleFile(w, Modules, currentSize + 5, 0));
+        using var overlay = FinalImage(current, architecture, "", [.. fixture.RuntimeLayers, upper]);
         await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
             KeycloakSecurity.InspectCoreAsync(plan, overlay.InspectionImage, default, Command(overlay)));
         accepted.Dispose();
@@ -58,21 +61,22 @@ public sealed partial class AlpineResolutionTests
     }
 
     /// <summary>Stream the complete 160 MiB file and check that other limits cannot be inherited or overridden.</summary>
-    [Fact]
-    public async Task CorrettoCeilingIsInclusiveForTheQualifiedRuntimeOnly()
+    [Theory]
+    [InlineData("arm64")]
+    [InlineData("amd64")]
+    public async Task CorrettoCeilingIsInclusiveForTheQualifiedRuntimeOnly(string architecture)
     {
         var layer = ModuleLayer(Ceiling);
-        using var fixture = new Candidate("arm64", layer);
+        using var fixture = new Candidate(architecture, layer);
         var resolved = await fixture.Resolve();
         using var plan = await KeycloakSecurity.CaptureAsync(resolved, fixture.Trust, fixture.Path("snapshot"));
         Assert.Equal(Ceiling, plan.Corretto!.Modules.Length);
         Assert.Equal(128L << 20, OciReader.DefaultLimits.MaxLayerEntryBytes);
         Assert.Equal(256L << 20, OciReader.SourceCaptureLimits.MaxLayerEntryBytes);
-        using var over = new Candidate("arm64", ModuleLayer(Ceiling + 1));
-        using var wrongPlatform = new Candidate("amd64", layer);
-        using var wrongReference = new Candidate("arm64", layer, "example.test/amazoncorretto");
-        using var wrongPath = new Candidate("arm64", ModuleLayer(CurrentSize, Modules + ".other"));
-        foreach (var rejected in new[] { over, wrongPlatform, wrongReference, wrongPath })
+        using var over = new Candidate(architecture, ModuleLayer(Ceiling + 1));
+        using var wrongReference = new Candidate(architecture, layer, "example.test/amazoncorretto");
+        using var wrongPath = new Candidate(architecture, ModuleLayer(Ceiling, Modules + ".other"));
+        foreach (var rejected in new[] { over, wrongReference, wrongPath })
             await Assert.ThrowsAsync<KeycloakSecurityException>(() => rejected.Resolve());
         var image = OciReader.ReadRuntime(fixture.Image.Root, fixture.Seed, fixture.Update, new HashSet<string>(), default);
         var expected = new OciExpectedImage(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds);
@@ -88,15 +92,43 @@ public sealed partial class AlpineResolutionTests
             fixture.Update with { SeedRecipeSha256 = new string('a', 64) }, new HashSet<string>(), default));
     }
 
+    /// <summary>Keep the layer prefix identical so only the platform prevents reuse of the module allowance.</summary>
+    [Theory]
+    [InlineData("arm64", "amd64")]
+    [InlineData("amd64", "arm64")]
+    public void CorrettoRejectsCrossPlatformReuse(string architecture, string otherArchitecture)
+    {
+        using var fixture = new Candidate(architecture, ModuleLayer(11));
+        var seed = fixture.Seed;
+        var update = fixture.Update;
+        var proof = Assert.IsType<CorrettoBase>(Measure(seed, update).Corretto);
+        Assert.Equal("linux/" + architecture, proof.Platform);
+
+        var otherPlatform = "linux/" + otherArchitecture;
+        Assert.Throws<InvalidDataException>(() => Measure(seed, update with { Platform = otherPlatform }));
+        var otherSource = seed.SourceImage with { Platform = otherPlatform };
+        Assert.Throws<InvalidDataException>(() => Measure(seed with { SourceImage = otherSource }, update));
+
+        using var other = TinyImageFixture.Create(architecture: otherArchitecture, prefix: fixture.RuntimeLayers);
+        var image = other.InspectionImage;
+        var expected = new OciExpectedImage(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds);
+        Assert.Throws<InvalidDataException>(() => new OciReader().ReadBound(other.ArchivePath, expected, proof, default));
+
+        ObservedOciImage Measure(KeycloakSecurityRecipe recipe, RuntimeUpdatePolicy policy) =>
+            OciReader.ReadRuntime(fixture.Image.Root, recipe, policy, new HashSet<string>(), default);
+    }
+
     /// <summary>Hidden substitutions must fail even if a later entry could restore the original merged file.</summary>
-    [Fact]
-    public async Task CorrettoRejectsChangedPrefixLinksWhiteoutsAndRestoredOverlays()
+    [Theory]
+    [InlineData("arm64")]
+    [InlineData("amd64")]
+    public async Task CorrettoRejectsChangedPrefixLinksWhiteoutsAndRestoredOverlays(string architecture)
     {
         var first = ModuleLayer(11);
-        using var fixture = new Candidate("arm64", first);
+        using var fixture = new Candidate(architecture, first);
         var candidate = await fixture.Resolve();
         using var plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("baseline"));
-        var proof = plan.Corretto!;
+        var proof = Assert.IsType<CorrettoBase>(plan.Corretto);
         var prefix = fixture.RuntimeLayers;
         var changed = ModuleLayer(11, value: 42);
         Reject([changed, prefix[1]]);
@@ -178,7 +210,7 @@ public sealed partial class AlpineResolutionTests
             Link(w, TarEntryType.SymbolicLink, "opt/tool", "/other/jre/bin/java");
             Link(w, TarEntryType.SymbolicLink, "opt/alt", "/usr/lib/other/default-jvm");
         });
-        using var final = FinalImage(candidate, "arm64", "", [.. prefix, unrelated]);
+        using var final = FinalImage(candidate, architecture, "", [.. prefix, unrelated]);
         await KeycloakSecurity.ResolveLocalImageCoreAsync("local:unrelated", default, Command(final), plan);
         var image = final.InspectionImage;
         var expected = new OciExpectedImage(null, image.ManifestDigest, image.Platform, image.ConfigDigest, image.DiffIds);
@@ -190,7 +222,7 @@ public sealed partial class AlpineResolutionTests
 
         void Reject(IReadOnlyList<Layer> layers)
         {
-            using var bad = TinyImageFixture.Create(architecture: "arm64", prefix: layers);
+            using var bad = TinyImageFixture.Create(architecture: architecture, prefix: layers);
             var selected = bad.InspectionImage;
             Assert.Throws<InvalidDataException>(() => new OciReader().ReadBound(bad.ArchivePath,
                 new(null, selected.ManifestDigest, selected.Platform, selected.ConfigDigest, selected.DiffIds), proof, default));
@@ -289,8 +321,10 @@ public sealed partial class AlpineResolutionTests
     }
 
     /// <summary>Even an owner-pinned graph cannot substitute an alternate representation or omit an ancestor.</summary>
-    [Fact]
-    public async Task CorrettoRequiresCompleteCanonicalBaseMember()
+    [Theory]
+    [InlineData("arm64")]
+    [InlineData("amd64")]
+    public async Task CorrettoRequiresCompleteCanonicalBaseMember(string architecture)
     {
         foreach (var layer in new[]
         {
@@ -310,7 +344,7 @@ public sealed partial class AlpineResolutionTests
             Layer.Create(w => { ModuleParents(w); w.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, Modules)); })
         })
         {
-            using var fixture = new Candidate("arm64", layer);
+            using var fixture = new Candidate(architecture, layer);
             await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
         }
     }

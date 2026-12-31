@@ -106,7 +106,7 @@ public static partial class KeycloakSecurity
             var state = CheckReplay(receipt, seed, acceptance, rollback, expected, token);
             ValidateReceipt(update, state, requireFresh: false);
             var recipe = KeycloakCanonicalJson.ReadRecipe(Field("recipe"));
-            // Authorize every fixed byte before the OCI reader can grant the ARM64 module allowance.
+            // Authorize every fixed byte before the OCI reader can grant the Corretto module allowance.
             var rolling = RollingIds(seed);
             Require(seed.MaterialReferences.Where(x => !rolling.Contains(x.Id)).OrderBy(x => x.Id, StringComparer.Ordinal)
                 .SequenceEqual(recipe.MaterialReferences.Where(x => !rolling.Contains(x.Id)).OrderBy(x => x.Id, StringComparer.Ordinal)),
