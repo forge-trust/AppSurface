@@ -12,7 +12,7 @@ using static ForgeTrust.AppSurface.Testing.TestPathUtils;
 /// Use a new private directory per attempt and keep all credentials in callbacks.</summary>
 internal static class IntegratedDriver
 {
-    internal const string HarborImageReferencePrefix = "registry.example/harbor/keycloak:26.8.4@";
+    private const string HarborImageReferencePrefix = "registry.example/harbor/keycloak:26.8.4@";
 
     /// <summary>Build the callback awaited by the branded inspection host. Supply an independent
     /// imageReviewInputs object and one fresh private case directory. Returns the supervised exit code
