@@ -34,6 +34,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../tools/ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs" Link="Shared/PackageProjectBatch.cs" />
     <Compile Include="../../tests/evidence-readiness-typed-consumer/NativeDcpArchitecture.cs" Link="NativeDcpArchitecture.cs" />
   </ItemGroup>
 

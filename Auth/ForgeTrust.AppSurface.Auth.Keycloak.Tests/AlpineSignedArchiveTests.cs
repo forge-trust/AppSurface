@@ -6,13 +6,9 @@ using static ForgeTrust.AppSurface.Auth.Keycloak.Tests.AlpineFixture;
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 
 /// <summary>Authenticate synthetic APK v2 members before exercising their structure and installed metadata.</summary>
-public sealed class AlpineSignedArchiveTests : IDisposable
+public sealed class AlpineSignedArchiveTests(AlpineFixture signer) : IClassFixture<AlpineFixture>
 {
-    private readonly AlpineFixture signer = new();
     private static readonly KeycloakResourceLimits Limits = new(1 << 20, 64, 1 << 20, 1 << 20, 10);
-
-    /// <inheritdoc />
-    public void Dispose() => signer.Dispose();
 
     /// <summary>Each supported algorithm must match the sole signature and the caller's explicit policy.</summary>
     [Fact]

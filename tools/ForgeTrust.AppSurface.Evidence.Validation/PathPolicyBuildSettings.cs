@@ -117,12 +117,14 @@ internal readonly record struct PathPolicyBuildSettings(
     /// <summary>Queries a project as the SDK entry point so MSBuild applies its automatic response file.</summary>
     /// <param name="project">Absolute project path in the snapshot.</param>
     /// <param name="output">Fresh path for the complete JSON response, independent of the bounded process log.</param>
+    /// <param name="includeSources">Request source items only when discovering an explicit framework's owners.</param>
     /// <returns>MSBuild arguments for reading the compiler's evaluated items before build targets run.</returns>
     /// <remarks>Quote the result filename inside the switch. MSBuild splits unquoted commas and semicolons
     /// and treats percent escapes in this filename literally.</remarks>
-    internal List<string> InventoryArguments(string project, string output) =>
+    internal List<string> InventoryArguments(string project, string output, bool includeSources) =>
         ["msbuild", project, "-nologo", .. PropertyArguments(CaptureProperties()),
-            "-getProperty:TargetFramework,TargetFrameworks", "-getItem:Compile,ProjectReference," + StagedFixtureSource.ItemName,
+            "-getProperty:TargetFramework,TargetFrameworks",
+            includeSources ? "-getItem:Compile,ProjectReference," + StagedFixtureSource.ItemName : "-getItem:ProjectReference",
             $"-getResultOutputFile:\"{output}\""];
 
     /// <summary>Defines both the grouping key and the MSBuild settings for an ordering restore.</summary>

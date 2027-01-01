@@ -115,14 +115,58 @@ package_path() {
   printf '%s/%s.%s.nupkg' "$root" "$id" "$version"
 }
 
-pack_family() {
-  local source_root=$1 version=$2 output=$3 restore_mode=$4 index project
-  for index in "${!package_ids[@]}"; do
-    project="$source_root/${package_projects[index]}"
-    "$dotnet_host" restore "$project" "$restore_mode" --disable-build-servers -m:1 -p:Configuration="$configuration"
-    "$dotnet_host" pack "$project" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
-      -p:Version="$version" -p:PackageVersion="$version" --output "$output"
+# An entry project's automatic response files do not apply when MSBuild invokes
+# it as a child. Keep the original entry points for that entire family.
+can_batch_compiler_packages() {
+  local source_root=$1 project directory
+  [[ -n "$compiler_inputs" && ${#package_projects[@]} -gt 1 ]] || return 1
+  for project in "${package_projects[@]}"; do
+    directory="$source_root/$project"
+    directory=${directory%/*}
+    [[ ! -f "$directory/MSBuild.rsp" ]] || return 1
+    while [[ -n "$directory" ]]; do
+      [[ ! -f "$directory/Directory.Build.rsp" ]] || return 1
+      directory=${directory%/*}
+    done
+    [[ ! -f /Directory.Build.rsp ]] || return 1
   done
+}
+
+write_compiler_pack_driver() {
+  # Only the fixed archive name and validated relative inventory paths enter XML.
+  local archive=$1 project target
+  printf '%s\n' '<Project>' '  <ItemGroup>'
+  for project in "${package_projects[@]}"; do
+    printf '    <_ConfigProject Include="%s/%s" />\n' "$archive" "$project"
+  done
+  printf '%s\n' '  </ItemGroup>'
+  for target in Restore Pack; do
+    printf '  <Target Name="%s">\n' "$target"
+    printf '    <MSBuild Projects="@(_ConfigProject)" Targets="%s" BuildInParallel="false" StopOnFirstFailure="true" />\n' "$target"
+    printf '%s\n' '  </Target>'
+  done
+  printf '%s\n' '</Project>'
+}
+
+pack_entry() {
+  local project=$1 version=$2 output=$3 restore_mode=$4
+  shift 4
+  "$dotnet_host" restore "$project" "$restore_mode" --disable-build-servers -m:1 -p:Configuration="$configuration" "$@"
+  "$dotnet_host" pack "$project" --no-restore --disable-build-servers -m:1 --configuration "$configuration" \
+    -p:Version="$version" -p:PackageVersion="$version" --output "$output" "$@"
+}
+
+pack_family() {
+  local source_root=$1 version=$2 output=$3 restore_mode=$4 project
+  if can_batch_compiler_packages "$source_root"; then
+    project="$source_root.proj"
+    write_compiler_pack_driver "${source_root##*/}" > "$project"
+    pack_entry "$project" "$version" "$output" "$restore_mode" -noAutoResponse
+  else
+    for project in "${package_projects[@]}"; do
+      pack_entry "$source_root/$project" "$version" "$output" "$restore_mode"
+    done
+  fi
 }
 
 apply_previous_overlay() {

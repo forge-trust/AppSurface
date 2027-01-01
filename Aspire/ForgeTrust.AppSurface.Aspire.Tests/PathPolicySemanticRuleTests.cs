@@ -139,6 +139,66 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     [Fact]
+    public void Scan_BuildsGraphsOnlyForPossiblePathFlowsAndRelativeProofs()
+    {
+        var graphs = new List<SyntaxNode>();
+        var findings = Scan("""
+            using System.IO;
+            using static System.IO.Path;
+            static class Source
+            {
+                static void Plain(string input)
+                {
+                    File.Exists(input);
+                    Directory.Exists(Combine(input, "child"));
+                }
+                static void Relative(string root)
+                {
+                    var name = "leaf";
+                    GetFullPath(basePath: root, path: name);
+                }
+                static void Append(string root)
+                {
+                    var path = root;
+                    path += "/file";
+                    File.Exists(path);
+                }
+                static void Nested(string root)
+                {
+                    bool Check() => Directory.Exists($"{root}/nested");
+                    Check();
+                }
+            }
+            """, graphCreated: graphs.Add);
+
+        Assert.Equal(["Relative", "Append", "Nested"], graphs.Select(node =>
+            Assert.IsType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>(node).Identifier.ValueText));
+        Assert.Equal(["Path.Combine", "Path.GetFullPath", "HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"],
+            findings.Select(item => item.Rule));
+    }
+
+    [Fact]
+    public void Scan_PreservesArgumentOrderAndClearsAnOverwrittenOrigin()
+    {
+        var findings = Scan("""
+            using System.IO;
+            static class Source
+            {
+                static void Copy(string root, string replacement)
+                {
+                    var path = root + "/first";
+                    File.Copy(destFileName: path, sourceFileName: path = replacement);
+                    File.Exists(path);
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("HandBuiltPath.Concatenation", finding.Rule);
+        Assert.Contains("destFileName[1]", finding.Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Scan_IncludesOuterGraphsForNestedAndTopLevelFilesystemUses()
     {
         var findings = Scan("""
@@ -1756,13 +1816,13 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     private static IReadOnlyList<PathPolicyFinding> Scan(string source,
-        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary)
+        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary, Action<SyntaxNode>? graphCreated = null)
     {
         var tree = CSharpSyntaxTree.ParseText(source, path: "src/Sample.cs");
         var compilation = CSharpCompilation.Create("PathPolicyRuleFixtures", [tree], References,
             new CSharpCompilationOptions(outputKind));
         Assert.DoesNotContain(compilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-        return PathPolicyRules.Scan(compilation.GetSemanticModel(tree), CancellationToken.None);
+        return PathPolicyRules.Scan(compilation.GetSemanticModel(tree), CancellationToken.None, graphCreated);
     }
 
     private static MetadataReference[] GetFrameworkReferences()

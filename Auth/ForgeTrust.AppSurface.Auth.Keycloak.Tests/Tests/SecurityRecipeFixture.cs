@@ -38,7 +38,10 @@ internal sealed class SecurityRecipeFixture : IDisposable
     internal string ArchivePath => MaterialPaths[Recipe.SourceImage.ArchiveMaterialId!];
     internal string FinalArchivePath { get; }
 
-    internal static SecurityRecipeFixture Create(bool complete = false)
+    /// <summary>Builds a private runtime recipe with its own paths, package index and signed inputs.</summary>
+    /// <param name="complete">Include the remaining material families in addition to the runtime.</param>
+    /// <param name="signer">Class-scoped signer. Standalone fixture generation omits it for a fresh authority.</param>
+    internal static SecurityRecipeFixture Create(bool complete = false, SignedRepositorySigner? signer = null)
     {
         var root = TestPathUtils.PathUnder(KeycloakSecurity.PrivateTemporaryRoot(), "keycloak-security-fixture-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -54,7 +57,7 @@ internal sealed class SecurityRecipeFixture : IDisposable
                 ["libssl3t64"] = BuildDeb("libssl3t64", "3.0.0")
             };
             var paragraphs = packageBytes.Select(item => PackageParagraph(item.Key, "3.0.0", item.Value)).ToArray();
-            var signed = SignedRepositoryFixture.Create(packageIndexText: string.Join("\n", paragraphs));
+            var signed = SignedRepositoryFixture.Create(signer, packageIndexText: string.Join("\n", paragraphs));
 
             var bytesById = new Dictionary<string, byte[]>(StringComparer.Ordinal)
             {

@@ -363,9 +363,8 @@ public sealed class CoverageFanInApplicabilityTests(
         using var fixture = await Fixture.CreateAsync(sourcePatch);
         fixture.UseV3Contract();
         fixture.UsePatchLineMode(mode, minPatchBranch: 0);
-        await fixture.CapturePrimaryAsync(Report(aggregateClasses: PassingAggregateClasses,
-            changedLine: ReportedLine.OneBranchHit));
-        await fixture.ComposeAsync([]);
+        await fixture.PreparePrimaryAsync(Report(aggregateClasses: PassingAggregateClasses,
+            changedLine: ReportedLine.OneBranchHit), expectRejection: !accepted);
 
         var result = await fixture.AcceptV3Async([]);
 
@@ -385,11 +384,10 @@ public sealed class CoverageFanInApplicabilityTests(
     [InlineData(false)]
     public async Task V3AggregateOnlyAcceptanceWritesOnlyAggregateEvidenceAndReplaysReadOnly(bool passes)
     {
-        using var fixture = await Fixture.CreatePrivateAsync(baseline);
+        using var fixture = await Fixture.OpenBaselineAsync(baseline);
         fixture.UseV3AggregateOnlyContract();
-        await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1,
-            changedLine: passes ? ReportedLine.BothBranchesHit : ReportedLine.Missed));
-        await fixture.ComposeAsync([]);
+        await fixture.PreparePrimaryAsync(Report(aggregateClasses: 1,
+            changedLine: passes ? ReportedLine.BothBranchesHit : ReportedLine.Missed), expectRejection: !passes);
 
         var result = await fixture.AcceptAggregateOnlyV3Async();
 
@@ -440,7 +438,7 @@ public sealed class CoverageFanInApplicabilityTests(
     [InlineData(false)]
     public async Task V3NoAddedLinesAndExactEmptyDiffShapesAreAcceptedAsNotApplicable(bool empty)
     {
-        using var fixture = await Fixture.CreatePrivateAsync(baseline);
+        using var fixture = empty ? await Fixture.OpenBaselineAsync(baseline) : await Fixture.CreatePrivateAsync(baseline);
         if (!empty) await fixture.SelectNoAddedLinesPatchAsync();
         fixture.UseV3Contract();
         await fixture.CapturePrimaryAsync(Report(aggregateClasses: 1));
@@ -456,6 +454,9 @@ public sealed class CoverageFanInApplicabilityTests(
         AssertV3NotApplicable(applicability.Composed.Branch, changedLines: 0);
         using var metadata = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(fixture.Accepted, "diff-metadata.json")));
         Assert.Equal(empty, metadata.RootElement.GetProperty("empty").GetBoolean());
+        Assert.Equal(fixture.BaseCommit, metadata.RootElement.GetProperty("requestedBaseCommit").GetString());
+        Assert.Equal(fixture.BaseCommit, metadata.RootElement.GetProperty("mergeBaseCommit").GetString());
+        Assert.Equal(fixture.Policy.Source.Commit, metadata.RootElement.GetProperty("headCommit").GetString());
         var changes = metadata.RootElement.GetProperty("changes").EnumerateArray().ToArray();
         if (empty)
             Assert.Empty(changes);
@@ -996,6 +997,15 @@ public sealed class CoverageFanInApplicabilityTests(
                 fixture.InitializePolicy(identity, Assert.IsType<string>(source.BaseCommit));
             });
 
+        /// <summary>Uses the unmodified initial commit with private outputs for a read-only comparison.</summary>
+        /// <remarks>Use <see cref="CreatePrivateAsync"/> before editing files or advancing HEAD.</remarks>
+        internal static Task<Fixture> OpenBaselineAsync(Sha1Baseline baseline) =>
+            PrepareAsync(new Fixture(baseline.Repository), async fixture =>
+            {
+                fixture.InitializePolicy(await baseline.IdentityAsync());
+                Assert.Null(baseline.BaseCommit);
+            });
+
         /// <summary>
         /// Copies a committed baseline, including its index and objects. Only this copy may be edited.
         /// Each patch commit gets a fresh source identity before capture.
@@ -1237,6 +1247,22 @@ public sealed class CoverageFanInApplicabilityTests(
                     }
                 }
             }));
+        }
+
+        /// <summary>Prepares a v3 primary and composition for a paired acceptance and rejection theory.</summary>
+        /// <param name="report">This case's complete producer report.</param>
+        /// <param name="expectRejection">Reuse only setup queries on a fixed checkout for the rejection case.
+        /// The successful case exercises the public capture and composition with live commands.</param>
+        internal async Task PreparePrimaryAsync(string report, bool expectRejection)
+        {
+            if (expectRejection)
+            {
+                await PrepareRejectionAsync(report);
+                return;
+            }
+
+            await CapturePrimaryAsync(report);
+            await ComposeAsync([]);
         }
 
         /// <summary>Prepares a fixed checkout for a public acceptance that should reject its evidence.</summary>

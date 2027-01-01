@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
 using CliWrap;
+using ForgeTrust.AppSurface.PackageIndex;
 using ForgeTrust.AppSurface.Testing;
 using Xunit.Abstractions;
 
@@ -43,10 +44,10 @@ public sealed class PackedAuthReloadConsumerTests(ITestOutputHelper output)
             var producerEnvironment = new Dictionary<string, string>();
             var projects = new[]
             {
-                TestPathUtils.PathUnder(repository, "ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core.csproj"),
-                TestPathUtils.PathUnder(repository, "Auth", "ForgeTrust.AppSurface.Auth", "ForgeTrust.AppSurface.Auth.csproj"),
-                TestPathUtils.PathUnder(repository, "Auth", "ForgeTrust.AppSurface.Auth.AspNetCore", "ForgeTrust.AppSurface.Auth.AspNetCore.csproj"),
-                TestPathUtils.PathUnder(repository, "Auth", "ForgeTrust.AppSurface.Auth.Testing", "ForgeTrust.AppSurface.Auth.Testing.csproj")
+                TestPathUtils.RelativePath("ForgeTrust.AppSurface.Core", "ForgeTrust.AppSurface.Core.csproj"),
+                TestPathUtils.RelativePath("Auth", "ForgeTrust.AppSurface.Auth", "ForgeTrust.AppSurface.Auth.csproj"),
+                TestPathUtils.RelativePath("Auth", "ForgeTrust.AppSurface.Auth.AspNetCore", "ForgeTrust.AppSurface.Auth.AspNetCore.csproj"),
+                TestPathUtils.RelativePath("Auth", "ForgeTrust.AppSurface.Auth.Testing", "ForgeTrust.AppSurface.Auth.Testing.csproj")
             };
             var properties = new[]
             {
@@ -58,14 +59,15 @@ public sealed class PackedAuthReloadConsumerTests(ITestOutputHelper output)
 
             // A fresh artifacts path keeps producer builds clear of other worktree builds.
             await RunAsync(dotnet, repository,
-                ["build", projects[^1], "-c", "Release", "--disable-build-servers", "--artifacts-path", artifacts, .. properties],
+                ["build", TestPathUtils.PathUnder(repository, projects[^1]), "-c", "Release", "--disable-build-servers",
+                    "--artifacts-path", artifacts, .. properties],
                 "build candidate packages", budget, TimeSpan.FromMinutes(2), producerEnvironment);
-            foreach (var project in projects)
+            foreach (var pack in PackageProjectBatch.PrepareNoBuildPacks(repository, work, projects))
             {
                 await RunAsync(dotnet, repository,
-                    ["pack", project, "-c", "Release", "--no-build", "--no-restore", "--disable-build-servers",
+                    [.. pack, "-c", "Release", "--disable-build-servers",
                         "--artifacts-path", artifacts, "--output", feed, .. properties],
-                    "pack " + Path.GetFileNameWithoutExtension(project), budget, TimeSpan.FromMinutes(2), producerEnvironment);
+                    "pack candidate packages", budget, TimeSpan.FromMinutes(2), producerEnvironment);
             }
 
             var hashes = PackageIds.ToDictionary(

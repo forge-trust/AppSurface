@@ -22,12 +22,14 @@ internal readonly record struct ProjectCaptureKey(string ProjectPath, string Tar
 }
 
 /// <summary>Schedules pending compiler captures for one inventory. Recompute after restore changes the graph.</summary>
-/// <param name="IndividualFirst">Ordered captures required before nested builds can write generated sources.</param>
+/// <param name="ParentBatches">Independent outermost owners eligible for a shared traversal before any nested build.</param>
+/// <param name="BeforeNested">All required predecessors in order, including parents a traversal might decline to capture.</param>
 /// <param name="Batches">Compatible groups in build order. Any remaining owners load individually on demand.</param>
 /// <param name="RequiresOrderingRestore">Whether the initial inventory needs a restore before the first capture.</param>
 /// <param name="SharedRestoreCandidates">Absolute project paths eligible for a traversal with matching restore properties.</param>
 internal sealed record PathPolicyCapturePlan(
-    IReadOnlyList<ProjectCaptureKey> IndividualFirst,
+    (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] ParentBatches,
+    IReadOnlyList<ProjectCaptureKey> BeforeNested,
     (PathPolicyBuildSettings Settings, ProjectCaptureKey[] Projects)[] Batches,
     bool RequiresOrderingRestore,
     IReadOnlySet<string> SharedRestoreCandidates)
@@ -43,13 +45,14 @@ internal sealed record PathPolicyCapturePlan(
     internal static PathPolicyCapturePlan Create(string snapshotRoot, string configuration, PathPolicyProjectGraph graph,
         IReadOnlyList<ProjectCaptureKey> pending, IReadOnlySet<ProjectCaptureKey> eligible, CancellationToken cancellationToken)
     {
-        var (first, remaining) = OrderCaptures(pending, graph, cancellationToken);
+        var (outermost, first, remaining) = OrderCaptures(pending, graph, cancellationToken);
         // The capture import is a global property. Keep it out of the entire build graph
         // of any owner that relies on its own import or has a nonstandard build context.
         var individual = graph.IndividualProjects(item =>
             PathPolicyFixtureFeed.GetPackageFamily(RelativePath(snapshotRoot, item.ProjectPath)) is not null, cancellationToken);
-        var candidates = remaining.Where(item => eligible.Contains(item) && !individual.Contains(item.ProjectPath));
-        var batches = SelectCompatibleBatches(snapshotRoot, configuration, candidates, graph, cancellationToken).ToArray();
+        bool CanBatch(ProjectCaptureKey key) => eligible.Contains(key) && !individual.Contains(key.ProjectPath);
+        var parents = SelectCompatibleBatches(snapshotRoot, configuration, outermost.Where(CanBatch), graph, cancellationToken).ToArray();
+        var batches = SelectCompatibleBatches(snapshotRoot, configuration, remaining.Where(CanBatch), graph, cancellationToken).ToArray();
 
         // A shared traversal restores all its owners before compiling. Separate builds can reveal an
         // enclosing dependency only after a nested build has already written generated sources.
@@ -64,15 +67,18 @@ internal sealed record PathPolicyCapturePlan(
             shared.UnionWith(pending.Select(key => key.ProjectPath).Where(path =>
                 !individual.Contains(path) && graph.Projects[path].CanShareOrderingRestore));
         }
-        return new(first, batches, requiresRestore, shared);
+        return new(parents, first, batches, requiresRestore, shared);
     }
 
     /// <summary>Orders captures whose default source globs could pick up a nested project's generated attributes.</summary>
-    /// <returns>Both parts of the schedule. Unselected projects build through their actual consumers.</returns>
-    private static (IReadOnlyList<ProjectCaptureKey> First, IReadOnlyList<ProjectCaptureKey> Remaining) OrderCaptures(
+    /// <returns>The independent outermost candidates, the full predecessor order and the remaining owners.
+    /// Unselected projects build through their actual consumers.</returns>
+    private static (IReadOnlyList<ProjectCaptureKey> Outermost, IReadOnlyList<ProjectCaptureKey> First,
+        IReadOnlyList<ProjectCaptureKey> Remaining) OrderCaptures(
         IReadOnlyList<ProjectCaptureKey> selections, PathPolicyProjectGraph graph, CancellationToken cancellationToken)
     {
-        var individualFirst = new List<ProjectCaptureKey>();
+        ProjectCaptureKey[] outermost = [];
+        var predecessors = new List<ProjectCaptureKey>();
         while (selections.Count > 0)
         {
             var owners = selections.Select(item => item.ProjectPath).ToArray();
@@ -95,17 +101,21 @@ internal sealed record PathPolicyCapturePlan(
             graph.ExpandConsumers(enclosing, cancellationToken);
             graph.ExpandConsumers(nested, cancellationToken);
             var first = selections.Where(item => enclosing.Contains(item.ProjectPath) && !nested.Contains(item.ProjectPath)).ToArray();
+            // Only the initial group is safe before all predecessors. A later parent may itself
+            // live under an earlier parent's compile glob. Never batch the mixed-role fallback.
+            if (predecessors.Count == 0)
+                outermost = first;
             if (first.Length == 0)
             {
                 // One SDK build can require both projects. Keep its reference order intact.
                 first = selections.Where(item => enclosing.Contains(item.ProjectPath))
                     .OrderBy(item => Path.GetDirectoryName(item.ProjectPath), PathComparer).ToArray();
             }
-            individualFirst.AddRange(first);
+            predecessors.AddRange(first);
             selections = selections.Except(first).ToArray();
         }
 
-        return new(individualFirst, selections);
+        return (outermost, predecessors, selections);
     }
 
     /// <summary>Groups compatible owners, leaving singletons and custom dependency graphs to individual capture.</summary>

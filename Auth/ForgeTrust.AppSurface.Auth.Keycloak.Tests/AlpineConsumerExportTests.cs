@@ -14,7 +14,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("arm64")]
     public void ExportsCanonicalOfflineConsumerInputs(string architecture)
     {
-        using var fixture = new Candidate(architecture);
+        using var fixture = new Candidate(repository, architecture);
         var configuredRoot = Environment.GetEnvironmentVariable("APPSURFACE_ALPINE_FIXTURES");
         var root = string.IsNullOrWhiteSpace(configuredRoot) ? fixture.Image.Root : configuredRoot;
         Assert.True(Path.IsPathFullyQualified(root), "APPSURFACE_ALPINE_FIXTURES must be an absolute path.");

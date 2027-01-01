@@ -1,24 +1,18 @@
-using System.Text.Json;
-using FakeItEasy;
-using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
-[Collection(nameof(RepositoryRecommendationCorpusCollection))]
-public sealed class RepositoryRecommendationCorpusTests
+[Collection(nameof(RepositoryRecommendationChecks))]
+public sealed class RepositoryRecommendationCorpusTests(RepositoryRecommendationFixture fixture)
 {
     [Fact]
     public async Task ConfigValidationSample_ShouldPublishItsAuthoredExampleRoleAndCanonicalRoute()
     {
         const string sourcePath = "examples/config-validation/README.md";
-        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var options = CreateRepositoryOptions(repoRoot);
+        var repoRoot = fixture.Root;
+        var options = fixture.Options;
         var pathPolicy = new AppSurfaceDocsHarvestPathPolicy(
             options,
             NullLogger<AppSurfaceDocsHarvestPathPolicy>.Instance);
@@ -69,36 +63,12 @@ public sealed class RepositoryRecommendationCorpusTests
     [Fact]
     public async Task FiveRoleCorpus_ShouldKeepItsSourceRolesAndExpectedDestinationsPubliclyResolvable()
     {
-        var repoRoot = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var options = CreateRepositoryOptions(repoRoot);
-        using var expectations = JsonDocument.Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(
-            repoRoot,
-            "Web",
-            "ForgeTrust.AppSurface.Docs.Tests",
-            "TestData",
-            "Issue255Recommendations",
-            "expected-next-reads.json")));
-        var cases = expectations.RootElement.GetProperty("cases").EnumerateArray().ToArray();
+        var cases = fixture.Expectations.GetProperty("cases").EnumerateArray().ToArray();
         Assert.Equal(
             ["api-reference", "example", "guide", "section-landing", "troubleshooting"],
             cases.Select(item => item.GetProperty("role").GetString()).OrderBy(role => role, StringComparer.Ordinal));
 
-        var environment = A.Fake<IWebHostEnvironment>();
-        A.CallTo(() => environment.ContentRootPath).Returns(repoRoot);
-        using var cache = new MemoryCache(new MemoryCacheOptions());
-        using var memo = new Memo(cache);
-        var aggregator = new DocAggregator(
-            [
-                new MarkdownHarvester(NullLogger<MarkdownHarvester>.Instance, File.ReadAllTextAsync, options),
-                new CSharpDocHarvester(options, NullLogger<CSharpDocHarvester>.Instance),
-                new JavaScriptDocHarvester(options, NullLogger<JavaScriptDocHarvester>.Instance),
-                new PythonDocHarvester(options, NullLogger<PythonDocHarvester>.Instance)
-            ],
-            options,
-            environment,
-            memo,
-            new AppSurfaceDocsHtmlSanitizer(),
-            NullLogger<DocAggregator>.Instance);
+        var aggregator = fixture.Aggregator;
         var payload = await aggregator.GetSearchIndexPayloadAsync();
         Assert.All((await aggregator.GetHarvestHealthAsync()).Harvesters, harvester => Assert.True(
             harvester.Status is DocHarvesterHealthStatus.Succeeded or DocHarvesterHealthStatus.ReturnedEmpty,
@@ -149,20 +119,5 @@ public sealed class RepositoryRecommendationCorpusTests
                 Assert.NotEqual(true, targetNode.Metadata?.HideFromPublicNav);
             }
         }
-    }
-
-    private static AppSurfaceDocsOptions CreateRepositoryOptions(string repoRoot)
-    {
-        var options = new AppSurfaceDocsOptions();
-        var configuration = new ConfigurationBuilder()
-            .AddJsonFile(TestPathUtils.PathUnder(
-                repoRoot,
-                "Web",
-                "ForgeTrust.AppSurface.Docs.Standalone",
-                "appsettings.json"))
-            .Build();
-        configuration.GetSection("AppSurfaceDocs").Bind(options);
-        options.Source.RepositoryRoot = repoRoot;
-        return options;
     }
 }

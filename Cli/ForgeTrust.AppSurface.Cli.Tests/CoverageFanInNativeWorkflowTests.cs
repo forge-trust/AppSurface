@@ -311,8 +311,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
     private static async Task<string> VerifyAndImportAsync(Fixture fixture, CoverageFanInPolicy policy,
         CoverageSupplement producer, string collection, string capture)
     {
-        var attachments = Directory.EnumerateFiles(collection, "coverage.cobertura.xml", SearchOption.AllDirectories)
-            .Where(path => path.Contains("collector-results", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var reports = Directory.GetFiles(collection, "coverage.cobertura.xml", SearchOption.AllDirectories);
         string[] expectedProjects = producer.Id switch
         {
             "native" => [fixture.TestProjects[0]],
@@ -320,7 +319,7 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
             _ => throw new InvalidOperationException(producer.Id),
         };
         Assert.Equal(expectedProjects, producer.TestProjects);
-        Assert.Equal(expectedProjects.Length, attachments.Length);
+        Assert.Equal(expectedProjects.Length, reports.Count(path => path.Contains("collector-results", StringComparison.OrdinalIgnoreCase)));
         using var inventory = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "collector-inventory.json")));
         Assert.Equal(1, inventory.RootElement.GetProperty("schemaVersion").GetInt32());
         var entries = inventory.RootElement.GetProperty("reports").EnumerateArray().ToArray();
@@ -328,26 +327,29 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         using var timings = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "timings.json")));
         var executions = timings.RootElement.GetProperty("projects").EnumerateArray()
             .ToDictionary(entry => entry.GetProperty("project").GetString()!, StringComparer.Ordinal);
+        using var manifest = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "manifest.json")));
+        var sourceRoot = manifest.RootElement.GetProperty("sourceRoot").GetString()!;
+        var originals = new List<(XDocument Document, string SourceRoot)>(entries.Length);
         for (var index = 0; index < entries.Length; index++)
         {
             var name = "collector-" + index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) + ".cobertura.xml";
             Assert.Equal(name, entries[index].GetProperty("file").GetString());
             var invocation = executions[expectedProjects[index]].GetProperty("invocationDirectory").GetString()!;
-            var attachment = Assert.Single(Directory.EnumerateFiles(
-                TestPathUtils.PathUnder(collection, invocation), "coverage.cobertura.xml", SearchOption.AllDirectories));
-            Assert.Equal(File.ReadAllBytes(attachment), File.ReadAllBytes(TestPathUtils.PathUnder(capture, name)));
+            var directory = Path.TrimEndingDirectorySeparator(TestPathUtils.PathUnder(collection, invocation));
+            var attachment = Assert.Single(reports, path => path.Length > directory.Length
+                && path[directory.Length] == Path.DirectorySeparatorChar && path.StartsWith(directory, StringComparison.Ordinal));
+            var captured = File.ReadAllBytes(TestPathUtils.PathUnder(capture, name));
+            Assert.Equal(File.ReadAllBytes(attachment), captured);
+            using var stream = new MemoryStream(captured, writable: false);
+            originals.Add((XDocument.Load(stream), sourceRoot));
         }
-        using var manifest = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "manifest.json")));
-        var sourceRoot = manifest.RootElement.GetProperty("sourceRoot").GetString()!;
-        var originals = entries.Select(entry => (XDocument.Load(TestPathUtils.PathUnder(capture,
-            entry.GetProperty("file").GetString()!)), sourceRoot)).ToArray();
         var projection = XDocument.Load(TestPathUtils.PathUnder(capture, "coverage.cobertura.xml"));
         ForgeTrust.AppSurface.Evidence.Coverage.CoverageFanInIndependentVerifier.VerifyNativeCollection(originals, projection);
         Assert.False(File.Exists(TestPathUtils.PathUnder(capture, "collector.cobertura.xml")));
         var importedPath = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-imported");
         var imported = await CoverageFanIn.CaptureAsync(new CoverageCaptureRequest(
             policy, fixture.Repository, importedPath, producer.Id, ImportDirectory: capture,
-            OriginalSourceRoot: manifest.RootElement.GetProperty("sourceRoot").GetString()));
+            OriginalSourceRoot: sourceRoot));
         Assert.Equal(CoverageOperationOutcome.Succeeded, imported.Outcome);
         Assert.True(imported.Effects.Imported);
         Assert.Equal(CoverageObservation.CollectedExecution, imported.Observation);

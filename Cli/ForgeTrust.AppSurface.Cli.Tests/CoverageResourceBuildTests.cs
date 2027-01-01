@@ -26,7 +26,8 @@ public sealed class CoverageResourceBuildTests
         Assert.Contains("-property:_CommandLineDefinedRuntimeIdentifier=true", inputs.EvaluationArguments);
         Assert.Contains("-property:Custom=one", inputs.EvaluationArguments);
         Assert.Contains($"-property:OutputPath=\"{TestPathUtils.PathUnder(Environment.CurrentDirectory, "artifacts")}\"", inputs.EvaluationArguments);
-        Assert.Contains("-property:_CommandLineDefinedOutputPath=true", inputs.EvaluationArguments);
+        Assert.Single(inputs.EvaluationArguments, property => property == "-property:_CommandLineDefinedOutputPath=true");
+        Assert.Single(inputs.RestoreArguments, property => property == "-property:_CommandLineDefinedOutputPath=true");
         Assert.Equal("secret", inputs.EnvironmentOverrides["TOKEN"]);
         Assert.Equal("net10.0", inputs.TargetFramework);
         Assert.Equal("linux-x64", inputs.RuntimeIdentifier);
@@ -102,6 +103,24 @@ public sealed class CoverageResourceBuildTests
         Assert.Equal("linux-arm64", inputs.RuntimeIdentifier);
         Assert.Equal("test", inputs.EnvironmentOverrides["MODE"]);
         Assert.Contains($"-property:OutputPath=\"{TestPathUtils.PathUnder(Environment.CurrentDirectory, "out=custom")}\"", inputs.EvaluationArguments);
+    }
+
+    [Fact]
+    public void MatchesEvaluation_RequiresTheSameSelectorPropertiesAndEnvironment()
+    {
+        string[] properties = ["-p:First=1", "-p:Second=2"];
+        string[] environment = ["-e", "MODE=test", "-e", "OTHER=two"];
+        var inputs = CoverageResourceBuildInputs.Create([.. properties, .. environment], "Release");
+
+        Assert.True(Matches([.. properties, "-e", "OTHER=two", "-e", "MODE=test"]));
+        Assert.False(Matches([.. properties, .. environment, "-f", "net10.0"]));
+        Assert.False(Matches([properties[1], properties[0], .. environment]));
+        Assert.False(Matches(properties));
+        Assert.False(Matches([.. properties, "-e", "MODE=test"]));
+        Assert.False(Matches([.. properties, "-e", "MODE=test", "-e", "OTHER=different"]));
+        Assert.False(Matches([.. properties, "-e", "MODE=test", "-e", "DIFFERENT=two"]));
+
+        bool Matches(string[] arguments) => inputs.MatchesEvaluation(new CoverageReloadArguments("run", arguments));
     }
 
     [Fact]

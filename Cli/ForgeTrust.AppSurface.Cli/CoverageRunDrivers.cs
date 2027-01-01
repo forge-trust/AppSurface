@@ -130,6 +130,22 @@ internal sealed record CoverageResourceBuildInputs
     /// <summary>True when the caller supplied <c>--no-restore</c> or <c>--no-build</c>.</summary>
     internal bool NoRestore { get; }
 
+    /// <summary>Checks whether a passive resource query has the same SDK inputs as capability discovery.</summary>
+    /// <param name="reload">The reload arguments used by the same project in this preflight.</param>
+    /// <returns>True for the same framework selection, ordered properties and child environment.</returns>
+    /// <remarks>Use only within the current evaluation pass. An inline build can replace imported properties.</remarks>
+    internal bool MatchesEvaluation(CoverageReloadArguments reload)
+    {
+        if (TargetFramework != reload.Framework || !EvaluationArguments.SequenceEqual(reload.Properties))
+            return false;
+
+        var environment = reload.EnvironmentOverrides;
+        return environment is null
+            ? EnvironmentOverrides.Count == 0
+            : EnvironmentOverrides.Count == environment.Count
+                && EnvironmentOverrides.All(pair => environment.TryGetValue(pair.Key, out var value) && value == pair.Value);
+    }
+
     /// <summary>Creates matching build, listing, and evaluation inputs from literal test tokens.</summary>
     /// <param name="testArguments">Original additional <c>dotnet test</c> tokens.</param>
     /// <param name="configuration">Configuration selected by the coverage-run request.</param>
@@ -362,7 +378,6 @@ internal sealed record CoverageResourceBuildInputs
             foreach (var property in CoverageReloadArguments.OutputProperties(
                 "coverage run", propertyName == "ArtifactsPath", value, _workingDirectory))
                 AddSharedProperty(property);
-            if (propertyName == "OutputPath") AddSharedProperty("-property:_CommandLineDefinedOutputPath=true");
         }
 
         public void ProjectEnvironment(string argument, string value)
@@ -863,7 +878,7 @@ internal static class CoverageRunDriverPreflight
     /// <param name="supervisor">Run-scoped supervisor for evaluation operations and cancellation.</param>
     /// <param name="inputs">The same build identity projection used for build and test listings.</param>
     /// <param name="cancellationToken">Cancellation token for evaluation.</param>
-    /// <param name="currentEvaluation">Optional capability lookup from the same post-build inputs. A miss queries MSBuild.</param>
+    /// <param name="currentEvaluation">Optional capability lookup from this evaluation pass with matching inputs. A miss queries MSBuild.</param>
     /// <returns>One JSON result for a single-target project, or one inner-build result per selected target framework.</returns>
     /// <exception cref="InvalidDataException">A selected target or its evaluated output path cannot be resolved.</exception>
     internal static async Task<IReadOnlyList<string>> EvaluateResourceTargetsAsync(

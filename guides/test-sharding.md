@@ -223,7 +223,10 @@ verification with live processes, and exercise the full public workflow in the s
 Always use live processes for tests of checkout, environment or SDK changes.
 
 In the [applicability tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInApplicabilityTests.cs),
-keep an empty comparison separate from a patch with no added lines. One real commit can
+the aggregate-only cases and the exact empty comparison read the unchanged baseline directly.
+Use the [fixture query runner](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageFanInFixtureQueries.cs)
+for the rejection side of the paired aggregate and branch-mode tests. Both sides run live acceptance.
+Keep an empty comparison separate from a patch with no added lines. One real commit can
 delete a file, rename another and add an empty file. Check each record's kind, old and new
 paths and empty ranges, then independently verify the accepted result.
 
@@ -280,6 +283,10 @@ layout can still start a harvest.
 The [read-only evaluator cases](../Web/ForgeTrust.AppSurface.Docs.Tests/RepositoryAppSurfaceEvaluatorDocsTests.cs)
 share one index for the same Markdown inputs and sanitizer. Keep independent caches when testing
 invalidation, changing harvesters or [measuring a cold generation](../Web/ForgeTrust.AppSurface.Docs.Tests/RepositoryRecommendationResourceMeasurements.cs).
+The [recommendation checks](../Web/ForgeTrust.AppSurface.Docs.Tests/RepositoryRecommendationCorpusCollection.cs)
+share the standalone repository snapshot for route and ranking assertions. Use this fixture only
+for read-only checks with the same four harvesters. The separate measurement collection creates
+its own caches and keeps the original overlap and cold-start scenarios.
 The [repository link checks](../Web/ForgeTrust.AppSurface.Docs.Tests/DocAggregatorTests.cs)
 share sanitized output only for the same immutable HTML string. Markdown-only and combined C#
 harvests still build separate route maps, and rewritten strings go through the sanitizer again.
@@ -351,7 +358,10 @@ A malformed second project must name the failing owner. Keep an expansion-sensit
 path in the direct query case to exercise the separate discovery and framework processes.
 For nested builds, use independent parent globs. Put parent and child response files in
 different trees and check each owner's symbol before and after ordering restores through
-the query counts and final bindings. The ordinary projects should still share a batch.
+the query counts and final bindings. Check that independent outermost parents share one
+[compiler traversal](../tools/ForgeTrust.AppSurface.Evidence.Validation/PathPolicyCompilerBatch.cs)
+and their ordinary children share a later one. Keep nested parents and nearest-owner fallbacks
+out of the first traversal, even if the restored filter leaves only one eligible parent.
 Use one compiler log to check that both restore warnings and standard-output notices stay
 out of the JSON result. For staged programs, check direct selection with ordinary inventory
 and owner expansion with a response file. Both must bind each program to the shared seed
@@ -464,6 +474,24 @@ can copy the reports from one successful collection for the same consumer commit
 hash. The missing writer case can use the same inputs. Every case runs the installed gate before
 checking report faults or writer failure. Keep source integrity, package identity and successful
 acceptance journeys independent.
+
+The [Auth reload](../Auth/ForgeTrust.AppSurface.Auth.Testing.Tests/PackedAuthReloadConsumerTests.cs)
+and [Aspire package](../Aspire/ForgeTrust.AppSurface.Aspire.Testing.Tests/PackedPackageConsumerTests.cs)
+fixtures each build their own dependency graph once. Use the [sequential pack driver](../tools/ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs)
+for compatible outputs of that build. Keep each fixture's version, feed and restore isolation.
+Verify each resulting package and run every consumer scenario against the selected bytes.
+The Auth probe subscribes before replacing the settings file and checks the HTTP response again
+after the new value arrives. Keep the full observation window for cases that must suppress reloads.
+
+The [Alpine fixtures](../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/AlpineFixture.cs)
+use one ephemeral signer per xUnit class. Copy the default index and package bytes by architecture.
+Sign replacements and control overrides separately. The
+[final-image drift cases](../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/AlpineResolutionTests.cs)
+share a read-only captured plan after checking the unmodified image. Each case still builds and
+inspects a private final image. Changes to the base, repository or captured files need a fresh plan.
+For [signed repository inputs](../Auth/ForgeTrust.AppSurface.Auth.Keycloak.Tests/Tests/SignedRepositoryFixture.cs),
+share only the generated key pair. Rebuild the OpenPGP packets, certifications and signed bytes
+for each case. Use a separate authority for wrong-signer tests and standalone fixture generation.
 
 Add a host when a serial collection or one long serial class is the last thing running in a
 project that otherwise finishes much earlier. Check the per-host durations that `dotnet test` prints

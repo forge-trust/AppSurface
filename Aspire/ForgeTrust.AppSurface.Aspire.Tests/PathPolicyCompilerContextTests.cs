@@ -277,7 +277,7 @@ public sealed class PathPolicyCompilerContextTests
         WriteFile(snapshot, "Web/ForgeTrust.RazorWire/ForgeTrust.RazorWire.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
-              <Target Name="VerifyRazorWireGeneratedAssetsForPack" BeforeTargets="GenerateNuspec"
+              <Target Name="VerifyRazorWireGeneratedAssetsForPack" BeforeTargets="Restore;GenerateNuspec"
                       Condition="'$(VerifyRazorWireGeneratedAssetsBeforePack)' != 'false'">
                 <Error Text="The compiler snapshot does not contain the browser build dependencies." />
               </Target>
@@ -309,9 +309,9 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal(2, contexts.Count);
         Assert.Equal(1, scratch.Stages.Inventory);
 
-        // The nine ordinary dependencies, RazorWire and the two Docs projects have distinct pack settings.
+        // RazorWire shares the first traversal with the nine ordinary dependencies. Docs and LikeC4 follow.
         var feedRoot = TestPathUtils.PathUnder(scratch.CompilerScratch, nameof(PathPolicyFixturePackages.DocsCandidate));
-        Assert.Equal(3, Directory.GetFiles(feedRoot, "*.log").Length);
+        Assert.Equal(2, Directory.GetFiles(feedRoot, "*.log").Length);
         Assert.Equal(12, Directory.GetFiles(TestPathUtils.PathUnder(feedRoot, "feed"), "*.nupkg").Length);
 
         var docs = Assert.Single(contexts, context => context.Path == consumer);
@@ -390,6 +390,10 @@ public sealed class PathPolicyCompilerContextTests
                     <TargetFramework>net10.0</TargetFramework>
                     <PackageId>{id}</PackageId>
                   </PropertyGroup>
+                  <Target Name="CheckCompilerPackProperties" BeforeTargets="Restore;GenerateNuspec"
+                          Condition="'$(VerifyRazorWireGeneratedAssetsBeforePack)' != ''">
+                    <Error Text="RazorWire pack settings leaked into {id}." />
+                  </Target>
                 </Project>
                 """;
             WriteFile(root, projectPath, packageProject);
@@ -862,6 +866,7 @@ public sealed class PathPolicyCompilerContextTests
                 .Select(key.CaptureFile),
                 File.Exists);
             var capture = Assert.IsType<CompilerCapture>(JsonSerializer.Deserialize<CompilerCapture>(await File.ReadAllTextAsync(file)));
+            Assert.Empty(capture.GeneratedInputs);
             var error = await Record.ExceptionAsync(() =>
                 models.BuildAsync(owner, capture, project, CancellationToken.None));
             Assert.NotNull(error);
@@ -989,7 +994,8 @@ public sealed class PathPolicyCompilerContextTests
 
         var plan = PathPolicyCapturePlan.Create(root, "Debug", graph, pending, eligible, CancellationToken.None);
 
-        Assert.Equal([parent], plan.IndividualFirst);
+        Assert.Empty(plan.ParentBatches);
+        Assert.Equal([parent], plan.BeforeNested);
         var batch = Assert.Single(plan.Batches);
         Assert.Equal([child, peer], batch.Projects);
         Assert.Equal("Debug", batch.Settings.Configuration);
@@ -999,10 +1005,39 @@ public sealed class PathPolicyCompilerContextTests
         // After the individual owners finish, the one remaining traversal restores both owners itself.
         var remaining = PathPolicyCapturePlan.Create(root, "Debug", graph, [child, peer], eligible,
             CancellationToken.None);
-        Assert.Empty(remaining.IndividualFirst);
+        Assert.Empty(remaining.BeforeNested);
         Assert.Equal([child, peer], Assert.Single(remaining.Batches).Projects);
         Assert.False(remaining.RequiresOrderingRestore);
         Assert.Empty(remaining.SharedRestoreCandidates);
+    }
+
+    [Fact]
+    public void CapturePlan_BatchesOnlyIndependentOutermostParentsBeforeNestedBuilds()
+    {
+        var root = NewRootPath();
+        ProjectCaptureKey Owner(string directory) =>
+            new(TestPathUtils.PathUnder(root, directory, "Owner.csproj"), "net10.0");
+        ProjectCaptureKey[] parents = [Owner("a"), Owner("b"), Owner("c")];
+        ProjectCaptureKey[] middle = [Owner("a/middle"), Owner("b/middle")];
+        ProjectCaptureKey[] children = [Owner("a/middle/child"), Owner("b/middle/child"), Owner("c/child")];
+        ProjectCaptureKey[] pending = [.. children, .. middle, .. parents];
+        var graph = new PathPolicyProjectGraph(pending.Select(key =>
+            new ProjectInventory(key.ProjectPath, true, [new(key.TargetFramework, [], [])])));
+        var eligible = pending.ToHashSet();
+        eligible.Remove(parents[2]); // Nearest-owner fallback, still required before c/child.
+
+        var plan = PathPolicyCapturePlan.Create(root, "Release", graph, pending, eligible, CancellationToken.None);
+
+        Assert.True(plan.RequiresOrderingRestore);
+        Assert.Equal(parents[..2], Assert.Single(plan.ParentBatches).Projects);
+        Assert.Equal([.. parents, .. middle], plan.BeforeNested);
+        Assert.Equal(children, Assert.Single(plan.Batches).Projects);
+
+        // A restored filter may isolate an outer caller. A later layer must never fill its place.
+        eligible.Remove(parents[0]);
+        var isolated = PathPolicyCapturePlan.Create(root, "Release", graph, pending, eligible, CancellationToken.None);
+        Assert.Empty(isolated.ParentBatches);
+        Assert.Equal(plan.BeforeNested, isolated.BeforeNested);
     }
 
     [Theory]
@@ -1031,7 +1066,7 @@ public sealed class PathPolicyCompilerContextTests
 
         var plan = PathPolicyCapturePlan.Create(root, "Release", graph, pending, pending.ToHashSet(), CancellationToken.None);
 
-        Assert.Empty(plan.IndividualFirst);
+        Assert.Empty(plan.BeforeNested);
         Assert.Collection(plan.Batches,
             batch => Assert.Equal(clients, batch.Projects),
             batch => Assert.Equal(libraries, batch.Projects));
@@ -1338,15 +1373,25 @@ public sealed class PathPolicyCompilerContextTests
               <Project Path="Subtree/Child/Child.csproj" />
             </Solution>
             """);
-        foreach (var (directory, project) in new[] { ("Hosted", "Hosted.csproj"), ("Project", "Project.csproj"), ("Subtree/Child", "Child.csproj") })
+        foreach (var (directory, project) in new[] { ("Project", "Project.csproj"), ("Subtree/Child", "Child.csproj") })
         {
             var projectRoot = TestPathUtils.PathUnder(root, directory.Split('/'));
             WriteFile(projectRoot, project, MinimalSdkProject);
             WriteFile(projectRoot, "packages.lock.json", """{"version":1,"dependencies":{"net10.0":{}}}""");
         }
+        // The filtered build needs the assembly but must leave this response-file owner
+        // to its own SDK invocation. Exercise both paths with the same three projects.
+        WriteFile(root, "Hosted/Hosted.csproj", MinimalSdkProject.Replace("</Project>", """
+            <ItemGroup><ProjectReference Include="../Project/Project.csproj" /></ItemGroup>
+            </Project>
+            """, StringComparison.Ordinal));
+        WriteFile(root, "Hosted/packages.lock.json", """
+            {"version":1,"dependencies":{"net10.0":{"project":{"type":"Project"}}}}
+            """);
+        WriteFile(root, "Project/Dependency.cs", "public class Dependency { }");
         WriteFile(root, "Hosted/Source.cs", """
             #warning Fixture diagnostic from hosted compilation
-            public class Hosted { }
+            public class Hosted : Dependency { }
             """);
         WriteFile(root, "Project/MSBuild.rsp", "-p:DefineConstants=PROJECT");
         WriteFile(root, "Subtree/Directory.Build.rsp", "-p:DefineConstants=SUBTREE");
@@ -1375,6 +1420,14 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Empty(Assert.IsType<AnalyzedSourceContext>(sources[0]).Findings);
         Assert.Equal("ProjectInput", GetDeclaredTypeName(sources[1]));
         Assert.Equal("SubtreeInput", GetDeclaredTypeName(sources[2]));
+
+        var captures = Assert.Single(Directory.EnumerateDirectories(scratch.CompilerScratch),
+            path => File.Exists(TestPathUtils.PathUnder(path, "merge-base.slnf")));
+        var hosted = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "Hosted", "Hosted.csproj"), "net10.0");
+        var dependency = new ProjectCaptureKey(TestPathUtils.PathUnder(root, "Project", "Project.csproj"), "net10.0");
+        Assert.False(File.Exists(dependency.CaptureFile(captures)));
+        var response = await File.ReadAllTextAsync(hosted.CaptureFile(captures));
+        Assert.Empty(Assert.IsType<CompilerCapture>(JsonSerializer.Deserialize<CompilerCapture>(response)).GeneratedInputs);
     }
 
     private const string ResponseSelectedFrameworks = """
@@ -1939,7 +1992,8 @@ public sealed class PathPolicyCompilerContextTests
             WriteFile(snapshot, $"{name}Client/Client.cs", $"public class {name}Client : Bridge {{ public Child Nested => new Child(); }}");
         }
 
-        var contexts = await scratch.LoadAsync(requested);
+        var progress = new List<string>();
+        var contexts = await scratch.LoadAsync(requested, reportProgress: progress.Add);
 
         Assert.Equal(requested, contexts.Select(context => context.Path));
         Assert.Equal(["First", "FirstClient", "Second", "SecondClient", "Parent"], contexts.Select(GetDeclaredTypeName));
@@ -1950,6 +2004,21 @@ public sealed class PathPolicyCompilerContextTests
         // The parent shares NuGet's restore with both transitive batches but must still compile first.
         Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 1, ForcedCaptures: 0,
             Restores: 1), scratch.Stages);
+        var timings = progress.Where(line => line.StartsWith("SDK ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(6, timings.Length);
+        Assert.All(timings, line =>
+        {
+            Assert.Matches(@"^SDK \w+ [0-9]+ms \(exit 0\) ", line);
+            Assert.DoesNotContain(scratch.Root, line, StringComparison.Ordinal);
+        });
+        Assert.Contains("discovery", timings[0], StringComparison.Ordinal);
+        Assert.Contains("ordering", timings[2], StringComparison.Ordinal);
+        var restore = Assert.Single(timings, line => line.StartsWith("SDK Restore ", StringComparison.Ordinal));
+        Assert.Contains("FirstClient/Client.csproj", restore, StringComparison.Ordinal);
+        Assert.Contains("SecondClient/Client.csproj", restore, StringComparison.Ordinal);
+        Assert.Contains(timings, line => line.StartsWith("SDK Batch ", StringComparison.Ordinal)
+            && line.Contains("First/First.csproj|net10.0|Release", StringComparison.Ordinal)
+            && line.Contains("Second/Second.csproj|net10.0|Release", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -2000,7 +2069,8 @@ public sealed class PathPolicyCompilerContextTests
         Assert.Equal("fallback/nested/Child.csproj", child.Owner.EntryPath);
         Assert.Equal("Child", GetDeclaredTypeName(child));
         // Each scope gets one discovery process before restore and another with the restored imports.
-        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 1, Individual: 5,
+        // The ordinary and childResponse parents can compile together before the child batch.
+        Assert.Equal(new PathPolicyStageSummary(Inventory: 6, Batches: 2, Individual: 3,
             ForcedCaptures: 0, Restores: 4, ResponseFileQueries: 4), scratch.Stages);
     }
 
@@ -2080,6 +2150,16 @@ public sealed class PathPolicyCompilerContextTests
             contexts.Select(GetDeclaredTypeName));
         Assert.NotNull(BoundModel(contexts[2]).Compilation.GetTypeByMetadataName("DirectParent"));
         Assert.NotNull(BoundModel(contexts[3]).Compilation.GetTypeByMetadataName("TransitiveParent"));
+        // The second inventory must see the newly restored edges without rediscovering sources.
+        var passes = Directory.EnumerateFiles(scratch.CompilerScratch, "path-policy-items-*.result.json")
+            .Select(path => JsonSerializer.Deserialize<ProjectInventory[]>(File.ReadAllText(path))!)
+            .Select(projects => projects.SelectMany(project => project.Contexts).ToArray()).ToArray();
+        var discovery = Assert.Single(passes, pass => pass.Any(context => context.CompilePaths.Length > 0));
+        var refresh = Assert.Single(passes, pass => pass.All(context => context.CompilePaths.Length == 0));
+        Assert.Equal(discovery.Length, refresh.Length);
+        Assert.Equal(1, discovery.Sum(context => context.ProjectReferences.Length));
+        Assert.Equal(3, refresh.Sum(context => context.ProjectReferences.Length));
+
         // Stop one traversal after restore, isolate both callers, then build the two children together.
         Assert.Equal(new PathPolicyStageSummary(Inventory: 2, Batches: 2, Individual: 2, ForcedCaptures: 0),
             scratch.Stages);
@@ -2218,9 +2298,11 @@ public sealed class PathPolicyCompilerContextTests
             """);
         WriteFile(snapshot, "src/nested/Source.cs", "public class Shared { }");
 
+        var progress = new List<string>();
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            scratch.LoadAsync(["src/nested/Source.cs"]));
+            scratch.LoadAsync(["src/nested/Source.cs"], reportProgress: progress.Add));
 
+        Assert.Matches(@"^SDK Restore [0-9]+ms \(exit [1-9][0-9]*\) src/nested/Child\.csproj$", progress.Last());
         Assert.Contains("SDK restore for compiler ordering failed for 'src/nested/Child.csproj'", error.Message, StringComparison.Ordinal);
         Assert.Contains("Child restore failed", error.Message, StringComparison.Ordinal);
         Assert.Equal(new PathPolicyStageSummary(Inventory: 1, Batches: 0, Individual: 0, ForcedCaptures: 0, Restores: 2),

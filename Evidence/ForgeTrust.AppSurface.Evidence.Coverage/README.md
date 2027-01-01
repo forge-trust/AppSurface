@@ -12,6 +12,12 @@ The dispatcher grants applicable process, host, and resource capacity together. 
 
 For eligible split projects, identifiable standard xUnit v2 `MemberData` and `ClassData` tests contribute their effective requirements to every listing and execution, including filtered listings. Each execution also takes its host's requirements. Declare provider I/O on the provider test or its applicable class, collection, host item, or project item when its needs are uncertain. Custom or unknown discovery, and single-host fallback, reserve the project union. Static listings without provider execution need no resource reservation. `ASCOV149` warns once for each uncapped declared ID with its affected workload count. `ASCOV148` reports invalid resource options or declarations.
 
+Without a capacity limit, [resource discovery](./CoverageRunResources.cs) can read the current
+[driver preflight](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs) response when the framework,
+ordered MSBuild properties and child environment agree. A different projection or a missing response
+requires a separate SDK query. An inline build may rewrite the project or its imports, so its final
+resource query cannot reuse a pre-build response. Explicit builds still get a fresh preflight.
+
 The built-in in-process Evidence producer creates its own request and retains the empty-map default. It does not inherit CLI arguments or producer-policy settings. An EvidenceHost wrapper that invokes the CLI can pass `--resource-capacity` through to that coverage command. The [Evidence producer guide](../ForgeTrust.AppSurface.Evidence.Cli/README.md) describes its independent configuration surface. This internal request property and dispatcher do not add a consumer API or an Evidence policy field.
 
 The [longest-first scheduler](../../Cli/ForgeTrust.AppSurface.Cli/README.md#longest-first-timing-estimates)

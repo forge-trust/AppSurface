@@ -983,6 +983,29 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
         return executable;
     }
 
+    [Fact]
+    public void ProtectedInputsDetectEditsAndNewSourcesButExcludeBuildOutputs()
+    {
+        using var root = TestDirectory.Create();
+        var project = TestPathUtils.PathUnder(root.Path, "App.csproj");
+        var nested = Directory.CreateDirectory(TestPathUtils.PathUnder(root.Path, "src")).FullName;
+        var generated = Directory.CreateDirectory(TestPathUtils.PathUnder(nested, "obj")).FullName;
+        var source = TestPathUtils.PathUnder(nested, "Program.cs");
+        var added = TestPathUtils.PathUnder(nested, "rules.json");
+        File.WriteAllText(project, "<Project />");
+        File.WriteAllText(source, "class A {}");
+        File.WriteAllText(TestPathUtils.PathUnder(generated, "Generated.cs"), "class G {}");
+
+        var before = CaptureProtectedInputs(root.Path, [project]);
+        File.WriteAllText(source, "class B {}");
+        File.WriteAllText(added, "{}");
+        var after = CaptureProtectedInputs(root.Path, [project]);
+
+        Assert.Equal(new[] { project, source }.Order(PathComparer), before.Keys.Order(PathComparer));
+        Assert.Equal(new[] { project, source, added }.Order(PathComparer), after.Keys.Order(PathComparer));
+        Assert.NotEqual(before[source], after[source]);
+    }
+
     private static IReadOnlyDictionary<string, string> CaptureProtectedInputs(
         string repositoryRoot,
         IReadOnlyList<string> sourceProjects)
@@ -992,30 +1015,27 @@ public sealed class DurableDoctorInstalledToolTests(ITestOutputHelper output)
         foreach (var project in sourceProjects)
         {
             // The same directory can own several projects. Its JSON inputs include packages.lock.json.
-            var projectDirectory = Path.GetDirectoryName(project)!;
-            var pendingDirectories = new Stack<string>();
-            pendingDirectories.Push(projectDirectory);
+            var pendingDirectories = new Stack<DirectoryInfo>();
+            pendingDirectories.Push(new DirectoryInfo(Path.GetDirectoryName(project)!));
             while (pendingDirectories.TryPop(out var directory))
             {
-                if (!scanned.Add(directory))
+                if (!scanned.Add(directory.FullName))
                     continue;
 
-                foreach (var child in Directory.EnumerateDirectories(directory))
+                // Enumerate each directory once per checkpoint. Never reuse an earlier input inventory.
+                foreach (var entry in directory.EnumerateFileSystemInfos())
                 {
-                    var name = Path.GetFileName(child);
-                    if (name is not ("bin" or "obj" or ".git" or ".vs" or "node_modules" or "TestResults" or "artifacts"))
+                    if (entry is DirectoryInfo child)
                     {
-                        pendingDirectories.Push(child);
+                        if (child.Name is not ("bin" or "obj" or ".git" or ".vs" or "node_modules" or "TestResults" or "artifacts"))
+                            pendingDirectories.Push(child);
+                        continue;
                     }
-                }
 
-                foreach (var source in Directory.EnumerateFiles(directory))
-                {
-                    var extension = Path.GetExtension(source);
-                    if (extension is ".cs" or ".csproj" or ".props" or ".targets" or ".json" or ".sql" or ".resx"
+                    if (entry.Extension is ".cs" or ".csproj" or ".props" or ".targets" or ".json" or ".sql" or ".resx"
                         or ".xml" or ".config" or ".md" or ".txt")
                     {
-                        paths.Add(source);
+                        paths.Add(entry.FullName);
                     }
                 }
             }

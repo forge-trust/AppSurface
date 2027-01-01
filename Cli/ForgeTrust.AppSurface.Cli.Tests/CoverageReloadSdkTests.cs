@@ -136,6 +136,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             _fixture.AssertHost(run.ObservationDirectory, "first", projectFile ? "true" : "false", null,
                 projectFile ? "project" : "invocation");
 
+            // Every path case projects the same SDK inputs for reload and resource discovery.
+            Assert.Single(run.Runner.Commands, command => command[0] == "msbuild");
             var json = Assert.Single(run.Runner.Evaluations);
             if (!reuseBuild)
                 _fixture.AssertBuildEnvironment(run.ObservationDirectory, expectRestore: true);
@@ -507,11 +509,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 request with { EnvironmentOverrides = environment }, cancellationToken);
             if (request.Arguments[0] == "test" && result.ExitCode == 0)
                 Assert.True(File.Exists(environment["T5_FIRST"]), $"VSTest returned success without a host observation for {scenario}.");
-            // Resource refreshes also query net10.0, but only capability evaluations request the settings.
-            if (IsSingleTarget(scenario) && request.Arguments[0] == "msbuild"
-                && request.Arguments.Any(argument => argument.StartsWith("-getProperty:", StringComparison.Ordinal)
-                    && argument.Contains("VSTestSetting", StringComparison.Ordinal))
-                && result.StandardOutput is { } output)
+            if (IsSingleTarget(scenario) && request.Arguments[0] == "msbuild" && result.StandardOutput is { } output)
                 _evaluations.Enqueue(output);
             return result;
         }

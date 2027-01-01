@@ -331,6 +331,7 @@ public sealed class VerifierContractTests
 
         Assert.Equal(143, result.ExitCode);
         Assert.Contains("[stage=CLEANUP reason=TERM_ESCALATED_TO_KILL]", result.CombinedOutput, StringComparison.Ordinal);
+        Assert.True(result.SignalToExit >= TimeSpan.FromSeconds(5), "Cleanup must preserve the full SIGTERM grace period.");
         fixture.AssertStageSummaryReason("INTERRUPTED_TERM");
         fixture.AssertNoChildrenRemain();
         fixture.AssertFailureEvidenceIsSafe();
@@ -394,7 +395,11 @@ public sealed class VerifierContractTests
 
         private string BashEnvironmentPath { get; }
 
-        internal IReadOnlyList<int> ChildProcessIds => ReadEventLines()
+        private readonly HashSet<int> _confirmedExited = [];
+
+        internal IReadOnlyList<int> ChildProcessIds => ChildIds(ReadEventLines());
+
+        private static int[] ChildIds(string[] events) => events
             .Where(line => line.StartsWith("child-pid ", StringComparison.Ordinal))
             .Select(line => int.Parse(line.AsSpan("child-pid ".Length), CultureInfo.InvariantCulture))
             .Distinct()
@@ -540,6 +545,7 @@ public sealed class VerifierContractTests
             foreach (var pid in ChildProcessIds)
             {
                 AssertProcessExited(pid);
+                _confirmedExited.Add(pid);
             }
         }
 
@@ -582,7 +588,9 @@ public sealed class VerifierContractTests
 
         public async ValueTask DisposeAsync()
         {
-            foreach (var pid in ChildProcessIds)
+            // A PID already confirmed gone can be reused. Only attempt fallback cleanup
+            // for children whose exit the test never established.
+            foreach (var pid in ChildProcessIds.Except(_confirmedExited))
             {
                 await SendSignalAsync(pid, "KILL", requireSuccess: false);
             }
@@ -653,9 +661,11 @@ public sealed class VerifierContractTests
 
             try
             {
+                Stopwatch? signalTimer = null;
                 if (signal is not null)
                 {
                     await WaitForChildSignalReadinessAsync(processTimeout, readinessDelayRelease is not null);
+                    signalTimer = Stopwatch.StartNew();
                     await SendSignalAsync(process.Id, signal);
                     if (sendSecondSignal)
                     {
@@ -673,6 +683,7 @@ public sealed class VerifierContractTests
                 try
                 {
                     await process.WaitForExitAsync(cancellation.Token);
+                    signalTimer?.Stop();
                 }
                 catch (OperationCanceledException)
                 {
@@ -682,7 +693,8 @@ public sealed class VerifierContractTests
                 return new VerifierResult(
                     process.ExitCode,
                     await standardOutput,
-                    await standardError);
+                    await standardError,
+                    signalTimer?.Elapsed);
             }
             catch (Exception exception)
             {
@@ -971,7 +983,7 @@ public sealed class VerifierContractTests
             {
                 // Recording a PID precedes installing the shim's signal handlers.
                 var events = ReadEventLines();
-                if (ChildProcessIds.Any(pid => events.Contains($"signal-ready {pid}", StringComparer.Ordinal))
+                if (ChildIds(events).Any(pid => events.Contains($"signal-ready {pid}", StringComparer.Ordinal))
                     && (!waitForReadinessDelay || events.Any(line => line.StartsWith(ReadinessDelayEventPrefix, StringComparison.Ordinal))))
                 {
                     return;
@@ -1049,7 +1061,8 @@ public sealed class VerifierContractTests
         }
     }
 
-    private sealed record VerifierResult(int ExitCode, string StandardOutput, string StandardError)
+    /// <summary>Captured verifier output and elapsed time from the first injected signal to exit, when requested.</summary>
+    private sealed record VerifierResult(int ExitCode, string StandardOutput, string StandardError, TimeSpan? SignalToExit)
     {
         internal string CombinedOutput => StandardOutput + Environment.NewLine + StandardError;
     }
@@ -1091,18 +1104,17 @@ public sealed class VerifierContractTests
             printf 'Failed to bind to address %s: address already in use.\n' "$launch_url"
             exit 98
             ;;
-          timeout|foreign-endpoint)
-            trap 'exit 0' TERM INT
-            printf 'signal-ready %s\n' "$$" >> "$events"
-            while :; do sleep 1; done
-            ;;
-          resistant-child|resistant-child-delayed-readiness)
+          timeout|foreign-endpoint|resistant-child|resistant-child-delayed-readiness)
             if [[ "$mode" == "resistant-child-delayed-readiness" ]]; then
               sleep 1
             fi
-            trap '' TERM
+            # Ignored signals survive exec. KILL then reaps the one resistant
+            # process without leaving a foreground sleep holding its pipes.
+            if [[ "$mode" == resistant-child* ]]; then
+              trap '' TERM
+            fi
             printf 'signal-ready %s\n' "$$" >> "$events"
-            while :; do sleep 1; done
+            exec sleep 120
             ;;
           sensitive-http-failure)
             awk 'BEGIN { for (line = 0; line < 70; line++) { for (i = 0; i < 8192; i++) printf "x"; printf "\\n" } }'
@@ -1119,8 +1131,9 @@ public sealed class VerifierContractTests
 
         printf 'Now listening on: %s\n' "$launch_url"
         printf 'listen %s\n' "$launch_url" >> "$events"
-        trap 'exit 0' TERM INT
-        while :; do sleep 1; done
+        # Give the verifier one responsive process at the recorded PID. A Bash
+        # loop would defer TERM until its foreground sleep returned.
+        exec sleep 120
         """;
 
     private const string BashEnvironmentFixture = """

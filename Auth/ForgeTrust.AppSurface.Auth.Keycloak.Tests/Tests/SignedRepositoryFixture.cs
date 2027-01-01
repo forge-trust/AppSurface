@@ -3,10 +3,31 @@ using System.Security.Cryptography;
 using System.Text;
 using Org.BouncyCastle.Bcpg;
 using Org.BouncyCastle.Bcpg.OpenPgp;
+using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Generators;
 using Org.BouncyCastle.Security;
 
 namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
+
+/// <summary>Owns one ephemeral signing identity for a single xUnit test class.</summary>
+/// <remarks>Only the RSA key material is reused. Each repository builds its own OpenPGP packets,
+/// certifications, revocation state, signatures and mutable input bytes.</remarks>
+public sealed class SignedRepositorySigner
+{
+    private readonly AsymmetricCipherKeyPair keys;
+
+    /// <summary>Generates a new test-only key pair. Use a separate instance for a different authority.</summary>
+    public SignedRepositorySigner()
+    {
+        var generator = new RsaKeyPairGenerator();
+        generator.Init(new KeyGenerationParameters(new SecureRandom(), 2048));
+        keys = generator.GenerateKeyPair();
+    }
+
+    /// <summary>Builds fresh OpenPGP keys with the creation time required by the current case.</summary>
+    internal PgpKeyPair CreatePair(DateTimeOffset creation) =>
+        new(PublicKeyAlgorithmTag.RsaGeneral, keys, creation.UtcDateTime);
+}
 
 /// <summary>Builds synthetic signed repository inputs for unit tests and frozen fixture preparation.</summary>
 internal sealed record SignedRepositoryFixture(
@@ -25,13 +46,14 @@ internal sealed record SignedRepositoryFixture(
     internal PgpKeyPair SigningPair { get; init; } = null!;
     internal const string PackageParagraph = "Package: fixture-package\nVersion: 1.0\nArchitecture: amd64\nFilename: pool/main/f/fixture-package_1.0_amd64.deb\nSize: 4\nSHA256: 1111111111111111111111111111111111111111111111111111111111111111\nDepends: libc6 (>= 2.0)\n";
 
-    internal static SignedRepositoryFixture Create(DateTimeOffset? keyCreation = null, DateTimeOffset? validUntil = null, string? packageIndexText = null,
+    /// <summary>Signs a private repository with the supplied class fixture or a new independent signer.</summary>
+    /// <remarks>Omit the signer for standalone fixture generation and unknown-authority checks.</remarks>
+    internal static SignedRepositoryFixture Create(SignedRepositorySigner? signer = null, DateTimeOffset? keyCreation = null, DateTimeOffset? validUntil = null, string? packageIndexText = null,
         HashAlgorithmTag signatureHash = HashAlgorithmTag.Sha512, int signatureType = PgpSignature.CanonicalTextDocument, bool revoked = false, long? keyExpirationSeconds = null, bool duplicateSignature = false)
     {
         var creation = keyCreation ?? new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var expiry = validUntil ?? new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var keys = new RsaKeyPairGenerator(); keys.Init(new Org.BouncyCastle.Crypto.KeyGenerationParameters(new SecureRandom(), 2048));
-        var pair = new PgpKeyPair(PublicKeyAlgorithmTag.RsaGeneral, keys.GenerateKeyPair(), creation.UtcDateTime);
+        var pair = (signer ?? new SignedRepositorySigner()).CreatePair(creation);
         var hashed = new PgpSignatureSubpacketGenerator();
         if (keyExpirationSeconds is { } seconds) hashed.SetKeyExpirationTime(true, seconds);
         var ring = new PgpKeyRingGenerator(PgpSignature.PositiveCertification, pair, "signed-repository-fixture", SymmetricKeyAlgorithmTag.Aes256,

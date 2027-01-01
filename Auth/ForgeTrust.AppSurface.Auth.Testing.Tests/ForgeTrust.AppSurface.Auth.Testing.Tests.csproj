@@ -39,6 +39,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../tools/ForgeTrust.AppSurface.PackageIndex/PackageProjectBatch.cs" Link="Shared/PackageProjectBatch.cs" />
     <!-- The packed-consumer test copies these files outside the checkout before building them. -->
     <None Update="Fixtures/AuthReloadConsumer/*.fixture" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

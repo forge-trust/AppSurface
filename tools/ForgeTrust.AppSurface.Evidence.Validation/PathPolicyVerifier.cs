@@ -147,7 +147,8 @@ internal static partial class PathPolicyVerifier
 
         if (request.BuildSolution)
             await VerifyCheckoutAsync(repository, range.HeadCommit, cancellationToken);
-        ReportProgress("reading source trees and expanding affected paths");
+        ReportProgress(request.BuildSolution
+            ? "selecting every tracked C# source and project" : "reading source trees and expanding affected paths");
         var headTree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
             : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
@@ -175,7 +176,7 @@ internal static partial class PathPolicyVerifier
         var requiredPaths = directlyChangedSources.Concat(exceptions.Entries.Select(entry => entry.Path))
             .ToHashSet(StringComparer.Ordinal);
         var (discoveredSources, changedOwners, partialTypes) = await ExpandAffectedSourcesAsync(
-            repository, changed, headTree, baseTree, sourceReader, dotnet, cancellationToken);
+            repository, changed, headTree, baseTree, sourceReader, dotnet, request.BuildSolution, cancellationToken);
         var pathsToCompare = directlyChangedSources.Concat(discoveredSources).ToHashSet(StringComparer.Ordinal);
         var headOwners = changedOwners.Where(headFiles.ContainsKey).ToHashSet(StringComparer.Ordinal);
 
@@ -216,7 +217,7 @@ internal static partial class PathPolicyVerifier
                     Commit: headTree.Commit,
                     CompatibilityRunnerRoot: compatibilityRunnerRoot,
                     Root: headRoot,
-                    Paths: pathsToCompare.Concat(requiredPaths).Distinct(StringComparer.Ordinal).ToArray(),
+                    Paths: request.BuildSolution ? pathsToCompare : pathsToCompare.Union(requiredPaths, StringComparer.Ordinal).ToArray(),
                     RequiredPaths: requiredPaths,
                     ExpandOwners: headOwners,
                     Scratch: headArtifacts,
@@ -367,7 +368,7 @@ internal static partial class PathPolicyVerifier
 
     private static async Task<(HashSet<string> Sources, HashSet<string> Owners, HashSet<string> PartialTypes)> ExpandAffectedSourcesAsync(
         string repository, HashSet<string> changed, RepositoryTreeSnapshot headTree, RepositoryTreeSnapshot baseTree,
-        PathPolicySourceReader sourceReader, string dotnet, CancellationToken cancellationToken)
+        PathPolicySourceReader sourceReader, string dotnet, bool fullScan, CancellationToken cancellationToken)
     {
         var headFiles = headTree.Files;
         var sources = new HashSet<string>(StringComparer.Ordinal);
@@ -375,6 +376,18 @@ internal static partial class PathPolicyVerifier
         var partialTypes = new HashSet<string>(StringComparer.Ordinal);
         foreach (var path in changed)
         {
+            var (sourceScope, ownerScope) = ClassifyBuildInput(path);
+            if (sourceScope == BuildScope.None)
+            {
+                if (IsSource(path))
+                    await ReadSourceChangeAsync(path);
+                continue;
+            }
+
+            // The full solution scan already selects every owner. Neither SDK comparison
+            // nor expanding individual build inputs can add another source to its scope.
+            if (fullScan) continue;
+
             if (Path.GetFileName(path) == "global.json" && baseTree.Files.ContainsKey(path) && headFiles.ContainsKey(path)
                 && await PathPolicySdkSelection.IsUnchangedAsync(
                     await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, baseTree.Commit, path, cancellationToken),
@@ -386,24 +399,21 @@ internal static partial class PathPolicyVerifier
                 continue;
             }
 
-            var (sourceScope, ownerScope) = ClassifyBuildInput(path);
-            if (sourceScope != BuildScope.None)
-            {
-                sources.UnionWith(FilesInScope(headFiles.Keys, path, sourceScope).Where(IsSource));
-                owners.UnionWith(FilesInScope(headFiles.Keys, path, ownerScope).Where(candidate =>
-                    IsSource(candidate) || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
-            }
-            else if (IsSource(path))
-                await AddDeclarationChangesAsync(path);
+            sources.UnionWith(FilesInScope(headFiles.Keys, path, sourceScope).Where(IsSource));
+            owners.UnionWith(FilesInScope(headFiles.Keys, path, ownerScope).Where(candidate =>
+                IsSource(candidate) || candidate.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)));
         }
         return (sources, owners, partialTypes);
 
-        async Task AddDeclarationChangesAsync(string path)
+        async Task ReadSourceChangeAsync(string path)
         {
             var before = baseTree.Files.ContainsKey(path)
                 ? await sourceReader.ReadAsync(baseTree.Commit, path, cancellationToken) : "";
             var after = headFiles.ContainsKey(path)
                 ? await sourceReader.ReadAsync(headTree.Commit, path, cancellationToken) : "";
+            // Preserve strict decoding and the pinned text for line matching in either mode.
+            // Only a scoped comparison needs Roslyn declaration and partial-type expansion.
+            if (fullScan) return;
             if (PathPolicyCompilation.HasLeadingFileBasedDirective(SourceText.From(after).Lines.Select(line => line.ToString())))
                 owners.Add(path);
             var previous = BindingDeclarations(before);
@@ -618,8 +628,7 @@ internal static partial class PathPolicyVerifier
         void Report(string message) => reportProgress($"{snapshot.Label} {ReleaseConfiguration}: {message}");
         var docsTargets = PathUtils.PathUnder(snapshot.CompatibilityRunnerRoot, "tests", "fixtures", "DocsPathPolicyReferences.targets");
         var projectSettings = new PathPolicyProjectSettings(File.Exists(docsTargets) ? docsTargets : null,
-            compatibilityInputs: token => PathPolicyCompatibilityInputs.PrepareAsync(snapshot.Repository,
-                snapshot.CompatibilityRunnerRoot, snapshot.Commit, ReleaseConfiguration, snapshot.Scratch, dotnet, token));
+            compatibilityInputs: PrepareCompatibilityAsync);
         Report($"loading compiler inputs for {snapshot.Paths.Count} paths");
         var contexts = await PathPolicyCompilation.LoadAsync(snapshot.Root, snapshot.Paths, dotnet, snapshot.Scratch,
             cancellationToken, new PathPolicyCompilationOptions(snapshot.ExpandOwners, snapshot.LateSourceCandidates,
@@ -644,6 +653,16 @@ internal static partial class PathPolicyVerifier
         }
         Report("scan complete");
         return (findings, expanded);
+
+        async Task<PathPolicyCompatibilityInputs> PrepareCompatibilityAsync(CancellationToken token)
+        {
+            Report("building Config compatibility packages");
+            var started = Stopwatch.GetTimestamp();
+            var inputs = await PathPolicyCompatibilityInputs.PrepareAsync(snapshot.Repository,
+                snapshot.CompatibilityRunnerRoot, snapshot.Commit, ReleaseConfiguration, snapshot.Scratch, dotnet, token);
+            Report(FormattableString.Invariant($"verified Config compatibility packages in {Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s"));
+            return inputs;
+        }
     }
 
     /// <summary>Applies identical binding, control flow, helper selection and identities inside and outside the compiler.</summary>

@@ -8,6 +8,15 @@ Plain checkout restore uses the [source project references](ConfigCompatibilityS
 for dependency discovery. The verifier supplies the package versions and a private feed when it
 compiles and runs the compatibility fixtures.
 
+For [path-policy compiler inputs](../../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#package-fixture-inputs),
+the [preparation script](../../scripts/verify-config-compatibility.sh) runs one restore and one pack per archive.
+The generated MSBuild project visits the [inventory](package-family.tsv) in order and stops on the first failure.
+The historical archive uses forced restore evaluation with the [build overlay](old-build/Directory.Build.targets).
+The candidate archive uses locked restore. Only packing receives the version and output overrides.
+An archive with one package, a project-local `MSBuild.rsp` or an ancestor `Directory.Build.rsp` keeps
+individual SDK invocations so the entry project receives its own options. Standalone compatibility replay
+also keeps individual invocations. Every package must still match the manifest before fixture compilation.
+
 Run the reproducible baseline verifier from the repository root:
 
 ```text

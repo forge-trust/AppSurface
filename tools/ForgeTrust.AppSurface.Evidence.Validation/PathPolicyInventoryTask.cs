@@ -13,8 +13,10 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <param name="DocsOverlayPath">Absolute head overlay for Docs fixtures, or null when using the source-built feed.</param>
 /// <param name="HasResponses">Whether the inventory driver forwards an owner's automatic response files.
 /// These globals apply only to discovery. Each compiler invocation still needs its own entry point.</param>
+/// <param name="IncludeSources">Collect compile and staged items for initial ownership. A later scheduling pass
+/// needs fresh references and output paths but must retain the original source selection.</param>
 internal sealed record PathPolicyInventoryRequest(string Root, string Configuration, IReadOnlyCollection<string> Projects,
-    string? DocsOverlayPath, bool HasResponses);
+    string? DocsOverlayPath, bool HasResponses, bool IncludeSources);
 
 /// <summary>One fixture source compiled separately from the normal project inputs.</summary>
 /// <param name="Path">Absolute source path declared in this framework's SDK inventory.</param>
@@ -112,7 +114,7 @@ public sealed class PathPolicyInventoryTask : ITask
             try
             {
                 var settings = projectSettings.InventorySettings(project, relative, request.Configuration);
-                inventories.Add(Evaluate(collection, project, settings, includeSources: true, hasResponses: request.HasResponses));
+                inventories.Add(Evaluate(collection, project, settings, request.IncludeSources, request.HasResponses));
             }
             catch (Microsoft.Build.Exceptions.InvalidProjectFileException exception)
             {

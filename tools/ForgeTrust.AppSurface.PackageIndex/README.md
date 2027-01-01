@@ -115,6 +115,15 @@ The traversal defaults to packing existing outputs. Only the [Docs compiler feed
 sets `includeRestore: true` for a fresh snapshot. This adds a sequential `Restore` target for the
 SDK to run before it reevaluates the projects for `Pack`. Keep the default for previously built packages.
 
+The [Auth](../../Auth/ForgeTrust.AppSurface.Auth.Testing.Tests/PackedAuthReloadConsumerTests.cs)
+and [Aspire](../../Aspire/ForgeTrust.AppSurface.Aspire.Testing.Tests/PackedPackageConsumerTests.cs)
+consumer fixtures use [`PrepareNoBuildPacks`](./PackageProjectBatch.cs) after building their producer
+graphs. Enumerate the commands once in order. Each command prefix includes `pack`, the project path,
+`--no-build` and `--no-restore`. Append the same configuration, artifacts path and version properties
+used by the build, and the private feed for that fixture. Generated projects live in caller-owned
+scratch and ignore its automatic response files. Keep the scratch directory until packing completes.
+Use separate invocations for packages with different build settings or a different source snapshot.
+
 ## Chooser install commands
 
 Set `prerelease_install: true` in the [package manifest](https://github.com/forge-trust/AppSurface/blob/main/packages/package-index.yml) for a public, publishable

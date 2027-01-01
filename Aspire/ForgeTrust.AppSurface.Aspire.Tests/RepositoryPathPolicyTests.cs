@@ -262,6 +262,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var result = await repository.RunLocalAsync("main");
 
         AssertExitCode(result, 0);
+        Assert.Contains("head Release: verified Config compatibility packages in ", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("base Release: verified Config compatibility packages in ", result.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
     }
 
@@ -381,6 +383,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var changes = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(),
+            // A shifted finding still needs the committed predecessor even in a full scan.
+            ["lib/Existing.cs"] = "// line added before an existing finding\n" + files["lib/Existing.cs"],
             [linkedPath] = changedLinked,
             [latePath] = changedLate,
         };
@@ -485,6 +489,23 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         }
         else
             Assert.Contains("no affected source", messages, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Operation_BuildSolutionRejectsInvalidChangedTextBeforeCompilation()
+    {
+        var files = SolutionFixtureFiles();
+        files["app/Input.cs"] = "// original";
+        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        await repository.GitAsync("checkout", "--quiet", "-b", "invalid-text");
+        await File.WriteAllBytesAsync(TestPathUtils.PathUnder(repository.Root, "app", "Input.cs"), [0x2f, 0x2f, 0xff]);
+        await repository.GitCommitAsync("invalid UTF-8 in a comment");
+
+        var result = await repository.RunBuildSolutionAsync("main");
+
+        AssertExitCode(result, 2);
+        Assert.Contains("Path policy check error:", result.StandardError, StringComparison.Ordinal);
+        Assert.DoesNotContain("materializing head snapshot", result.StandardOutput, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1398,7 +1419,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         {
             Assert.Contains($"{snapshot} Release: scanning 2 compiler contexts, 2 distinct files",
                 result.StandardOutput, StringComparison.Ordinal);
-            Assert.Contains($"{snapshot} Release: scheduling 2 project contexts: 0 ordered individually, 1 batches",
+            Assert.Contains($"{snapshot} Release: scheduling 2 project contexts: 0 ordered before nested builds, 1 batches",
                 result.StandardOutput, StringComparison.Ordinal);
         }
         Assert.Contains("C# path policy passed.", result.StandardOutput, StringComparison.Ordinal);
@@ -1606,7 +1627,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         // The two additions can batch in the base, the deletion and rename in the head.
         foreach (var snapshot in new[] { "base", "head" })
-            Assert.Contains($"{snapshot} Release: scheduling 5 project contexts: 0 ordered individually, 1 batches",
+            Assert.Contains($"{snapshot} Release: scheduling 5 project contexts: 0 ordered before nested builds, 1 batches",
                 result.StandardOutput, StringComparison.Ordinal);
     }
 
@@ -2131,6 +2152,15 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         var result = await repository.RunPullRequestAsync();
 
         AssertExitCode(result, 1);
+        // The expanded entry is known at the head. The filtered predecessor must
+        // still discover ownership before both sides compile their real includes.
+        var timings = result.StandardOutput.Split('\n', StringSplitOptions.TrimEntries);
+        Assert.DoesNotContain(timings, line => line.Contains("head Release: SDK Inventory ", StringComparison.Ordinal)
+            && line.EndsWith(script, StringComparison.Ordinal));
+        Assert.Contains(timings, line => line.Contains("base Release: SDK Inventory ", StringComparison.Ordinal)
+            && line.EndsWith(script, StringComparison.Ordinal));
+        Assert.Equal(2, timings.Count(line => line.Contains("SDK Individual ", StringComparison.Ordinal)
+            && line.EndsWith(script, StringComparison.Ordinal)));
         var findings = result.StandardError.Split('\n')
             .Where(line => line.StartsWith("Path policy: ", StringComparison.Ordinal)).ToArray();
         Assert.Equal(2, findings.Length);
@@ -2770,7 +2800,8 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             return result.StandardOutput.Trim();
         }
 
-        private Task<string> GitCommitAsync(string message) => GitAsync(
+        /// <summary>Commits staged and tracked fixture changes with the disposable repository's author.</summary>
+        internal Task<string> GitCommitAsync(string message) => GitAsync(
             "-c", "user.name=AppSurface path policy tests",
             "-c", "user.email=appsurface-path-policy@example.invalid",
             "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
