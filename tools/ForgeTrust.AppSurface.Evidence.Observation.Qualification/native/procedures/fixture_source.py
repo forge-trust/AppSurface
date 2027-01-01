@@ -18,6 +18,7 @@ PRIVATE_CASES = {
     "N11": ("shutdown", "quarantined"),
     "N12": ("shutdown", "removed"),
     **dict.fromkeys(OWNER_CASES, ("owner", "quarantined")),
+    "N16": ("shutdown", "removed"),
 }
 SELECTORS = ("None", *PRIVATE_CASES)
 TEMPLATE = "procedures/slot/checkpoint-none.sh.in"
@@ -100,15 +101,18 @@ def _descriptor(script, *, in_custody):
     return _replace(script, b"@DESCRIPTOR_OWNER@", b"0:0:400:1" if in_custody else b"0:440:1")
 
 
-def _verify_success(read_pinned_source, *, descendant):
+def _verify_success(read_pinned_source, case):
     verify = read_pinned_source("procedures/slot/verify-none.sh")
-    if not descendant:
+    if case == "None":
         return _replace(verify, b"@SUCCESS_STDERR@", b"! -s $log/n01.stderr")
+    _need(case in ("N12", "N16"), "checkpoint-success-case")
     verify = _replace(verify, b"@SUCCESS_STDERR@",
                       b'-s $log/n01.stderr && $(bounded stat -c %s "$log/n01.stderr") -le 4097')
     descriptor = read_pinned_source("procedures/slot/verify-descriptor.sh")
-    return verify + _replace(read_pinned_source("procedures/slot/verify-descendant.sh"),
-                             b"@CUSTODY_DESCRIPTOR@\n", _descriptor(descriptor, in_custody=True))
+    account_verify = read_pinned_source("procedures/slot/verify-descendant.sh")
+    account_verify = _replace(account_verify, b"@SHUTDOWN_CASE@", case.encode("ascii"))
+    return verify + _replace(account_verify, b"@CUSTODY_DESCRIPTOR@\n",
+                             _descriptor(descriptor, in_custody=True))
 
 
 def _quarantine(outcome, descriptor_template, read_pinned_source):
@@ -156,7 +160,7 @@ def _verify_failure(case, family, disposition, read_pinned_source):
 def _slot_fragments(case, read_pinned_source):
     if case == "None":
         return (read_pinned_source("procedures/slot/result-none.sh"),
-                _verify_success(read_pinned_source, descendant=False),
+                _verify_success(read_pinned_source, "None"),
                 "N01_N02_N03_TERMINAL:ONLY_ACTUAL_THREE_CASES", (0,))
 
     family, disposition = PRIVATE_CASES[case]
@@ -166,8 +170,8 @@ def _slot_fragments(case, read_pinned_source):
     result = _replace(result, b"@SLOT_ACCOUNT_DISPOSITION@", disposition.encode("ascii"))
 
     terminal = f"{case}_SLOT_{family.upper()}_TERMINAL"
-    if case == "N12":
-        return result, _verify_success(read_pinned_source, descendant=True), terminal, (0,)
+    if case in ("N12", "N16"):
+        return result, _verify_success(read_pinned_source, case), terminal, (0,)
     if family == "owner":
         # The hosted systemd-run can return 255 for a killed owner. Let the observer
         # finish so readback can establish the actual signal and both terminal states.

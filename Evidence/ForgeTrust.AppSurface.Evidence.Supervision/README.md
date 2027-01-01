@@ -9,8 +9,9 @@ post-READY broker replacement in N04. Other private jobs check occupied and syml
 in N05 and N06, parent substitution in N07, and cancellation before allocation or activation in N08 and N09.
 [N10–N12](#protected-worker-shutdown) check startup cancellation, callback timeout and descendant cleanup.
 [N13–N15](#protected-owner-lifecycle) check worker shutdown after owner loss or suspension.
+[N16](#protected-accepted-work) checks that STOP joins work already in progress before WAIT can succeed.
 Only the empty Observation plan is allowed. A successful worker run is informational. The [worker acceptance matrix](#worker-acceptance-matrix)
-maps N01–N16 to the current regressions and outstanding checks. Consult the in-tree
+maps N01–N16 to their portable regressions and protected checks. Consult the in-tree
 [native procedure reference](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) and
 [qualification executable guide](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/README.md)
 for current workflow requirements. The previous implementation diary and its recorded results remain in
@@ -165,7 +166,8 @@ The default `EvidencePrivateQualification=None` builds the N01–N03 workload. P
 [slot collision fixture](LinuxRunWorkspace.SlotNegative.cs). Private builds `N07` through `N09` compile the
 [allocation checkpoint fixture](LinuxRunWorkspace.AllocationCheckpoint.cs). Private builds `N10` through `N12`
 compile the [worker shutdown observations](LinuxWorkerProcess.Shutdown.cs). Private builds `N13` through `N15`
-compile the [owner lifecycle observations](LinuxWorkerProcess.Owner.cs).
+compile the [owner lifecycle observations](LinuxWorkerProcess.Owner.cs). Private build `N16` compiles
+the [accepted request](LinuxAcceptedWorkObservation.cs) and uses the same shutdown observations as N12.
 Workers that reach allocation use the usual [allocator](Worker/EvidenceLinuxArtifactRoot.cs). A request cannot select a fixture.
 Only the ordinary build supplies coverage replays when Build selects solution coverage. Neither project is packable.
 
@@ -178,11 +180,10 @@ checkpoint acceptance.
 Use this matrix to identify the regression to run and the protected evidence to
 inspect for the empty Observation worker in [#779](https://github.com/forge-trust/AppSurface/issues/779).
 The [Linux qualification workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/observation-worker.yml)
-runs **N01–N15** in thirteen independent jobs. The `None` baseline runs N01–N03 and is the only job that supplies a coverage replay.
-Each private build from N04 through N15 runs its fixed case in one dedicated job. For a particular revision, check the
+runs **N01–N16** in fourteen independent jobs. The `None` baseline runs N01–N03 and is the only job that supplies a coverage replay.
+Each private build from N04 through N16 runs its fixed case in one dedicated job. For a particular revision, check the
 [source-bound case rows and retained evidence](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md)
 from that run. Verify source-bound retained records for the exact revision before claiming a protected result.
-**N16 still needs a protected procedure.**
 
 ### What the worker can claim
 
@@ -268,14 +269,19 @@ quarantined accounts and no published evidence.
 | N14 · Owner suspended | [Check the runtime and stop reserve](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationDeadlineTests.cs) | Systemd enforces the original runtime on the suspended owner. Both units stop within the original deadline and stop reserve. |
 | N15 · Owner lost during start | [Reject a changed marker](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxOwnerActivationTests.cs) and [reject a second start](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxWorkerResourceCloseTests.cs) | The owner exits before descriptor publication. Systemd rechecks the consumed guard on retry and starts neither process. |
 
-### Protected case still outstanding
+### Protected accepted work
 
-| Case | Regression to run | What the protected procedure still needs to show |
+The [private fixture](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/README.md#protected-accepted-work)
+holds a single process-local task on the original authenticated connection. It accepts no command
+or payload and starts no descendants. The worker and its output pipes still require independent native joins.
+
+| Case | Regression to run | What the protected procedure checks |
 | --- | --- | --- |
 | N16 · Work accepted before STOP | [Drain work and controls](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/SupervisionControlSequenceTests.cs) and [handle a failed close](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxEmptyObservationControlServerFailureTests.cs) | An authenticated request overlaps STOP and WAIT. WAIT can succeed only after STOP joins pending starts, accepted work and output. All handlers must drain before final custody. |
 
 Run the [Supervision tests](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/ForgeTrust.AppSurface.Evidence.Supervision.Tests.csproj)
 from the repository root with `dotnet test Evidence/ForgeTrust.AppSurface.Evidence.Supervision.Tests --configuration Release`.
-Check skips when comparing hosts. N16 exercises the control sequence directly.
+Check skips when comparing hosts. Add `-p:EvidencePrivateQualification=N16` to exercise
+the [private overlap and drain tests](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/LinuxAcceptedWorkObservationTests.cs).
 The [ordinary protocol](../ForgeTrust.AppSurface.Evidence.Supervision.Tests/EvidenceControlProtocolTests.cs)
 continues to reject the private accepted-work operation.

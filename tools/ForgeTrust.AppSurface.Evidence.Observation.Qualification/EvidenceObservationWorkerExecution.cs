@@ -117,6 +117,9 @@ internal static partial class EvidenceObservationWorkerExecution
             // Keep the original job bound. Returning from the hold cannot authorize collection.
             await HoldActivatedWorkerAsync(worker, callerCancellation).ConfigureAwait(false);
 #endif
+#if EVIDENCE_PRIVATE_N16
+            using var accepted = await worker.OpenAcceptedWorkAsync(callerCancellation).ConfigureAwait(false);
+#endif
             workerPhase = LinuxObservationWorkerPhase.Cleanup;
             var (ownedWorkStopped, cleanupCompleted) = await StopAndOpenCollectionAsync(
                 execution, budget, admission.LatchFailure).ConfigureAwait(false);
