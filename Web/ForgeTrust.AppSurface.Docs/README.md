@@ -185,6 +185,8 @@ Use this when an AppSurface Web app that is not the standalone Docs host mounts 
 
 The brand (logo and wordmark) link in a mounted release is rewritten too. With [`AppSurfaceDocs:Identity:HomeHref`](#option-reference) set, it points at the host's home link. Without it, the brand link goes to the mounted version's docs root. Only links carrying the layout's `docs-brand` class change.
 
+Mobile navigation in a mounted release depends on how the host is deployed. A live host sends archived pages a content security policy that blocks their inline navigation script, so below 768px the sidebar appears in page flow above the guide. A static export has no response headers, so the script runs and the page uses its normal menu button and drawer. The version-switch stylesheet detects which case applies from the drawer state the script sets, so you do not need to configure anything.
+
 Pitfall: archives that record `htmlUrlBase: export-root` already resolve every root link inside the mount and are unaffected. Do not hand-edit older archives to change their links. The release manifest pins their bytes, so edits make the archive fail verification.
 
 ## Preview and Export Commands
