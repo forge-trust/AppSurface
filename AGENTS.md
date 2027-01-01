@@ -1,5 +1,12 @@
 # AGENTS.md
 
+In a [prepared Codex Cloud environment](https://github.com/forge-trust/AppSurface/blob/main/.github/codex-cloud.md#start-a-task),
+use the isolated checkout provided for the task. Create another worktree only when requested.
+Run `source "${APPSURFACE_HOME:-$HOME/.local/share/appsurface}/env.sh"` in each new Bash shell.
+Check `$APPSURFACE_PROFILE` before using Web or Aspire tooling, which requires Full.
+If the Start skill is unavailable, follow “Start a task” in the linked guide. When the sandbox adds
+`/workspace/.git`, apply the guide's `TMPDIR` override only to the Core test host.
+
 ## Modification Guidelines
 
 These guidelines apply to all changes made in this repository.
