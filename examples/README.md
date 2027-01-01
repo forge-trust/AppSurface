@@ -13,6 +13,7 @@ against all four built-in providers without credentials.
 - [Keycloak Alpine recovery](auth-keycloak-recovery/README.md) – export a candidate, back up protected history and verify the original image and rebuilt context offline on a fresh worker.
 - [Auth Web/RazorWire proof](auth-web-razorwire-proof/README.md) – shows a browser-first proof that one ASP.NET Core policy drives both a Minimal API response and a RazorWire-facing state.
 - [Aspire AppHost example](aspire-apphost/README.md) – shows local Aspire AppHost composition with AppSurface profiles and reusable Aspire components.
+- [Trusted EvidenceHost](evidencehost-trusted/README.md) – runs a release asset check only when the supplied plan and execution context match the protected workflow.
 - [Native Aspire deployment example](aspire-deployment-apphost/README.md) – publishes deterministic GCP migration-job artifacts and exposes read-only parity through native Aspire pipeline commands.
 - [Console app example](console-app/README.md) – shows how to build a simple console application using [CliFx](https://github.com/Tyrrrz/CliFx) for command definitions.
 - [LocalSecrets example](local-secrets/README.md) – shows how to set one local development secret, resolve it through AppSurface Config, and inspect diagnostics without printing the value.

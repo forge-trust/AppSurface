@@ -25,6 +25,10 @@ internal enum EvidenceControlOperation
     ApplicationStart,
     /// <summary>Identifies a resource for later authenticated readiness observation.</summary>
     ResourceWait,
+#if EVIDENCE_PRIVATE_N16
+    /// <summary>Holds one fixed, process-local qualification request across shutdown.</summary>
+    AcceptedWork,
+#endif
 }
 
 /// <summary>Immutable decoded request data, without authentication, admission, or a lease.</summary>
@@ -40,6 +44,21 @@ internal sealed record EvidenceReadyControlRequest : EvidenceControlRequest
     /// <inheritdoc />
     internal override EvidenceControlOperation Operation => EvidenceControlOperation.Ready;
 }
+
+#if EVIDENCE_PRIVATE_N16
+/// <summary>Private operation with no executable, path, arguments or application identity.</summary>
+internal sealed record EvidenceAcceptedWorkControlRequest : EvidenceControlRequest
+{
+    /// <summary>Fixed operation sent by the activated N16 worker.</summary>
+    internal const string WireOperation = "n16-accepted-work";
+
+    /// <summary>Only the initial acknowledgement carries this phase.</summary>
+    internal const string AcceptedPhase = "accepted";
+
+    /// <inheritdoc />
+    internal override EvidenceControlOperation Operation => EvidenceControlOperation.AcceptedWork;
+}
+#endif
 
 /// <summary>Operation-only stopping request.</summary>
 internal sealed record EvidenceStopControlRequest : EvidenceControlRequest
@@ -177,6 +196,11 @@ internal static class EvidenceControlProtocol
                 case "ready":
                     RequireFields(fields, "op");
                     return new EvidenceReadyControlRequest();
+#if EVIDENCE_PRIVATE_N16
+                case EvidenceAcceptedWorkControlRequest.WireOperation:
+                    RequireFields(fields, "op");
+                    return new EvidenceAcceptedWorkControlRequest();
+#endif
                 case "stop":
                     RequireFields(fields, "op");
                     return new EvidenceStopControlRequest();

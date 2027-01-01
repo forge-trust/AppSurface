@@ -10,6 +10,49 @@ public sealed class LinuxControlConnectionTests
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(10);
     private static readonly byte[] Ready = Encoding.UTF8.GetBytes("{\"op\":\"ready\"}\n");
 
+#if EVIDENCE_PRIVATE_N16
+    private static readonly byte[] AcceptedWork = Encoding.UTF8.GetBytes("{\"op\":\"n16-accepted-work\"}\n");
+
+    [Fact]
+    public async Task AcceptedWorkKeepsTheOriginalStreamOpenUntilTheFinalResponse()
+    {
+        using var stream = new ScriptedStream(AcceptedWork);
+        using var framing = new SupervisionControlLineFraming(stream);
+        Assert.IsType<EvidenceAcceptedWorkControlRequest>(await framing.ReadRequestAsync(default));
+        await framing.WriteAcceptedAsync(default);
+        Assert.Equal(0, stream.DisposeCount);
+        await framing.WriteResponseAsync("{\"ok\":true}"u8.ToArray(), default);
+        Assert.Equal("{\"ok\":true,\"phase\":\"accepted\"}\n{\"ok\":true}\n", Encoding.UTF8.GetString(stream.Written.ToArray()));
+        Assert.Equal(1, stream.DisposeCount);
+    }
+
+    [Fact]
+    public async Task AcceptedWorkCannotWriteReadyPreparation()
+    {
+        using var stream = new ScriptedStream(AcceptedWork);
+        using var framing = new SupervisionControlLineFraming(stream);
+        await framing.ReadRequestAsync(default);
+        var error = await Assert.ThrowsAsync<ControlLineException>(() => framing.WritePreparationAsync(120000, default));
+        Assert.Equal(ControlLineFailure.InvalidSequence, error.Failure);
+        Assert.Equal(0, stream.WriteCalls);
+    }
+
+    [Fact]
+    public async Task AcceptanceCannotBeSkippedReplayedOrSentForReady()
+    {
+        using var skipped = new SupervisionControlLineFraming(new ScriptedStream(AcceptedWork));
+        await skipped.ReadRequestAsync(default);
+        await Assert.ThrowsAsync<ControlLineException>(() => skipped.WriteResponseAsync("{}"u8.ToArray(), default));
+        using var replayed = new SupervisionControlLineFraming(new ScriptedStream(AcceptedWork));
+        await replayed.ReadRequestAsync(default);
+        await replayed.WriteAcceptedAsync(default);
+        await Assert.ThrowsAsync<ControlLineException>(() => replayed.WriteAcceptedAsync(default));
+        using var ready = new SupervisionControlLineFraming(new ScriptedStream(Ready));
+        await ready.ReadRequestAsync(default);
+        await Assert.ThrowsAsync<ControlLineException>(() => ready.WriteAcceptedAsync(default));
+    }
+#endif
+
     [Fact]
     public void FramingRequiresAnOwnedStream() =>
         Assert.Throws<ArgumentNullException>("stream", () => new SupervisionControlLineFraming(null!));
