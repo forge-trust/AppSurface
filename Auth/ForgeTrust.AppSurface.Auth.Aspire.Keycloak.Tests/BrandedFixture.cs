@@ -186,16 +186,16 @@ internal sealed class BrandedFixture
             var api = artifact == "opentelemetry-api";
             var originalHash = artifact switch
             {
-                "opentelemetry-api" => SourceOtelApi,
+                "opentelemetry-api" => repair.OriginalSha256,
                 "opentelemetry-common" => "d6310bebde67d65c1519696728d8604005315ed08ab14071956fc0826fd71815",
                 "opentelemetry-context" => "8ec86c3609222b9b6307bf40154c1f1c288d1f18ada0155409e7797adbdbe517",
                 _ => new string('a', 64)
             };
-            if (fault == "changed-original-common" && artifact == "opentelemetry-common"
+            if (api && fault == "original-api"
+                || fault == "changed-original-common" && artifact == "opentelemetry-common"
                 || fault == "changed-original-context" && artifact == "opentelemetry-context")
                 originalHash = Other;
-            return new(new(new(group, artifact, from, null, "jar"),
-                    api && fault != "original-api" ? repair.OriginalSha256 : fault == "original-api" ? Other : originalHash, "", path),
+            return new(new(new(group, artifact, from, null, "jar"), originalHash, "", path),
                 new(new(group, api && fault == "changed-coordinate" ? "other" : artifact, to, null, "jar"),
                     api && fault != "derived-api" ? repair.DerivedSha256 : new string(digest, 64), "", path));
         }
