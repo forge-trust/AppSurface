@@ -396,8 +396,9 @@ For a working registration, run the [trusted EvidenceHost example](../examples/e
 Its protected checkout supplies the policy, producer, verifier and expected run identity. The workflow
 supplies the current execution facts separately. A valid plan submitted with a different policy can pass
 its own integrity checks, so the verifier also compares it with the independently resolved release plan.
-The [acceptance matrix](../examples/evidencehost-trusted/README.md#acceptance-matrix) maps these checks and
-the separate Observation worker restrictions to their tests.
+The [protected rehearsal](../examples/evidencehost-trusted/README.md#protected-rehearsal) shows how to test this
+registration against a pinned file on a hosted runner. The [acceptance matrix](../examples/evidencehost-trusted/README.md#acceptance-matrix)
+maps these checks and the separate Observation worker restrictions to their tests.
 
 To run the release checks for information only, call `host.RunAsync(observationOnly: true)` or `prepared.RunAsync(createResources, observationOnly: true)`. These calls can start resources and run producers. Even when every obligation closes, the manifest reports `ObservationOnly` with `Informational` eligibility.
 

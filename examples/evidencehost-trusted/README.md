@@ -11,11 +11,42 @@ The [integration tests](https://github.com/forge-trust/AppSurface/blob/main/Aspi
 From the repository root, run the following command with the SDK in [global.json](https://github.com/forge-trust/AppSurface/blob/main/global.json).
 
 ```sh
-dotnet test Aspire/ForgeTrust.AppSurface.Aspire.Tests -c Release --filter 'FullyQualifiedName~EvidenceHostTrustedReleaseTests'
+dotnet test Aspire/ForgeTrust.AppSurface.Aspire.Tests -c Release --filter 'FullyQualifiedName~EvidenceHostTrusted'
 ```
 
-The tests use in-memory assets and synthetic CI metadata. They exercise the real planner, resource factory, digest producer,
-manifest verification and cleanup. They run locally without credentials or a running service.
+The local tests use synthetic CI metadata and both in-memory and temporary on-disk assets. They exercise the real
+planner, resource factory, digest producer, manifest verification and cleanup without credentials or a running service.
+
+## Protected rehearsal
+
+The [fixture workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/trusted-evidencehost.yml)
+checks a [fixed copy of the preview.16 release notes](https://github.com/forge-trust/AppSurface/blob/04a6480234a823bb39095c8fad6c57f05b4fabe1/releases/v0.2.0-preview.16.md).
+It exercises the example's release profile without publishing anything or authorizing a product release.
+Pull requests run an **untrusted smoke test**. Only a manual run on protected `main` in `forge-trust/AppSurface`
+retains the fixture receipt.
+
+After the reviewed changes reach protected `main`, start a fresh attempt with no inputs.
+
+```sh
+gh workflow run trusted-evidencehost.yml --repo forge-trust/AppSurface --ref main
+```
+
+The job builds the consumer from the event revision before checking out the subject. It reads only the pinned
+file from the historical checkout. The job makes both input trees read-only during execution and gives the
+test process a fresh home, an explicit environment without secrets and a separate writable artifact directory.
+These are workflow controls on a hosted runner. They provide no independent sandbox attestation.
+
+The [fixture test](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceHostTrustedFixtureTests.cs)
+compares the event and reviewed inventory with the runner's workflow and attempt identifiers, both Git checkout
+revisions, the measured file digest and the runtime identifier. It reads the receipt back and verifies the manifests
+against a fresh plan from the event and inventory. A missing receipt fails the job even if the test filter matched nothing.
+
+For an acceptance record, use the successful **Protected main rehearsal** attempt. Record its run URL, attempt,
+reviewed commit and artifact digest. The artifact `trusted-fixture-<run-id>-<attempt>` retains only
+`fixture-receipt.json` for seven days. Check `Run` against the workflow, both revisions and the pinned digest.
+`ChangedAttemptError` and `ChangedPlanError` must both be `reuse.envelope_invalid`. `ReplacedAsset` must have no claim.
+Only `PinnedAsset` may report `ReleaseComplete` with `ValidatedNotAttested`, and the same manifest must fail
+`VerifyForGate` against another attempt. A PR result or a copied receipt cannot establish protected execution.
 
 ## What the protected workflow owns
 
@@ -52,6 +83,7 @@ attest the runner or provide container isolation. A Docker runtime remains outsi
 | --- | --- | --- |
 | Policy and registration ownership | Reject a separately valid replacement policy, changed scope, producer ID or version, and changed resource ID before opening the asset. | [Consumer tests](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceHostTrustedReleaseTests.cs), [registration checks](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePreparedRegistrationCoverageTests.cs) |
 | Execution identity and capabilities | Reject a different checkout, run, attempt, root, verifier, runner, producer or access set. Missing facts never authorize a release. | [Verifier and composition](https://github.com/forge-trust/AppSurface/blob/main/examples/evidencehost-trusted/TrustedEvidenceHost.cs), [identity and capability cases](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceHostTrustedReleaseTests.cs) |
+| Trusted workflow ownership | Build the verifier from the protected event revision. Reject a different attempt, plan or file. Verify the pinned fixture against an independently resolved plan. | [Protected rehearsal and receipt checks](#protected-rehearsal). Record the exact protected run after merge. |
 | Sensitive data and output | Reject secret bindings. Keep asset bytes and raw exception messages out of the manifest and diagnostics. CI owns raw logs and media retention. | [Failure and redaction tests](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceHostTrustedReleaseTests.cs), [retention rules](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/README.md) |
 | Paths, schema and integrity | Reject traversal, changed bytes, incompatible plan versions and altered claims even when the digest is recomputed. | [File validation](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceArtifactFileValidationTests.cs), [plan checks](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePreparedFailureCoverageTests.cs), [claim checks](https://github.com/forge-trust/AppSurface/blob/main/Cli/ForgeTrust.AppSurface.Cli.Tests/EvidenceContractEdgeCoverageTests.cs) |
 | Cancellation and cleanup | Close the asset on cancellation during a read. A passing digest cannot override a failed close. | [Asset lifecycle](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceHostTrustedReleaseTests.cs), [host cleanup](https://github.com/forge-trust/AppSurface/blob/main/Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidencePreparedRegistrationCoverageTests.cs), [N08–N16](../../tools/ForgeTrust.AppSurface.Evidence.Observation.Qualification/native/procedures/slot/README.md) |
@@ -61,5 +93,5 @@ attest the runner or provide container isolation. A Docker runtime remains outsi
 The [worker matrix](../../Evidence/ForgeTrust.AppSurface.Evidence.Supervision/README.md#worker-acceptance-matrix) maps N01–N16
 to the protected Linux jobs. [Build for #1101, attempt 1](https://github.com/forge-trust/AppSurface/actions/runs/52991943948)
 recorded all 16 cases across 14 selector archives on `7e3d663cb978c094f526a29c7faff78a3ccc100d`.
-Those receipts cover the empty worker with trusted execution disabled. They predate this consumer.
-Use the focused command above to check the consumer on the current revision.
+Those receipts cover the empty worker with trusted execution disabled. The [protected rehearsal](#protected-rehearsal)
+checks the trusted consumer separately.
