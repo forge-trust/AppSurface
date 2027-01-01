@@ -238,9 +238,10 @@ Submodule cases can share a parent commit that pins a read-only remote. Copy the
 before initializing the submodule. Let Git clone it at the final location and check its HEAD
 before changing replacement refs, the active setting or index flags in that private checkout.
 Restore the pinned test project only after installing the submodule.
-Run primary and both native collections with a clean inactive submodule. Finish import, composition,
-acceptance and verification before changing that checkout. Keep the healthy binaries, commit a
-failing test and use new collection and capture directories. Check that refusal
+Run primary and both native collections with a clean inactive submodule through import, composition,
+acceptance and verification. Give the stale-binary check its own test so the fourth collection
+does not share the same two-minute inactivity window on macOS. Restore and build the small consumer
+in one command in a private checkout, then commit a failing test there. Check that refusal
 of `--no-build` preserves the old assembly and that a forced rebuild replaces it, records the
 failed project and leaves the native capture unpublished.
 

@@ -259,22 +259,23 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
         Assert.True(verified.Verified);
         Assert.True(verified.Effects.Imported);
         Assert.False(verified.PrimaryImported);
-
-        // Mutate the source only after both compositions and the accepted proof have been verified.
-        await AssertStaleConsumerRejectedAsync(fixture, policy);
     }
 
-    // Keep the successful consumer binaries in place across a committed edit. The failed
-    // collection has distinct destinations so prior captures cannot cause a false rejection.
-    private static async Task AssertStaleConsumerRejectedAsync(Fixture fixture, CoverageFanInPolicy healthyPolicy)
+    // Give the forced rebuild its own VSTest completion boundary. Combining it with the three
+    // successful collections exceeded the native runner's two-minute inactivity window.
+    [Fact]
+    public async Task CollectDoesNotCertifyOldBinariesForTheCurrentCommit()
     {
+        using var fixture = await Fixture.CreateAsync(template, restore: false);
+        await fixture.BuildHealthyConsumerAsync();
+        var healthy = await CoverageFanInFixtureSource.ReadAsync(fixture.Repository);
         var assembly = TestPathUtils.PathUnder(fixture.Repository, "Consumer.Alpha.Tests", "bin", "Release",
             "net10.0", "Consumer.Alpha.Tests.dll");
         var healthyBytes = await File.ReadAllBytesAsync(assembly);
         Assert.NotEmpty(healthyBytes);
         await fixture.AddFailingNativeTestAsync();
         var policy = await fixture.PolicyAsync(useAllNative: true);
-        Assert.NotEqual(healthyPolicy.Source.Commit, policy.Source.Commit);
+        Assert.NotEqual(healthy.Commit, policy.Source.Commit);
         var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.NativeCapture,
             fixture.NativeCollection, "native", 180, SolutionPath: fixture.Solution, NoRestore: true, NoBuild: true);
 
@@ -577,6 +578,10 @@ public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflow
             }
             // The caller checks the final superproject status after any restore.
         }
+
+        /// <summary>Restore and build both projects in one command before the stale-binary case edits its private copy.</summary>
+        internal Task<string> BuildHealthyConsumerAsync() =>
+            Command(Repository, "dotnet", "build", "Consumer.slnx", "--configuration", "Release", "-p:RestoreIgnoreFailedSources=true");
 
         internal async Task AddFailingNativeTestAsync()
         {

@@ -309,12 +309,13 @@ public sealed class CoverageFanInParityTests(CoverageFanInParityTests.PlatformSo
             Assert.Equal(captures.Policy.TestProjects.Order(StringComparer.Ordinal),
                 timings.RootElement.GetProperty("projects").EnumerateArray()
                     .Select(project => project.GetProperty("project").GetString()).Order(StringComparer.Ordinal));
-            foreach (var bytes in captures.Native.Select(payload => payload["manifest.json"]))
+            var manifests = captures.Native.Select(payload => payload["manifest.json"]);
+            Assert.All(manifests, bytes =>
             {
                 using var imported = JsonDocument.Parse(bytes);
                 Assert.Equal(2, imported.RootElement.GetProperty("schemaVersion").GetInt32());
                 Assert.Equal("TrustedProducer", imported.RootElement.GetProperty("observation").GetString());
-            }
+            });
         }
 
         private async Task<Captures> CaptureAndVerifyAsync()

@@ -1162,6 +1162,10 @@ public class DocAggregatorTests : IDisposable, IClassFixture<DocAggregatorTests.
         // This full-repository integration assertion checks static-export link shaping, not the production
         // per-harvester timeout. Allow the Markdown scan to complete when the test host is contended.
         var docs = await aggregator.GetDocsAsync();
+        var devAuth = Assert.Single(docs, document => document.Path == "examples/auth-aspnetcore-dev-auth/README.md");
+        Assert.Contains("href=\"https://github.com/forge-trust/AppSurface/blob/main/examples/auth-aspnetcore-dev-auth/verify.sh\"", devAuth.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("href=\"./verify.sh\"", devAuth.Content, StringComparison.Ordinal);
+
         var guide = Assert.Single(docs, document => document.Path == "tools/ForgeTrust.AppSurface.PackageIndex/README.md");
         var spikeDesign = Assert.Single(docs, document => document.Path == "docs/designs/python-docstring-harvesting-spike.md");
         const string candidateRecordSource = "https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs.Tests/TestData/PythonParserDecision/README.md";

@@ -86,78 +86,40 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
     [InlineData(true)]
     public async Task SdkPipeDrainHonorsDeadlineAndCancellationAfterTheRootExits(bool cancelCaller)
     {
-        var (repository, plan, solution, fixture) = await PrepareSdkProbeAsync("root-exits-with-pipe-child");
         using var cancellation = new CancellationTokenSource();
-        using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        Process? child = null;
-        var settled = false;
         var clock = new FakeTimeProvider();
-        var explaining = Resolver(out _, fixture.ExecutablePath, sdkClock: clock).ExplainAsync(plan, null, solution,
-            TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3), cancellation.Token);
+        await using var probe = await StartSdkProbeAsync("root-exits-with-pipe-child", cancellation, clock);
+        using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var childPid = TestPathUtils.PathUnder(probe.Root, SdkChildPidFile);
+        var rootPid = TestPathUtils.PathUnder(probe.Root, SdkRootPidFile);
+        while (!File.Exists(childPid) || !File.Exists(rootPid))
+        {
+            // gstack-timing-ok: readiness waits for published PIDs, not elapsed-time evidence.
+            await Task.Delay(TimeSpan.FromMilliseconds(20), readiness.Token);
+        }
+        var child = probe.TrackProcess(int.Parse(await File.ReadAllTextAsync(childPid, readiness.Token)));
         try
         {
-            var childPid = TestPathUtils.PathUnder(repository.Root, SdkChildPidFile);
-            var rootPid = TestPathUtils.PathUnder(repository.Root, SdkRootPidFile);
-            while (!File.Exists(childPid) || !File.Exists(rootPid))
-            {
-                // gstack-timing-ok: readiness waits for published PIDs, not elapsed-time evidence.
-                await Task.Delay(TimeSpan.FromMilliseconds(20), readiness.Token);
-            }
-            child = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(childPid, readiness.Token)));
-            try
-            {
-                using var root = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(rootPid, readiness.Token)));
-                await root.WaitForExitAsync(readiness.Token);
-            }
-            catch (ArgumentException) { /* The independently identified root already exited. */ }
-            Assert.False(child.HasExited);
-            Assert.False(explaining.IsCompleted);
+            using var root = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(rootPid, readiness.Token)));
+            await root.WaitForExitAsync(readiness.Token);
+        }
+        catch (ArgumentException) { /* The independently identified root already exited. */ }
+        Assert.False(child.HasExited);
+        Assert.False(probe.Explaining.IsCompleted);
 
-            if (cancelCaller)
-            {
-                cancellation.Cancel();
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => explaining.WaitAsync(TimeSpan.FromSeconds(5)));
-            }
-            else
-            {
-                ExpireSdkDeadline(clock, explaining);
-                var decision = Assert.Single(await explaining.WaitAsync(TimeSpan.FromSeconds(40)));
-                Assert.Equal("reuse.sdk_unavailable", decision.Reason);
-            }
-            Assert.False(child.HasExited); // Returning unavailable is not a claim that an unregistered child settled.
-            Assert.False(Directory.Exists(TestPathUtils.PathUnder(repository.Root, "receipts")));
-        }
-        finally
+        if (cancelCaller)
         {
-            try
-            {
-                cancellation.Cancel();
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkStopFile), "stop");
-                if (child is not null)
-                {
-                    try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
-                    catch (TimeoutException)
-                    {
-                        if (!child.HasExited) child.Kill(entireProcessTree: true);
-                        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                    }
-                }
-                try { await explaining.WaitAsync(TimeSpan.FromSeconds(5)); }
-                catch (OperationCanceledException) when (explaining.IsCompleted) { }
-                settled = explaining.IsCompleted && (child?.HasExited ?? true);
-            }
-            finally
-            {
-                fixture.RestoreProcessState();
-                child?.Dispose();
-                // The child can outlive its root and still need the staged files after a join timeout.
-                if (settled)
-                {
-                    CoverageLeaseProbeStager.DeleteAfterExit(fixture.ExecutablePath);
-                    repository.Dispose();
-                }
-            }
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probe.Explaining.WaitAsync(TimeSpan.FromSeconds(5)));
         }
+        else
+        {
+            ExpireSdkDeadline(clock, probe.Explaining);
+            var decision = Assert.Single(await probe.Explaining.WaitAsync(TimeSpan.FromSeconds(40)));
+            Assert.Equal("reuse.sdk_unavailable", decision.Reason);
+        }
+        Assert.False(child.HasExited); // Returning unavailable is not a claim that an unregistered child settled.
+        Assert.False(Directory.Exists(TestPathUtils.PathUnder(probe.Root, "receipts")));
     }
 
     [Fact]
@@ -375,78 +337,95 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
     [Fact]
     public async Task CancellingSdkDiscoveryKillsAndJoinsTheActualQueryBeforeReturningCancellation()
     {
-        var (repository, plan, solution, fixture) = await PrepareSdkProbeAsync("cancel");
         using var cancellation = new CancellationTokenSource();
+        await using var probe = await StartSdkProbeAsync("cancel", cancellation);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        Process? query = null;
-        var settled = false;
-        var explaining = Resolver(out _, fixture.ExecutablePath).ExplainAsync(plan, null, solution,
-            TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3), cancellation.Token);
+        var pid = TestPathUtils.PathUnder(probe.Root, SdkPidFile);
+        while (!File.Exists(pid))
+        {
+            deadline.Token.ThrowIfCancellationRequested();
+            // gstack-timing-ok: bounded readiness poll for the actual SDK query, not elapsed-time evidence.
+            await Task.Delay(TimeSpan.FromMilliseconds(20), deadline.Token);
+        }
+        var query = probe.TrackProcess(int.Parse(await File.ReadAllTextAsync(pid, deadline.Token)));
+        Assert.False(probe.Explaining.IsCompleted);
+
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probe.Explaining.WaitAsync(deadline.Token));
+        Assert.True(query.HasExited);
+    }
+
+    /// <summary>Own setup until the SDK query starts, then transfer cleanup to the async scope.</summary>
+    private async Task<SdkProbe> StartSdkProbeAsync(string mode, CancellationTokenSource cancellation,
+        TimeProvider? clock = null)
+    {
+        var repository = template.Copy();
+        SdkProcessFixture? fixture = null;
         try
         {
-            var pid = TestPathUtils.PathUnder(repository.Root, SdkPidFile);
-            while (!File.Exists(pid))
-            {
-                deadline.Token.ThrowIfCancellationRequested();
-                // gstack-timing-ok: bounded readiness poll for the actual SDK query, not elapsed-time evidence.
-                await Task.Delay(TimeSpan.FromMilliseconds(20), deadline.Token);
-            }
-            query = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(pid, deadline.Token)));
-            Assert.False(explaining.IsCompleted);
-
-            cancellation.Cancel();
-
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => explaining.WaitAsync(deadline.Token));
-            Assert.True(query.HasExited);
+            var (plan, solution) = await CreatePlanAsync(repository);
+            fixture = new SdkProcessFixture(repository.Root, mode);
+            var explaining = Resolver(out _, fixture.ExecutablePath, sdkClock: clock).ExplainAsync(plan, null, solution,
+                TestPathUtils.PathUnder(repository.Root, "receipts"), TimeSpan.FromSeconds(3), cancellation.Token);
+            return new SdkProbe(repository, fixture, cancellation, explaining);
         }
-        finally
+        catch
+        {
+            fixture?.Dispose();
+            repository.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Owns the checkout and staged SDK until the tracked process and resolver have both stopped.</summary>
+    /// <remarks>The caller owns the cancellation source and must keep it alive through disposal.
+    /// An SDK child may outlive its root and keep inherited pipes open.</remarks>
+    private sealed class SdkProbe(EvidenceTestRepository repository, SdkProcessFixture fixture,
+        CancellationTokenSource cancellation, Task<IReadOnlyList<EvidenceReuseSummaryDecision>> explaining) : IAsyncDisposable
+    {
+        private Process? _process;
+
+        /// <summary>Private checkout containing the PID and stop files.</summary>
+        internal string Root => repository.Root;
+
+        /// <summary>Actual resolver operation, including the SDK output drain.</summary>
+        internal Task<IReadOnlyList<EvidenceReuseSummaryDecision>> Explaining { get; } = explaining;
+
+        /// <summary>Track the single published child or query PID for the bounded join during disposal.</summary>
+        internal Process TrackProcess(int pid) => _process = Process.GetProcessById(pid);
+
+        /// <summary>Always restore process state. Retain the checkout if process exit cannot be confirmed.</summary>
+        public async ValueTask DisposeAsync()
         {
             try
             {
                 cancellation.Cancel();
-                await File.WriteAllTextAsync(TestPathUtils.PathUnder(repository.Root, SdkStopFile), "stop");
-                if (query is not null)
+                await File.WriteAllTextAsync(TestPathUtils.PathUnder(Root, SdkStopFile), "stop");
+                if (_process is not null)
                 {
-                    try { await query.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+                    try { await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
                     catch (TimeoutException)
                     {
-                        if (!query.HasExited) query.Kill(entireProcessTree: true);
-                        await query.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                        if (!_process.HasExited) _process.Kill(entireProcessTree: true);
+                        await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
                     }
                 }
-                try { await explaining.WaitAsync(TimeSpan.FromSeconds(5)); }
-                catch (OperationCanceledException) when (explaining.IsCompleted) { }
-                settled = explaining.IsCompleted && (query?.HasExited ?? true);
+                try { await Explaining.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (OperationCanceledException) when (Explaining.IsCompleted) { }
             }
             finally
             {
                 fixture.RestoreProcessState();
-                query?.Dispose();
-                // A failed actual join retains the private fixture for the independently bounded probe.
-                if (settled)
-                {
-                    CoverageLeaseProbeStager.DeleteAfterExit(fixture.ExecutablePath);
-                    repository.Dispose();
-                }
+                _process?.Dispose();
             }
-        }
-    }
 
-    /// <summary>Clean up setup failures before launch. After launch the caller must confirm process exit
-    /// before deleting the staged executable and its checkout.</summary>
-    private async Task<(EvidenceTestRepository Repository, EvidencePlan Plan, string Solution, SdkProcessFixture Fixture)>
-        PrepareSdkProbeAsync(string mode)
-    {
-        var repository = template.Copy();
-        try
-        {
-            var (plan, solution) = await CreatePlanAsync(repository);
-            return (repository, plan, solution, new SdkProcessFixture(repository.Root, mode));
-        }
-        catch
-        {
-            repository.Dispose();
-            throw;
+            // Reaching this point proves both waits returned. A failed join skips destructive cleanup.
+            if (_process is not null)
+            {
+                CoverageLeaseProbeStager.DeleteAfterExit(fixture.ExecutablePath);
+                repository.Dispose();
+            }
         }
     }
 
