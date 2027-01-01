@@ -7,22 +7,22 @@
 | Boundary | Pinned requirement | Current proof |
 | --- | --- | --- |
 | Regression | 26.7.2, Temurin/Ubuntu, Jackson, stock `kc.sh` | Existing [schema 1](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/profile-lifecycle.md) and [legacy volume](../../../docs/supervised-keycloak-execution.md#legacy-volume-migration) controls remain in force |
-| Candidate source | `quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3` | Requires [#991](https://github.com/forge-trust/AppSurface/issues/991) capture per platform |
-| Candidate runtime | `docker.io/library/amazoncorretto:21-alpine@sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7`, Alpine v3.24 main | Signed package policy, offline build and inspection belong to #991. Linux AMD64 and ARM64 both pending |
-| Java | Guava 33.6.0-jre → 33.7.2-jre, MariaDB 3.5.10 → 3.5.11, OpenTelemetry API, common and context 1.62.0 → 1.67.0 | Whole replacements keep the original classpath names. The API also needs the two-class repair below |
+| Candidate source | `quay.io/keycloak/keycloak:26.8.4@<reviewed platform manifest digest>` | Preparation only. The supplied multi-platform source index is `sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165`; ARM64 is `sha256:9e492e285f1fc43166e7d57dc3c65dc0bb4ed91655e09277e6ba7b10be619824`, and AMD64 is `sha256:0e7db0ed311b10b5e379c6a6315a6c107b05e58e4b2eeb3ee551a9d2c8400f4f`. No image acceptance or live qualification is implied |
+| Candidate runtime | The separately selected Corretto/Alpine runtime for 26.8.4 | Recipe, platform-specific packages, current authority and inspection remain pending. Do not reuse 26.8.2 image or package evidence |
+| Java | Guava 33.7.2-jre and MariaDB 3.5.11 are unchanged source JARs. OpenTelemetry API, common and context remain one 1.62.0 → 1.67.0 replacement group | Both platforms measured Guava SHA-256 `b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c` and MariaDB SHA-256 `42604178b9e57ec08ee0035079961516f086e455d0141f0b22c6eff29fb2fff4`, matching the prior pins. Require these exact hashes at their 26.8.4 source JAR paths and declare no replacement groups for them. Use one closed OpenTelemetry group with the three coordinates, its API repair, then runtime |
 | Branded launch | `1000:0` image config, `KC_RUN_IN_CONTAINER=true`, one reviewed executable, three exact public HTTPS links | Synthetic wrapper and Docker observations only |
-| Theme | Orchard or Harbor on the inspected Linux ARM64 manifest, copied FreeMarker template with reviewed upstream member, read-only live source, caches disabled | Synthetic baseline only. A real baseline must come from that exact source archive |
-| Supervision | macOS ARM64 host, Linux ARM64 Docker, private bootstrap and pinned transport | Existing and fresh test volumes, restart, shutdown, recovery and browser proof require the candidate image |
+| Theme | Candidate Harbor overlay against the selected Linux platform source manifest, copied FreeMarker template with reviewed upstream member, read-only live source, caches disabled | Both 26.8.4 theme archives have SHA-256 `bb174cbfa8e4a13af0987a18127547f3fd2c83adc6e39bb87f913987629a20ae`. Their extracted `theme/base/login/login.ftl` members are 7,747 bytes with SHA-256 `8b179d40968e07776b9c9c4b46103f8e3489eaaa249d18be202ddcd3da565e34`, matching the public tag comparator and prior baseline. The real Harbor override adds a five-line, three-link navigation block |
+| Supervision | macOS ARM64 host, Linux ARM64 image, private bootstrap and pinned transport | The [offline registration harness](../integrated-host/README.md) checks Skoolit and Google settings and rejects stale image references. Existing and fresh test volumes, restart, shutdown, recovery and browser proof require separately authorized candidate qualification |
 
 ## Java handoff
 
-The [reviewed replacement list](https://github.com/forge-trust/skoolit/blob/132ea576a6fcdac48f756771b2aaec37a0437183/deploy/keycloak/Dockerfile) preserves the filenames under `/opt/keycloak/lib/lib/main/`. Use a closed [artifact replacement group](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/Models.cs) for the three aligned OpenTelemetry modules. Pin the original JARs from the selected source and independently approve the new Maven bytes. The existing Jackson operation replaces module prefixes, services and Maven metadata. It cannot keep the new API while restoring just two old classes.
+The [reviewed replacement list](https://github.com/forge-trust/skoolit/blob/132ea576a6fcdac48f756771b2aaec37a0437183/deploy/keycloak/Dockerfile) preserves the filenames under `/opt/keycloak/lib/lib/main/`. For 26.8.4, require the unchanged Guava and MariaDB hashes at their source JAR paths and omit replacement operations for both. Use one closed [artifact replacement group](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/Models.cs) for the three aligned OpenTelemetry modules. Pin their original JARs from the selected source and independently approve the new Maven bytes. A whole-JAR replacement cannot retain the new API while restoring only two old classes, so bind and replay the derived API repair as a separate material.
 
 Only `io/opentelemetry/api/internal/ConfigUtil.class` and `io/opentelemetry/api/internal/InstrumentationUtil.class` come from 1.62.0. Everything else, including the propagator, must match 1.67.0. The repaired API is a distinct derived material. Preserve the original, pristine replacement and derived SHA-256 values separately. Never assign the upstream Maven download digest or URL to the derived output.
 
 [OpenTelemetryApiRepair.CreateAsync](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/ArchiveTransformer.OpenTelemetry.cs) is the public preparation step. Supply the two paths and their approved digests in writable, private staging, an absent output and a cancellation token with the enclosing operation deadline. It checks metadata versions and input hashes on private copies, refuses signed archives, aliases and versioned shadows, stores entries without compression with normalized order, timestamp and file or directory modes, then reopens and compares the complete inventory before atomic publication. Limits are 4,096 entries, 1 MiB per entry, 8 MiB compressed per input and output, and 32 MiB expanded per archive. Invalid inputs fail with `InvalidDataException`. Cancelled or failed copies cannot replace a prior output.
 
-For [capture](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/CapturedPlan.cs), bind the pristine JAR and derived JAR as separate materials. Pin the derived hash in the API replacement at the original 1.62.0 destination and the host policy, with `CapturedHostInput` and a local binding. Keep the independently verified original digest in the replacement's original reference. The inspector must report the derived hash at that destination. Pass the returned `OpenTelemetryApiRepair` directly to the server binding. It checks the three identities against the captured group and materials, requires all five substitutions with the original filenames, and compares their file observations. The repair is outside schema 1 and its Jackson transformer. A whole-JAR observation alone cannot attest how those bytes were derived. Retain the two inputs and replay the bounded repair for comparison before accepting that digest. JVM linkage with the SDK and exporter remains a live check.
+For [capture](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/CapturedPlan.cs), bind the pristine JAR and derived JAR as separate materials. Pin the derived hash in the API replacement at the original 1.62.0 destination and the host policy, with `CapturedHostInput` and a local binding. Keep the independently verified original digest in the replacement's original reference. The inspector must report the derived hash at that destination. Pass the returned `OpenTelemetryApiRepair` directly to the server binding. For 26.8.4, the single closed artifact-replacement group covers API, common and context only. The branded inspection also compares the two unchanged Guava and MariaDB source JAR hashes and all selected file observations. The repair is outside schema 1 and its Jackson transformer. A whole-JAR observation alone cannot attest how those bytes were derived. Retain the two inputs and replay the bounded repair for comparison before accepting that digest. JVM linkage with the SDK and exporter remains a live check.
 
 ## Image and launch handoff
 
@@ -47,8 +47,8 @@ Never turn a candidate's own values into its approvals.
 Choose a wrapper matching `/opt/keycloak/bin/[a-z][a-z0-9-]{1,47}-entrypoint.sh`. Set the recipe's
 `EntrypointPath` to that path and capture the wrapper there as a theme input. Inspect mode 0755, owner
 `1000:0`, the single configured executable and `KC_RUN_IN_CONTAINER=true`. Require exact URL validation
-and argument-preserving `exec` of [kc.sh](https://github.com/keycloak/keycloak/blob/26.8.2/quarkus/dist/src/main/content/bin/kc.sh).
-Test the captured shell, Java, [kcadm.sh](https://github.com/keycloak/keycloak/blob/26.8.2/integration/client-cli/admin-cli/src/main/bin/kcadm.sh),
+and argument-preserving `exec` of [kc.sh](https://github.com/keycloak/keycloak/blob/26.8.4/quarkus/dist/src/main/content/bin/kc.sh).
+Test the captured shell, Java, [kcadm.sh](https://github.com/keycloak/keycloak/blob/26.8.4/integration/client-cli/admin-cli/src/main/bin/kcadm.sh),
 `readlink -f`, `dirname`, `grep`, `sed` and `xargs` on Alpine. The fixture wrappers exit 64 with only
 the failed key on URL mismatch. No command, extra argument or arbitrary environment map is accepted.
 
@@ -117,7 +117,7 @@ It stores no URLs. Keep the same adapter revision for recovery.
 
 ### Volume and stop evidence
 
-Use a new test-owned name with `existingVolume = null` for the fresh case. For a previously created 26.8.2
+Use a new test-owned name with `existingVolume = null` for the fresh case. For a previously created 26.8.4
 test volume, set `AppSurfaceKeycloakBrandedVolumeReview(DaemonId, Name, CreatedAt, Mountpoint, DeviceMajor,
 DeviceMinor, Inode, BirthSeconds, BirthNanoseconds)` from an independent record of the Docker metadata and
 [physical root](../../../docs/local-keycloak-volume-identity.md). Keep private paths out of shared receipts.
@@ -137,7 +137,7 @@ Preserve uncertain markers and volumes.
 
 ## Reproduction and outstanding proof
 
-Run the [synthetic handoff tests](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/BrandedImageTests.cs) on any host. They check the OpenTelemetry group even when all five JARs are present, require the recovery schema to match the whole container roster, and reject incomplete launch settings even for a stopped server. Run the commands below from the repository root on macOS ARM64 for the native supervised workflow cases. Other hosts skip those cases.
+Run the [synthetic handoff tests](../../../Auth/ForgeTrust.AppSurface.Auth.Aspire.Keycloak.Tests/BrandedImageTests.cs) on any host. They require unchanged Guava and MariaDB source hashes, one three-coordinate OpenTelemetry group and the runtime operation, match the recovery schema to the whole container roster, and reject incomplete launch settings even for a stopped server. Run the commands below from the repository root on macOS ARM64 for the native supervised workflow cases. Other hosts skip those cases.
 
 ```sh
 python3 -B -m unittest discover -s tests/keycloak-identity-feasibility/branded-image

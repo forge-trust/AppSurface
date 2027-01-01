@@ -36,12 +36,14 @@ public sealed class AppSurfaceKeycloakSupervisedOptions
 
     /// <summary>Checks an independent review and selects the inspected Linux ARM64 manifest for supervised launch.</summary>
     /// <param name="review">Explicit approval of the captured plan, final image, public profile and optional test data.</param>
-    /// <param name="plan">The captured 26.8.2 Corretto Alpine security plan.</param>
+    /// <param name="plan">The captured 26.8.4 Corretto Alpine security plan.</param>
     /// <param name="evidence">Passing in-process inspection of that exact plan and final platform image.</param>
     /// <param name="repair">Result of preparing the captured two-class OpenTelemetry API replacement.</param>
     /// <returns>This options instance with <see cref="KeycloakImage"/> set to the reviewed reference.</returns>
     /// <remarks>Call before registration and configure the matching Linux ARM64 login theme and baseline.
-    /// Use typed private bindings for credentials. Omit this call to keep the stock server.</remarks>
+    /// The review is limited to Keycloak 26.8.4, the pinned ARM64 source manifest and its exact OTel replacement group.
+    /// Guava and MariaDB stay at their exact source JAR bytes. Keycloak 26.8.2 is rejected for new branded launches.
+    /// Use typed private bindings for credentials. Omit this call to keep the stock 26.7.2 server.</remarks>
     /// <exception cref="AppSurfaceKeycloakException">The candidate differs from the supported review.</exception>
     public AppSurfaceKeycloakSupervisedOptions UseBrandedImage(AppSurfaceKeycloakBrandedImageReview review,
         CapturedKeycloakPlan plan, VerifiedKeycloakImageEvidence evidence, OpenTelemetryApiRepair repair)

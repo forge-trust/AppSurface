@@ -31,7 +31,7 @@ public sealed class AlpinePackageSelectionTests
     {
         var original = Package("busybox", "1.37.0-r34");
         var newer = Package("busybox", "1.37.0-r35");
-        var retained = new RuntimeProfile("runtime", "1", RuntimeUpdatePolicy.Template, ["keycloak-26.8.2"])
+        var retained = new RuntimeProfile("runtime", "1", RuntimeUpdatePolicy.Template, ["keycloak-26.8.4"])
         {
             RequiredPackages = [new(original.Name, original.Version, Hash, original.Architecture)]
         };

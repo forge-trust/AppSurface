@@ -89,11 +89,14 @@ Aspire exposes completion and diagnostic handles while the package supervises Do
 record the tested profiles and source commit, including heartbeat fencing and launch uncertainty controls.
 The legacy host-project seed API has its own lifecycle contract.
 
-For an independently reviewed 26.8.2 test image, call
+For an independently reviewed 26.8.4 test image, call
 [`SupervisedExecution.UseBrandedImage(review, plan, evidence, repair)`](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#register-through-the-public-adapter)
 before registration and supply its matching Linux ARM64 login theme and upstream baseline.
-The adapter checks the captured plan and local manifest, derives only three public links and requires separate
-approval for existing test data. Stock defaults remain unchanged. Live image qualification is pending.
+The adapter pins the source index and ARM64 manifest, checks exact source JAR observations and permits only the three
+OpenTelemetry replacements plus the Corretto Alpine runtime operation. Guava and MariaDB remain unchanged at their
+measured source bytes. New branded launches using 26.8.2 are rejected. The default stock server stays at 26.7.2.
+The adapter derives only three public links and requires separate approval for existing test data. This preparation
+does not establish live image qualification.
 
 ## Ordered Local Seed Projects
 

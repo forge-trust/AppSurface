@@ -52,7 +52,8 @@ static void CheckImageComparison()
 {
     var manifest = "sha256:" + new string('a', 64);
     var config = "sha256:" + new string('b', 64);
-    var reference = "registry.example/harbor/keycloak:26.8.2@" + manifest;
+    // Check the documented display name independently of the driver's comparison.
+    var reference = "registry.example/harbor/keycloak:26.8.4@" + manifest;
     var inspection = new string('c', 64);
     var image = new KeycloakInspectionImage(manifest, config, "linux/arm64", [manifest, config]);
     var repair = new { OriginalSha256 = "original", PristineSha256 = "pristine", DerivedSha256 = "derived" };
@@ -67,11 +68,14 @@ static void CheckImageComparison()
     var observed = new { owner = "excluded", image, repair, policyDigest = "capture", updatePolicySha256 = "update" };
     var registration = JsonSerializer.SerializeToElement(observed);
     IntegratedDriver.RequireImageReview(reviewed, registration, inspection, reference);
+    Reject(registration, inspection, "registry.example/other/keycloak:26.8.4@" + manifest);
     Reject(registration, new string('d', 64), reference);
     Reject(registration, inspection, reference.Replace(manifest, config, StringComparison.Ordinal));
     Reject(JsonSerializer.SerializeToElement(observed with { image = image with { DiffIds = [config, manifest] } }), inspection, reference);
     Reject(JsonSerializer.SerializeToElement(observed with { policyDigest = "update" }), inspection, reference);
     Reject(JsonSerializer.SerializeToElement(observed with { repair = repair with { DerivedSha256 = "pristine" } }), inspection, reference);
+    var staleReference = "registry.example/harbor/keycloak:26.8.2@" + manifest;
+    Reject(registration, inspection, staleReference);
 
     void Reject(JsonElement changed, string hash, string label)
     {

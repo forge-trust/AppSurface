@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace ForgeTrust.AppSurface.Auth.Aspire.Keycloak;
 
-/// <summary>Independent approval for one local, inspected 26.8.2 server and its public theme settings.</summary>
+/// <summary>Independent approval for one local, inspected 26.8.4 server and its public theme settings.</summary>
 /// <param name="PlanDigest">Approved lowercase SHA-256 of the captured recipe, policy and input inventory.</param>
 /// <param name="Image">Approved tagged repository reference pinned to the final Linux ARM64 platform manifest.</param>
 /// <param name="Profile">The exact launcher, theme and public origins reviewed together with that plan.</param>
@@ -57,7 +57,7 @@ public sealed partial record AppSurfaceKeycloakBrandedProfile(
     private static partial Regex OriginPattern();
 }
 
-/// <summary>Authorizes exactly one existing, test-owned 26.8.2 volume on a particular local daemon.</summary>
+/// <summary>Authorizes exactly one existing, test-owned 26.8.4 volume on a particular local daemon.</summary>
 /// <param name="DaemonId">Independent Docker daemon identity.</param>
 /// <param name="Name">The local volume name previously used for this test.</param>
 /// <param name="CreatedAt">Exact Docker creation timestamp string.</param>

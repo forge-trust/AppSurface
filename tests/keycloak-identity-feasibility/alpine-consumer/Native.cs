@@ -24,8 +24,8 @@ internal static class Native
         var update = RuntimeUpdatePolicy.Read(File.ReadAllBytes("update.json"));
         var profile = seed.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
         var arch = platform == "linux/amd64" ? "x86_64" : "aarch64";
-        if (seed.SourceImage.Platform != platform || seed.KeycloakVersion != "26.8.2"
-            || seed.SourceImage.Index != "sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3"
+        if (seed.SourceImage.Platform != platform || seed.KeycloakVersion != "26.8.4"
+            || seed.SourceImage.Index != "sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165"
             || profile.RuntimeOciIdentities.Single().Digest != "sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7"
             || update.Repository != $"https://dl-cdn.alpinelinux.org/alpine/v3.24/main/{arch}/"
             || update.Packages.Any(p => p.Mode != "MinimumVersion" || p.Version != (p.Origin switch

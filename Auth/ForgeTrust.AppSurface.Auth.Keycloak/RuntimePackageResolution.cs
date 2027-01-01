@@ -20,7 +20,7 @@ public sealed record RuntimeUpdatePolicy(int SchemaVersion, string OwnerApproval
     public const string MaterialId = "runtime-update-policy";
     internal const string Template = "corretto-alpine";
     /// <summary>The only Keycloak source version supported by this runtime template.</summary>
-    internal const string KeycloakVersion = "26.8.2";
+    internal const string KeycloakVersion = "26.8.4";
     /// <summary>Stable material binding for the signed index across snapshot changes.</summary>
     internal const string IndexMaterialId = "apk-index";
     /// <summary>Exact index name in both the recipe snapshot and the approved repository.</summary>
