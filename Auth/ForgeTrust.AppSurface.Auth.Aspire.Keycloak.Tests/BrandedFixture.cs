@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Security.Cryptography;
 using ForgeTrust.AppSurface.Auth.Keycloak;
 using static ForgeTrust.AppSurface.Auth.Aspire.Keycloak.SupervisedKeycloakOwnership;
@@ -88,6 +89,8 @@ internal sealed class BrandedFixture
         using var plan = new CapturedKeycloakPlan(snapshot, recipe,
             KeycloakMaterialTrustPolicy.Create("fixture", "fixture", [], [], [], [], [], [], [], []));
         var evidence = Inspect(plan, fault, repair);
+        if (fault == "wrong-repair-source")
+            repair = new(Other, repair.PristineSha256, repair.DerivedSha256);
         execution ??= new();
         Assert.Same(execution, execution.UseBrandedImage(
             fault == "null-review" ? null! : review,
@@ -103,8 +106,12 @@ internal sealed class BrandedFixture
             fault == "source-manifest" ? Manifest : SourceManifest, Platform);
         var runtime = new OciIdentity("docker.io/library/amazoncorretto:21-alpine", fault == "runtime" ? Manifest :
             "sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7")
-        { Id = "runtime", Platform = Platform };
-        var profile = RuntimeProfile.Create("runtime", "1", fault == "runtime-template" ? "other" : "corretto-alpine", ["keycloak-26.8.4"]) with
+        {
+            Id = fault == "duplicate-source" ? "source" : "runtime",
+            Platform = fault == "wrong-runtime-platform" ? "linux/amd64" : Platform
+        };
+        var profile = RuntimeProfile.Create("runtime", fault == "runtime-version" ? "2" : "1",
+            fault == "runtime-template" ? "other" : "corretto-alpine", ["keycloak-26.8.4"]) with
         {
             RuntimeOciIdentities = fault == "extra-runtime" ? [runtime, runtime] : [runtime]
         };
@@ -134,7 +141,7 @@ internal sealed class BrandedFixture
             ],
             KeycloakVersion = fault == "version" ? "26.8.2" : "26.8.4",
             EntrypointPath = fault == "wrapper" ? "/bin/sh" : Profile.EntrypointPath,
-            TemplateBaseline = new(
+            TemplateBaseline = fault == "absent-baseline" ? null : new(
                 fault == "baseline-path" ? "/opt/keycloak/lib/lib/main/other.jar" : "/opt/keycloak/lib/lib/main/org.keycloak.keycloak-themes-26.8.4.jar",
                 fault == "baseline-archive" ? Other : "bb174cbfa8e4a13af0987a18127547f3fd2c83adc6e39bb87f913987629a20ae",
                 fault == "baseline" ? "theme/base/login/login.ftl" : "theme/base/" + Profile.TemplatePath,
@@ -170,12 +177,22 @@ internal sealed class BrandedFixture
                 fault == "runtime-config" ? Other : image.ConfigDigest));
             checks.Add(new("runtime:platform", Platform, fault == "runtime-platform" ? "linux/amd64" : Platform));
         }
-        if (fault != "missing-baseline-check")
-            checks.Add(new("template:reviewed-upstream-baseline", recipe.TemplateBaseline!.Sha256,
-                fault == "stale-baseline-check" ? Other : recipe.TemplateBaseline!.Sha256));
+        if (fault != "missing-baseline-check" && recipe.TemplateBaseline is { } baseline)
+            checks.Add(new("template:reviewed-upstream-baseline", baseline.Sha256,
+                fault == "stale-baseline-check" ? Other : baseline.Sha256));
         if (fault == "duplicate-check") checks.Add(checks[0]);
+        // Keep the synthetic plan digests stable to exercise the independent inspection comparisons.
+        var observedRecipe = fault switch
+        {
+            "observed-index" => recipe with { SourceImage = recipe.SourceImage with { Index = Manifest } },
+            "observed-manifest" => recipe with { SourceImage = recipe.SourceImage with { PlatformManifest = Manifest } },
+            "observed-platform" => recipe with { SourceImage = recipe.SourceImage with { Platform = "linux/amd64" } },
+            "observed-baseline" => recipe with { TemplateBaseline = recipe.TemplateBaseline! with { Sha256 = Other } },
+            _ => recipe
+        };
+        using var observation = new CapturedKeycloakPlan(plan.Snapshot, observedRecipe, plan.Policy);
         return new VerifiedKeycloakImageEvidence(fault == "plan" ? Other : plan.Digest, image,
-            fault == "theme-only" ? KeycloakRecipeMode.ThemeOnly : KeycloakRecipeMode.Security, checks, plan);
+            fault == "theme-only" ? KeycloakRecipeMode.ThemeOnly : KeycloakRecipeMode.Security, checks, observation);
     }
 
     private static IEnumerable<KeycloakOperation> Java(string? fault, OpenTelemetryApiRepair repair)
@@ -206,6 +223,16 @@ internal sealed class BrandedFixture
         var api = Jar("io.opentelemetry", "opentelemetry-api", "1.62.0", "1.67.0", '6');
         var common = Jar("io.opentelemetry", fault == "missing-common" ? "other" : "opentelemetry-common", "1.62.0", "1.67.0", '7');
         var context = Jar("io.opentelemetry", "opentelemetry-context", "1.62.0", fault == "old-context" ? "1.63.0" : "1.67.0", '8');
+        if (fault == "archive-instead-of-group")
+        {
+            var modules = ImmutableDictionary<string, string>.Empty;
+            yield return new KeycloakOperation.EmbeddedArchiveReplacementOperation(
+                new("otel", "1", "embedded", api.Original.Coordinate, api.Replacement.Coordinate, [], [], [])
+                {
+                    ModuleSet = new(api.Original, api.Replacement, api.Original.Destination, modules, modules)
+                });
+            yield break;
+        }
         if (fault == "split-common")
         {
             yield return Group("otel-api", api);
@@ -224,6 +251,8 @@ internal sealed class BrandedFixture
             {
                 "extra-otel-member" => Group("otel", api, common, context, Jar("io.opentelemetry", "opentelemetry-sdk", "1.62.0", "1.67.0", '9')),
                 "wrong-otel-order" => Group("otel", context, common, api),
+                "wrong-operation-id" => Group("otel", api, common, context) with { Id = "other" },
+                "wrong-group-id" => Group("other", api, common, context) with { Id = "otel" },
                 _ => Group("otel", api, common, context)
             };
     }

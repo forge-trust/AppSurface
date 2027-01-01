@@ -143,7 +143,9 @@ internal sealed class SupervisedKeycloakBrandedImage
     {
         // Capture validates original files and enforces unique destinations and a closed membership per group.
         var groups = recipe.Operations.OfType<KeycloakOperation.ArtifactReplacementGroupOperation>().ToArray();
-        if (groups is not [var otel] || otel.Id != "otel" || otel.Group.Id != "otel"
+        if (groups.Length != 1) throw Invalid();
+        var otel = groups[0];
+        if (otel.Id != "otel" || otel.Group.Id != "otel"
             || otel.Group.Replacements.Length != 3
             || !otel.Group.Replacements.Select(item => item.Replacement.Coordinate).SequenceEqual([
                 new ArtifactCoordinate("io.opentelemetry", "opentelemetry-api", "1.67.0", null, "jar"),
