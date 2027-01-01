@@ -35,6 +35,9 @@
   "N15": {
     "scriptSha256": "9f37bfac1671a99bb7d0479fb39827ec03ca05358f6f1c3483083e3739c30983"
   },
+  "N16": {
+    "scriptSha256": "f7427cbe5bb55cfb6b75497eded2276281f4178bcb9b57ffe9b201ca7634ead0"
+  },
   "None": {
     "scriptSha256": "6bea4883a8a9225dec12eb20f5522b28d53b31274f25c0092ed7e5c81c83093f"
   }

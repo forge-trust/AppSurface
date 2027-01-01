@@ -55,6 +55,8 @@ check the [release notes](./releases/README.md) and the [pre-1.0 upgrade policy]
   [same policy locally and in CI](https://github.com/forge-trust/AppSurface/blob/main/.github/evidence.policy.json).
   If CI already builds a protected test project, the [Linux ARM64 pilot](./guides/evidencehost-cookbook.md#protected-release-test-pilot)
   shows how to bind fresh discovery and execution to one Release build.
+  The [trusted EvidenceHost example](./examples/evidencehost-trusted/README.md) checks the release plan and CI
+  permissions before opening the asset under test.
 
 The [examples directory](./examples/README.md) also has a [console command](./examples/console-app/README.md),
 an [Aspire AppHost](./examples/aspire-apphost/README.md), and a

@@ -14,6 +14,9 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 
 public sealed class AppSurfaceDocsHarvestProgressReporterTests
 {
+    private const string HarvestCompleteMarker = "data-appsurface-docs-harvest-complete=\"true\"";
+    private const string CompletionVisitMarker = "action=\"rw-visit\"";
+
     // A bound lifetime queues publication to the shared thread pool, and neighbouring tests can occupy every worker for
     // several seconds. This bound only stops a hang; the published messages prove the outcome.
     private static readonly TimeSpan SettlementBound = TimeSpan.FromSeconds(30);
@@ -47,10 +50,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldRetainPhaseAndSourceEvidenceWhenHealthTerminalizesRun()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(runId, nameof(MarkdownHarvester));
 
@@ -68,10 +69,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldCarryTrustedBuiltInMarkerFromRegistration()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
 
         await reporter.BeginRunAsync(
         [
@@ -87,10 +86,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreInvalidOrOutOfOrderPhaseTransitions()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(runId, nameof(MarkdownHarvester));
 
@@ -113,10 +110,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldRejectNegativeProgressDelta()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(runId, nameof(MarkdownHarvester));
 
@@ -130,13 +125,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-            timeProvider);
+        using var fixture = new ReporterFixture(hub, timeProvider);
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(runId, nameof(MarkdownHarvester));
 
@@ -157,11 +147,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldComputeRollingBuiltInRateAfterMeasurementWindow()
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-            timeProvider);
+        using var fixture = new ReporterFixture(timeProvider: timeProvider);
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(runId, nameof(MarkdownHarvester));
 
@@ -176,11 +163,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldDiscardStaleRateSamplesOutsideTheMeasurementWindow()
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-            timeProvider);
+        using var fixture = new ReporterFixture(timeProvider: timeProvider);
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(runId, nameof(MarkdownHarvester));
 
@@ -194,10 +178,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreUpdatesFromStaleRunIds()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var before = reporter.CurrentSnapshot;
 
@@ -212,10 +194,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldKeepDuplicateHarvesterInstancesDistinct()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         AppSurfaceDocsHarvesterRegistration[] registrations =
         [
             new AppSurfaceDocsHarvesterRegistration("first", "CustomHarvester"),
@@ -237,10 +217,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public void ProgressReporter_ShouldRejectDuplicateRegistrationIds()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         AppSurfaceDocsHarvesterRegistration[] registrations =
         [
             new AppSurfaceDocsHarvesterRegistration("same", "FirstHarvester"),
@@ -253,10 +231,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public void ProgressReporter_ShouldRejectBlankRegistrationIdentity()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
 
         var exception = Assert.Throws<ArgumentException>(
             () => reporter.BeginRunAsync([new AppSurfaceDocsHarvesterRegistration(" ", nameof(MarkdownHarvester))]));
@@ -267,10 +243,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreUnknownHarvesterCallbacksForTheCurrentRun()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var before = reporter.CurrentSnapshot;
 
@@ -284,10 +258,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreFailRunForStaleOrTerminalRuns()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.FailRunAsync("stale");
 
@@ -303,10 +275,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldCreateTerminalProgressForHealthHarvestersWithoutStartedCallback()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var health = new DocHarvestHealthSnapshot(
             DocHarvestHealthStatus.Healthy,
@@ -334,12 +304,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldKeepFailedRunTerminalWhenACompletionArrivesLate()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
 
         await reporter.FailRunAsync(runId);
@@ -350,16 +316,14 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         Assert.Equal(terminalSnapshot, reporter.CurrentSnapshot);
         Assert.DoesNotContain(
             hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+            item => item.Message.Contains(CompletionVisitMarker, StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreLateHarvesterCallbacksAfterTerminalization()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
         var terminalSnapshot = reporter.CurrentSnapshot;
@@ -375,12 +339,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldSwallowNonFatalPublishFailures()
     {
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub, ThrowingRazorWireStreamHub>();
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(new ThrowingRazorWireStreamHub());
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
 
@@ -411,47 +371,63 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldNotBlockStateTransitionsOnAStalledHub()
     {
-        var hub = new BlockingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        var release = new TaskCompletionSource();
+        var hub = new RecordingRazorWireStreamHub(release.Task);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
-        var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
-        await hub.FirstPublicationStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        await reporter.HarvesterStartedAsync(runId, nameof(MarkdownHarvester)).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+        try
+        {
+            var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+            await hub.FirstPublicationObserved.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            await reporter.HarvesterStartedAsync(runId, nameof(MarkdownHarvester)).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
 
-        Assert.Equal("Running", Assert.Single(reporter.CurrentSnapshot.Harvesters).Status);
-        hub.Release.TrySetResult();
+            Assert.Equal("Running", Assert.Single(reporter.CurrentSnapshot.Harvesters).Status);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
     }
 
     [Fact]
-    public async Task ProgressReporter_ShouldDropNewPublicationsWhileAHubPublishIsStalled()
+    public async Task ProgressReporter_ShouldPublishOnlyCompletionAndVisitAfterAStalledHubResumes()
     {
-        var hub = new BlockingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        // Let the stalled publisher resume inline so a busy thread pool cannot delay its release.
+        var release = new TaskCompletionSource();
+        var hub = new RecordingRazorWireStreamHub(release.Task);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
-        var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
-        await hub.FirstPublicationStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        for (var index = 0; index < 100; index++)
+        var handoff = new AppSurfaceDocsHarvestProgressReporter.PublicationHandoffProbe(
+            Released: new(TaskCreationOptions.RunContinuationsAsynchronously),
+            Resume: Task.CompletedTask,
+            Exited: new(TaskCreationOptions.RunContinuationsAsynchronously));
+        try
         {
-            await reporter.ActivityAsync(runId, $"Activity {index}");
+            var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
+            await hub.FirstPublicationObserved.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            reporter.ObserveNextPublicationHandoff(handoff);
+
+            for (var index = 0; index < 100; index++)
+            {
+                await reporter.ActivityAsync(runId, $"Activity {index}");
+            }
+
+            await reporter.CompleteRunAsync(runId, CreateHealth());
+            Assert.Single(hub.Published);
+        }
+        finally
+        {
+            release.TrySetResult();
         }
 
-        await reporter.CompleteRunAsync(runId, CreateHealth());
-
-        Assert.False(hub.SecondPublicationStarted.Task.IsCompleted);
-
-        hub.Release.TrySetResult();
-        await hub.ThirdPublicationStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        Assert.Equal(3, hub.PublicationCount);
+        await handoff.Exited.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Collection(
+            hub.Published,
+            initial => Assert.Contains("aria-busy=\"true\"", initial.Message, StringComparison.Ordinal),
+            completion => Assert.Contains(HarvestCompleteMarker, completion.Message, StringComparison.Ordinal),
+            visit => Assert.Contains(CompletionVisitMarker, visit.Message, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -500,10 +476,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
 
                 return ValueTask.CompletedTask;
             });
-        using var provider = new ServiceCollection().AddSingleton(hub).BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         try
@@ -541,7 +515,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [InlineData(true)]
     public async Task ProgressReporter_ShouldRetryTerminalPublicationAfterARecoverableFailure(bool throwOnWarning)
     {
-        var hub = new FailingOnceTerminalRazorWireStreamHub();
+        var hub = new FailingOnceRazorWireStreamHub(HarvestCompleteMarker, "The terminal snapshot failed once.");
         var logger = A.Fake<ILogger<AppSurfaceDocsHarvestProgressReporter>>();
         A.CallTo(() => logger.IsEnabled(LogLevel.Warning)).Returns(true);
         var warning = A.CallTo(logger).Where(call =>
@@ -556,12 +530,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             }
         });
 
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            logger);
+        using var fixture = new ReporterFixture(hub, logger: logger);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
@@ -571,19 +541,15 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         warning.MustHaveHappenedOnceExactly();
         Assert.Contains(
             hub.Published,
-            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
+            item => item.Message.Contains(HarvestCompleteMarker, StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldRetryCompletionVisitAfterARecoverableFailure()
     {
-        var hub = new FailingOnceCompletionVisitRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        var hub = new FailingOnceRazorWireStreamHub(CompletionVisitMarker, "The completion visit failed once.");
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
@@ -591,7 +557,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
 
         Assert.Contains(
             hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+            item => item.Message.Contains(CompletionVisitMarker, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -599,13 +565,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
         var hub = new FailingFirstPublicationRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-            timeProvider);
+        using var fixture = new ReporterFixture(hub, timeProvider);
+        var reporter = fixture.Reporter;
 
         await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await hub.FirstFailureObserved.Task.WaitAsync(TimeSpan.FromSeconds(1));
@@ -626,13 +587,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
         var hub = new FailingFirstPublicationRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-            timeProvider);
+        using var fixture = new ReporterFixture(hub, timeProvider);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await hub.FirstFailureObserved.Task.WaitAsync(TimeSpan.FromSeconds(1));
@@ -651,10 +607,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressSession_ShouldCancelConfiguredPerDocumentPacing()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
@@ -672,11 +626,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressSession_ShouldApplyConfiguredPacingForEachReportedOutputDocument()
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UtcNow);
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
-            timeProvider);
+        using var fixture = new ReporterFixture(timeProvider: timeProvider);
+        var reporter = fixture.Reporter;
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var session = reporter.CreateSession(
             runId,
@@ -698,12 +649,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldPublishRetainedCompletionBeforeLiveVisit()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
@@ -714,7 +661,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         var visit = published[^1];
         Assert.Equal(AppSurfaceDocsHarvestProgressReporter.ChannelName, completion.Channel);
         Assert.True(completion.Options?.Replay);
-        Assert.Contains("data-appsurface-docs-harvest-complete=\"true\"", completion.Message, StringComparison.Ordinal);
+        Assert.Contains(HarvestCompleteMarker, completion.Message, StringComparison.Ordinal);
         Assert.Equal(AppSurfaceDocsHarvestProgressReporter.ChannelName, visit.Channel);
         Assert.False(visit.Options?.Replay ?? false);
         Assert.Equal(
@@ -726,107 +673,67 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldNotReplayCompletionVisit()
     {
         var hub = new InMemoryRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
 
-        var replay = hub.Subscribe(
-            AppSurfaceDocsHarvestProgressReporter.ChannelName,
-            new RazorWireStreamSubscribeOptions { Replay = true });
-        var messages = new List<string>();
-        while (replay.TryRead(out var message))
-        {
-            messages.Add(message);
-        }
+        var messages = ReadReplay(hub);
 
         Assert.NotEmpty(messages);
-        Assert.All(messages, message => Assert.DoesNotContain("action=\"rw-visit\"", message, StringComparison.Ordinal));
-        Assert.Contains(messages, message => message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
+        Assert.All(messages, message => Assert.DoesNotContain(CompletionVisitMarker, message, StringComparison.Ordinal));
+        Assert.Contains(messages, message => message.Contains(HarvestCompleteMarker, StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldPublishCompletionVisitOnlyOnce()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
         await reporter.CompleteRunAsync(runId, CreateHealth());
 
-        var visitMessages = hub.Published
-            .Where(item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal))
-            .ToArray();
-        Assert.Single(visitMessages);
+        Assert.Single(hub.Published, item => item.Message.Contains(CompletionVisitMarker, StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldSuppressCompletionVisitForCurrentRun()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         reporter.SuppressCompletionVisitForCurrentOrNextRun();
         await reporter.CompleteRunAsync(runId, CreateHealth());
 
-        Assert.Contains(
-            hub.Published,
-            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
-        Assert.DoesNotContain(
-            hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+        AssertCompletionWithoutVisit(hub.Published);
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldSuppressCompletionVisitForNextRun_WhenSuppressionIsRequestedBeforeBegin()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         reporter.SuppressCompletionVisitForCurrentOrNextRun();
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth());
 
-        Assert.Contains(
-            hub.Published,
-            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
-        Assert.DoesNotContain(
-            hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+        AssertCompletionWithoutVisit(hub.Published);
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldSuppressCompletionVisit_WhenQueuedDuringTerminalPublish()
     {
         var hub = new BlockingCompletionRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         // The unbound reporter starts publication inline. Hold the send on this worker so joining it covers the visit decision.
@@ -842,25 +749,16 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             await complete.WaitAsync(SettlementBound);
         }
 
-        Assert.Contains(
-            hub.Published,
-            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
-        Assert.DoesNotContain(
-            hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+        AssertCompletionWithoutVisit(hub.Published);
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldSuppressCompletionVisit_WhenStoppingDuringTerminalPublish()
     {
         var hub = new BlockingCompletionRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
+        using var fixture = new ReporterFixture(hub);
         await using var lifetime = new AppSurfaceDocsHarvestLifetime(A.Fake<IMemo>(), NullLogger.Instance);
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        var reporter = fixture.Reporter;
         reporter.BindLifetime(lifetime);
         var workJoin = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         lifetime.ObserveNextWorkJoin(workJoin);
@@ -886,21 +784,14 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             }
         }
 
-        Assert.Contains(
-            hub.Published,
-            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
-        Assert.DoesNotContain(
-            hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+        AssertCompletionWithoutVisit(hub.Published);
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreQueuedStatus_WhenSupersededRunIsStale()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
 
         var supersededRunId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         var currentRunId = await reporter.BeginRunAsync([nameof(CSharpDocHarvester)]);
@@ -916,10 +807,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldRecordQueuedStatus_WhenSupersededRunIsCurrent()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.RebuildQueuedAsync(runId);
@@ -934,12 +823,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldRecordQueuedStatusForNextRun_WhenQueuedBeforeBegin()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         Assert.Null(reporter.SuppressCompletionVisitForCurrentOrNextRun());
         await reporter.RebuildQueuedAsync(null);
@@ -954,24 +839,15 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         Assert.Contains(
             queuedSnapshot.Activity,
             item => item.Message.Contains("rebuild is queued", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(
-            hub.Published,
-            item => item.Message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal));
-        Assert.DoesNotContain(
-            hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+        AssertCompletionWithoutVisit(hub.Published);
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldNotPublishDuplicateQueuedStatus_WhenDeferredRunWasMarkedOnBegin()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         reporter.SuppressCompletionVisitForCurrentOrNextRun();
         await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
@@ -986,10 +862,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreQueuedStatus_WhenNoDeferredRunWasMarked()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
 
         await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.RebuildQueuedAsync(null);
@@ -1003,10 +877,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     [Fact]
     public async Task ProgressReporter_ShouldIgnoreDeferredQueuedStatus_WhenLaterRunReplacesSuppressedRun()
     {
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture();
+        var reporter = fixture.Reporter;
 
         reporter.SuppressCompletionVisitForCurrentOrNextRun();
         var firstRunId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
@@ -1025,12 +897,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
     public async Task ProgressReporter_ShouldNotSuppressNextRunCompletion_WhenSuppressionIsRequestedAfterFailedRun()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var failedRunId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(failedRunId, CreateHealth(DocHarvestHealthStatus.Failed));
@@ -1041,19 +909,15 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
 
         Assert.Contains(
             hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+            item => item.Message.Contains(CompletionVisitMarker, StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldClearSuppressedRunId_WhenSuppressedRunFails()
     {
         var hub = new RecordingRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         Assert.Equal(runId, reporter.SuppressCompletionVisitForCurrentOrNextRun());
@@ -1064,36 +928,51 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         Assert.Equal(0, reporter.SuppressedCompletionVisitCount);
         Assert.DoesNotContain(
             hub.Published,
-            item => item.Message.Contains("action=\"rw-visit\"", StringComparison.Ordinal));
+            item => item.Message.Contains(CompletionVisitMarker, StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ProgressReporter_ShouldReplayFailedTerminalStateWithoutVisit()
     {
         var hub = new InMemoryRazorWireStreamHub();
-        var services = new ServiceCollection();
-        services.AddSingleton<IRazorWireStreamHub>(hub);
-        using var provider = services.BuildServiceProvider();
-        var reporter = new AppSurfaceDocsHarvestProgressReporter(
-            provider,
-            NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance);
+        using var fixture = new ReporterFixture(hub);
+        var reporter = fixture.Reporter;
 
         var runId = await reporter.BeginRunAsync([nameof(MarkdownHarvester)]);
         await reporter.CompleteRunAsync(runId, CreateHealth(DocHarvestHealthStatus.Failed));
 
-        var replay = hub.Subscribe(
-            AppSurfaceDocsHarvestProgressReporter.ChannelName,
-            new RazorWireStreamSubscribeOptions { Replay = true });
-        var messages = new List<string>();
-        while (replay.TryRead(out var message))
-        {
-            messages.Add(message);
-        }
+        var messages = ReadReplay(hub);
 
         Assert.NotEmpty(messages);
-        Assert.All(messages, message => Assert.DoesNotContain("action=\"rw-visit\"", message, StringComparison.Ordinal));
+        Assert.All(messages, message => Assert.DoesNotContain(CompletionVisitMarker, message, StringComparison.Ordinal));
         Assert.Contains(messages, message => message.Contains("Needs attention", StringComparison.Ordinal));
         Assert.Contains(messages, message => message.Contains("Harvest finished with diagnostics", StringComparison.Ordinal));
+    }
+
+    private static void AssertCompletionWithoutVisit(IReadOnlyList<PublishedMessage> published)
+    {
+        Assert.Contains(published, item => item.Message.Contains(HarvestCompleteMarker, StringComparison.Ordinal));
+        Assert.DoesNotContain(published, item => item.Message.Contains(CompletionVisitMarker, StringComparison.Ordinal));
+    }
+
+    private static IReadOnlyList<string> ReadReplay(InMemoryRazorWireStreamHub hub)
+    {
+        const string channel = AppSurfaceDocsHarvestProgressReporter.ChannelName;
+        var replay = hub.Subscribe(channel, new RazorWireStreamSubscribeOptions { Replay = true });
+        try
+        {
+            var messages = new List<string>();
+            while (replay.TryRead(out var message))
+            {
+                messages.Add(message);
+            }
+
+            return messages;
+        }
+        finally
+        {
+            hub.Unsubscribe(channel, replay);
+        }
     }
 
     private static DocHarvestHealthSnapshot CreateHealth(DocHarvestHealthStatus status = DocHarvestHealthStatus.Healthy)
@@ -1134,7 +1013,34 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             Diagnostics: []);
     }
 
-    private sealed class RecordingRazorWireStreamHub : IRazorWireStreamHub
+    private sealed class ReporterFixture : IDisposable
+    {
+        private readonly ServiceProvider _provider;
+
+        public ReporterFixture(
+            IRazorWireStreamHub? hub = null,
+            TimeProvider? timeProvider = null,
+            ILogger<AppSurfaceDocsHarvestProgressReporter>? logger = null)
+        {
+            var services = new ServiceCollection();
+            if (hub is not null)
+            {
+                services.AddSingleton(hub);
+            }
+
+            _provider = services.BuildServiceProvider();
+            Reporter = new AppSurfaceDocsHarvestProgressReporter(
+                _provider,
+                logger ?? NullLogger<AppSurfaceDocsHarvestProgressReporter>.Instance,
+                timeProvider);
+        }
+
+        public AppSurfaceDocsHarvestProgressReporter Reporter { get; }
+
+        public void Dispose() => _provider.Dispose();
+    }
+
+    private sealed class RecordingRazorWireStreamHub(Task? publishCompletion = null) : IRazorWireStreamHub
     {
         private readonly ConcurrentQueue<PublishedMessage> _published = [];
 
@@ -1146,17 +1052,10 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
 
         public ValueTask PublishAsync(string channel, string message)
         {
-            Record(channel, message, options: null);
-            return ValueTask.CompletedTask;
+            return PublishAsync(channel, message, options: null);
         }
 
         public ValueTask PublishAsync(string channel, string message, RazorWireStreamPublishOptions? options)
-        {
-            Record(channel, message, options);
-            return ValueTask.CompletedTask;
-        }
-
-        private void Record(string channel, string message, RazorWireStreamPublishOptions? options)
         {
             _published.Enqueue(new PublishedMessage(channel, message, options));
             FirstPublicationObserved.TrySetResult();
@@ -1164,6 +1063,8 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
             {
                 SecondPublicationObserved.TrySetResult();
             }
+
+            return new ValueTask(publishCompletion ?? Task.CompletedTask);
         }
 
         public ChannelReader<string> Subscribe(string channel)
@@ -1192,7 +1093,7 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         public ValueTask PublishAsync(string channel, string message, RazorWireStreamPublishOptions? options)
         {
             Published.Add(new PublishedMessage(channel, message, options));
-            if (message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal))
+            if (message.Contains(HarvestCompleteMarker, StringComparison.Ordinal))
             {
                 CompletionPublishStarted.TrySetResult();
                 ReleaseCompletionPublish.Task.WaitAsync(SettlementBound * 2).GetAwaiter().GetResult();
@@ -1262,57 +1163,9 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
         }
     }
 
-    private sealed class BlockingRazorWireStreamHub : IRazorWireStreamHub
+    private sealed class FailingOnceRazorWireStreamHub(string failureMarker, string failureMessage) : IRazorWireStreamHub
     {
-        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public TaskCompletionSource FirstPublicationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public TaskCompletionSource SecondPublicationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public TaskCompletionSource ThirdPublicationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        private int _publicationCount;
-
-        public int PublicationCount => Volatile.Read(ref _publicationCount);
-
-        public ValueTask PublishAsync(string channel, string message)
-        {
-            return PublishAsync(channel, message, options: null);
-        }
-
-        public ValueTask PublishAsync(string channel, string message, RazorWireStreamPublishOptions? options)
-        {
-            var publicationCount = Interlocked.Increment(ref _publicationCount);
-            if (publicationCount == 1)
-            {
-                FirstPublicationStarted.TrySetResult();
-            }
-            else if (publicationCount == 2)
-            {
-                SecondPublicationStarted.TrySetResult();
-            }
-            else if (publicationCount == 3)
-            {
-                ThirdPublicationStarted.TrySetResult();
-            }
-
-            return new ValueTask(Release.Task);
-        }
-
-        public ChannelReader<string> Subscribe(string channel)
-        {
-            return Channel.CreateUnbounded<string>().Reader;
-        }
-
-        public void Unsubscribe(string channel, ChannelReader<string> reader)
-        {
-        }
-    }
-
-    private sealed class FailingOnceTerminalRazorWireStreamHub : IRazorWireStreamHub
-    {
-        private int _terminalAttempts;
+        private int _matchingAttempts;
         private readonly ConcurrentQueue<PublishedMessage> _published = [];
 
         public IReadOnlyList<PublishedMessage> Published => _published.ToArray();
@@ -1326,55 +1179,14 @@ public sealed class AppSurfaceDocsHarvestProgressReporterTests
 
         public ValueTask PublishAsync(string channel, string message, RazorWireStreamPublishOptions? options)
         {
-            if (message.Contains("data-appsurface-docs-harvest-complete=\"true\"", StringComparison.Ordinal)
-                && Interlocked.Increment(ref _terminalAttempts) == 1)
+            if (message.Contains(failureMarker, StringComparison.Ordinal)
+                && Interlocked.Increment(ref _matchingAttempts) == 1)
             {
-                throw new InvalidOperationException("The terminal snapshot failed once.");
+                throw new InvalidOperationException(failureMessage);
             }
 
             _published.Enqueue(new PublishedMessage(channel, message, options));
-            if (message.Contains("action=\"rw-visit\"", StringComparison.Ordinal))
-            {
-                VisitPublicationSucceeded.TrySetResult();
-            }
-
-            return ValueTask.CompletedTask;
-        }
-
-        public ChannelReader<string> Subscribe(string channel)
-        {
-            return Channel.CreateUnbounded<string>().Reader;
-        }
-
-        public void Unsubscribe(string channel, ChannelReader<string> reader)
-        {
-        }
-    }
-
-    private sealed class FailingOnceCompletionVisitRazorWireStreamHub : IRazorWireStreamHub
-    {
-        private int _visitAttempts;
-        private readonly ConcurrentQueue<PublishedMessage> _published = [];
-
-        public IReadOnlyList<PublishedMessage> Published => _published.ToArray();
-
-        public TaskCompletionSource VisitPublicationSucceeded { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public ValueTask PublishAsync(string channel, string message)
-        {
-            return PublishAsync(channel, message, options: null);
-        }
-
-        public ValueTask PublishAsync(string channel, string message, RazorWireStreamPublishOptions? options)
-        {
-            if (message.Contains("action=\"rw-visit\"", StringComparison.Ordinal)
-                && Interlocked.Increment(ref _visitAttempts) == 1)
-            {
-                throw new InvalidOperationException("The completion visit failed once.");
-            }
-
-            _published.Enqueue(new PublishedMessage(channel, message, options));
-            if (message.Contains("action=\"rw-visit\"", StringComparison.Ordinal))
+            if (message.Contains(CompletionVisitMarker, StringComparison.Ordinal))
             {
                 VisitPublicationSucceeded.TrySetResult();
             }

@@ -26,10 +26,10 @@ SHA = "2" * 64
 OTHER = "3" * 64
 EXPECTED_PRIVATE_FAMILIES = {
     "SLOT": ("N04", "N05", "N06", "N07", "N08", "N09"),
-    "SHUTDOWN": ("N10", "N11", "N12"),
+    "SHUTDOWN": ("N10", "N11", "N12", "N16"),
     "OWNER": ("N13", "N14", "N15"),
 }
-EXPECTED_PRIVATE_SELECTORS = tuple(case for cases in EXPECTED_PRIVATE_FAMILIES.values() for case in cases)
+EXPECTED_PRIVATE_SELECTORS = tuple(sorted(case for cases in EXPECTED_PRIVATE_FAMILIES.values() for case in cases))
 
 
 def capture_model():

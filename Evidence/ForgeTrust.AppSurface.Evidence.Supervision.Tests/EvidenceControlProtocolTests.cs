@@ -8,10 +8,18 @@ namespace ForgeTrust.AppSurface.Evidence.Supervision.Tests;
 public sealed class EvidenceControlProtocolTests
 {
     [Fact]
+#if EVIDENCE_PRIVATE_N16
+    public void PrivateAcceptedWorkHasNoCallerSelectedPayload()
+    {
+        Assert.IsType<EvidenceAcceptedWorkControlRequest>(Parse("""{"op":"n16-accepted-work"}"""));
+        Assert.Throws<EvidenceAdmissionException>(() => Parse("""{"op":"n16-accepted-work","arguments":[]}"""));
+    }
+#else
     public void PrivateAcceptedWorkOperationIsNotAcceptedByOrdinaryImage()
     {
         Assert.Throws<EvidenceAdmissionException>(() => Parse("{\"op\":\"n16-accepted-work\"}"));
     }
+#endif
 
     [Theory]
     [InlineData("ready", typeof(EvidenceReadyControlRequest), nameof(EvidenceControlOperation.Ready))]
