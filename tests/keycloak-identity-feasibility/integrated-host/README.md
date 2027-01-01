@@ -65,7 +65,9 @@ authorized migration. The public host does not compile or load the operator.
    across stopped-writer verification, protected cold backup, tested isolated restore, transfer and verified stop.
    Resolve any retained marker first. Keep the original stamp, issuer, user, application attribute, unrelated
    state digest and the six internal IDs in a private `TransferIdentity`. Include the root device, inode and
-   birth time. Use only a separately approved 26.8.2 test volume.
+   birth time. Use only a separately approved 26.8.4 test volume. The display reference is bound to that
+   release and the reviewed manifest. A 26.8.2 reference with the correct manifest and a 26.8.4 reference
+   with a different manifest are both explicit stale-input rejection cases.
 2. A named operator must independently review the original addresses and complete confidential declaration
    including the two mappers, enabled Google provider, exact origins, callbacks, issuer and theme.
    Construct `TransferReview` from that record, the 40-character source revision and three separate SHA-256
@@ -110,7 +112,7 @@ return await consume(new InspectedLaunch(review, plan, inspection, repair, updat
 Use the independently pinned handoff for comparison only. Its outer status describes the phase that
 produced the file. Check current authorization and the separately signed acceptance record outside this
 driver. Bind the independently accepted platform manifest to the display label
-`registry.example/harbor/keycloak:26.8.2@<manifest>` for the review and theme only. Never pull or tag
+`registry.example/harbor/keycloak:26.8.4@<manifest>` for the review and theme only. Never pull or tag
 this synthetic reference. Both runtime `Image` and `ImageId` must equal the bare manifest digest.
 Keep the image config digest and ordered layer identities separate.
 

@@ -29,7 +29,7 @@ Before releasing the worker pause in acceptance cases, the driver checks the loa
 
 ### Built-in Google broker readback
 
-The #888 and [#1008](https://github.com/forge-trust/AppSurface/issues/1008) owner decision permits two issuer representations for the built-in `providerId=google` only. Stock Keycloak can supply its own issuer when a broker is created without an override. See the [26.7.2 provider factory](https://github.com/keycloak/keycloak/blob/26.7.2/services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderFactory.java#L48-L51) and [26.8.2 configuration check](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderConfig.java#L73-L76). This decision concerns broker configuration readback only. It leaves application issuer, token and external authentication checks unchanged.
+The #888 and [#1008](https://github.com/forge-trust/AppSurface/issues/1008) owner decision permits two issuer representations for the built-in `providerId=google` only. Stock Keycloak can supply its own issuer when a broker is created without an override. See the [26.7.2 provider factory](https://github.com/keycloak/keycloak/blob/26.7.2/services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderFactory.java#L48-L51) and [26.8.4 configuration check](https://github.com/keycloak/keycloak/blob/26.8.4/services/src/main/java/org/keycloak/social/google/GoogleIdentityProviderConfig.java#L65-L70). This decision concerns broker configuration readback only. It leaves application issuer, token and external authentication checks unchanged.
 
 The [independent observer](managed-seed-readback.py) records `config.googleIssuerState` as `omitted` for a missing field, `canonical` for the exact string `https://accounts.google.com`, and `invalid` otherwise. It never records the raw issuer. Explicit null, non-strings, blank values, whitespace, casing changes, bare hosts, lookalikes and trailing slashes fail.
 
@@ -117,4 +117,4 @@ Both replay drivers use the container declaration in `memory_fixture.py`. The su
 
 ## Branded server conformance
 
-The separate [Orchard conformance fixture](branded-image/README.md) covers the 26.8.2 image handoff, bounded Java repair and public theme settings. Its synthetic checks leave these extracted-package replay pins unchanged.
+The separate [Harbor conformance fixture](branded-image/README.md) prepares the 26.8.4 image handoff, bounded Java repair and public theme settings. Its synthetic checks leave these extracted-package replay pins unchanged. The historical 26.7.2 stock replay remains a distinct regression baseline.

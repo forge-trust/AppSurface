@@ -1,6 +1,6 @@
 # Keycloak security recipe harness
 
-For Keycloak 26.8.2 on Corretto, use the [Alpine preview example](../auth-keycloak-alpine/README.md) and [isolated package exercise](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/alpine-consumer/README.md).
+For Keycloak 26.8.4 on Corretto, use the [Alpine preview example](../auth-keycloak-alpine/README.md) and [isolated package exercise](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/alpine-consumer/README.md).
 
 This harness accepts exact recipes for the Ubuntu runtime. The separate [Alpine runtime guide](../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/alpine-runtime.md) covers approval, capture and offline replay for Corretto.
 

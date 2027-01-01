@@ -12,7 +12,7 @@ APPSURFACE_ALPINE_FIXTURES="$FIXTURES" dotnet test Auth/ForgeTrust.AppSurface.Au
   --filter FullyQualifiedName~ExportsCanonicalOfflineConsumerInputs
 ```
 
-For a local rehearsal set `VERSION=0.0.0-local.991` and `FEED="$ROOT/feed"`. Pack the [pure library](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/README.md) with the shared developer caches. Populate the flat feed with the matching third-party archives from the locked restore. For this revision they are BouncyCastle.Cryptography 2.7.0 and ZstdSharp.Port 0.8.8. Verify their NuGet content hashes against the [lock file](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/packages.lock.json). Set `PURE_SHA256` to the recorded archive SHA-256.
+For a local rehearsal set `VERSION=0.0.0-local.991` and `FEED="$ROOT/feed"`. Pack the [pure library](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/README.md) with the shared developer caches. Populate the flat feed with the matching third-party archives from the locked restore. For this revision they are BouncyCastle.Cryptography 2.7.0 and ZstdSharp.Port 0.9.1. Verify their NuGet content hashes against the [lock file](../../../Auth/ForgeTrust.AppSurface.Auth.Keycloak/packages.lock.json). Set `PURE_SHA256` to the recorded archive SHA-256.
 
 ```sh
 dotnet pack Auth/ForgeTrust.AppSurface.Auth.Keycloak -c Release -m:1 -p:RestoreLockedMode=true \

@@ -19,6 +19,12 @@ internal sealed class BrandedFixture
 
     private static readonly string Other = new('c', 64);
     private const string Platform = "linux/arm64";
+    private const string SourceIndex = "sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165";
+    private const string SourceManifest = "sha256:9e492e285f1fc43166e7d57dc3c65dc0bb4ed91655e09277e6ba7b10be619824";
+    private const string SourceOtelApi = "d58143928c049233653e6bf1282ff8a767ebdd5e6a82b3f336158c30e40b431d";
+    private const string PristineOtelApi = "538d1dff2f9a37aecbc0ef98fd17273a3affb058e734e6763a3a07a38a5fdc59";
+    private const string DerivedOtelApi = "63ed84f01216acc261394b03acd30b66ebf23dd612712bf14bcc9cc6e484b7db";
+    internal static OpenTelemetryApiRepair SourceBoundRepair => new(SourceOtelApi, PristineOtelApi, DerivedOtelApi);
     private readonly string _root;
     internal string Manifest { get; }
     internal AppSurfaceKeycloakBrandedProfile Profile { get; }
@@ -29,7 +35,7 @@ internal sealed class BrandedFixture
     {
         Profile = profile;
         Manifest = "sha256:" + new string(digest, 64);
-        Reference = AppSurfaceKeycloakImageReference.Parse($"registry.example/{profile.ThemeName}:26.8.2@{Manifest}");
+        Reference = AppSurfaceKeycloakImageReference.Parse($"registry.example/{profile.ThemeName}:26.8.4@{Manifest}");
         var root = TestPathUtils.PathUnder(TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
             "tests", "keycloak-identity-feasibility", "branded-image");
         _root = profile.ThemeName == "orchard" ? root : TestPathUtils.PathUnder(root, profile.ThemeName);
@@ -69,10 +75,14 @@ internal sealed class BrandedFixture
             SupportOrigin = fault == "missing-origin" ? "" : Profile.SupportOrigin,
             TemplateSha256 = fault == "stale-pin" ? Other : Profile.TemplateSha256
         };
+        var image = fault == "retired-tag"
+            ? AppSurfaceKeycloakImageReference.Parse($"registry.example/{Profile.ThemeName}:26.8.2@{Manifest}")
+            : Reference;
         var review = new AppSurfaceKeycloakBrandedImageReview(fault == "approval" ? Other : planDigest,
-            fault == "null-image" ? null! : Reference, fault == "null-profile" ? null! : reviewed, existing);
-        repair ??= new OpenTelemetryApiRepair(new string('1', 64), new string(fault == "alias-original" ? '1' : '2', 64),
-            new string(fault == "alias-derived" ? '1' : fault == "alias-pristine" ? '2' : '3', 64));
+            fault == "null-image" ? null! : image, fault == "null-profile" ? null! : reviewed, existing);
+        repair ??= new OpenTelemetryApiRepair(SourceOtelApi,
+            fault == "alias-original" ? SourceOtelApi : PristineOtelApi,
+            fault == "alias-derived" ? SourceOtelApi : fault == "alias-pristine" ? PristineOtelApi : DerivedOtelApi);
         var recipe = Recipe(fault, repair);
         var snapshot = new SnapshotHandle(_root, planDigest, [], new string('d', 64), new string('e', 64));
         using var plan = new CapturedKeycloakPlan(snapshot, recipe,
@@ -89,12 +99,12 @@ internal sealed class BrandedFixture
 
     private KeycloakSecurityRecipe Recipe(string? fault, OpenTelemetryApiRepair repair)
     {
-        var source = new KeycloakImageIdentity(fault == "source" ? Manifest :
-            "sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3", Manifest, Platform);
+        var source = new KeycloakImageIdentity(fault == "source" ? Manifest : SourceIndex,
+            fault == "source-manifest" ? Manifest : SourceManifest, Platform);
         var runtime = new OciIdentity("docker.io/library/amazoncorretto:21-alpine", fault == "runtime" ? Manifest :
             "sha256:600e99e39da14b6a909027a924136c423e9334cb7347a8a77d5908bdaa3011b7")
         { Id = "runtime", Platform = Platform };
-        var profile = RuntimeProfile.Create("runtime", "1", fault == "runtime-template" ? "other" : "corretto-alpine", ["keycloak-26.8.2"]) with
+        var profile = RuntimeProfile.Create("runtime", "1", fault == "runtime-template" ? "other" : "corretto-alpine", ["keycloak-26.8.4"]) with
         {
             RuntimeOciIdentities = fault == "extra-runtime" ? [runtime, runtime] : [runtime]
         };
@@ -122,9 +132,11 @@ internal sealed class BrandedFixture
                 new("derived", fault == "derived-url" ? "https://example.org/api.jar" : "", fault == "unbound-derived" ? Other : repair.DerivedSha256, 8192)
                     { CapturedHostInput = fault != "remote-derived" }
             ],
-            KeycloakVersion = fault == "version" ? "26.7.2" : "26.8.2",
+            KeycloakVersion = fault == "version" ? "26.8.2" : "26.8.4",
             EntrypointPath = fault == "wrapper" ? "/bin/sh" : Profile.EntrypointPath,
-            TemplateBaseline = new("/opt/keycloak/themes.jar", Other,
+            TemplateBaseline = new(
+                fault == "baseline-path" ? "/opt/keycloak/lib/lib/main/other.jar" : "/opt/keycloak/lib/lib/main/org.keycloak.keycloak-themes-26.8.4.jar",
+                fault == "baseline-archive" ? Other : "bb174cbfa8e4a13af0987a18127547f3fd2c83adc6e39bb87f913987629a20ae",
                 fault == "baseline" ? "theme/base/login/login.ftl" : "theme/base/" + Profile.TemplatePath,
                 Hash("baseline/" + Profile.TemplatePath), "baseline")
         };
@@ -143,6 +155,12 @@ internal sealed class BrandedFixture
             .Where(jar => fault != "missing-observation" || jar.Sha256 != repair.DerivedSha256))
         {
             checks.Add(new("file:" + jar.Destination.TrimStart('/'), "sha256:" + jar.Sha256, "sha256:" + jar.Sha256));
+        }
+        foreach (var (id, fileName, sha256) in SourceJars())
+        {
+            if (fault == "missing-source-" + id) continue;
+            var observed = fault == "changed-source-" + id ? Other : sha256;
+            checks.Add(new("file:opt/keycloak/lib/lib/main/" + fileName, "sha256:" + sha256, "sha256:" + observed));
         }
         // A malformed plan with two runtime owners cannot attribute runtime checks to a single operation.
         if (fault != "extra-profile")
@@ -166,9 +184,18 @@ internal sealed class BrandedFixture
         {
             var path = $"/opt/keycloak/lib/lib/main/{group}.{artifact}-{from}.jar";
             var api = artifact == "opentelemetry-api";
-            if (artifact == "mariadb-java-client" && fault == "changed-mariadb-path") path += ".old";
+            var originalHash = artifact switch
+            {
+                "opentelemetry-api" => SourceOtelApi,
+                "opentelemetry-common" => "d6310bebde67d65c1519696728d8604005315ed08ab14071956fc0826fd71815",
+                "opentelemetry-context" => "8ec86c3609222b9b6307bf40154c1f1c288d1f18ada0155409e7797adbdbe517",
+                _ => new string('a', 64)
+            };
+            if (fault == "changed-original-common" && artifact == "opentelemetry-common"
+                || fault == "changed-original-context" && artifact == "opentelemetry-context")
+                originalHash = Other;
             return new(new(new(group, artifact, from, null, "jar"),
-                    api && fault != "original-api" ? repair.OriginalSha256 : new string('a', 64), "", path),
+                    api && fault != "original-api" ? repair.OriginalSha256 : fault == "original-api" ? Other : originalHash, "", path),
                 new(new(group, api && fault == "changed-coordinate" ? "other" : artifact, to, null, "jar"),
                     api && fault != "derived-api" ? repair.DerivedSha256 : new string(digest, 64), "", path));
         }
@@ -176,22 +203,38 @@ internal sealed class BrandedFixture
         static KeycloakOperation Group(string name, params ArtifactReplacement[] jars) =>
             new KeycloakOperation.ArtifactReplacementGroupOperation(
                 ArtifactReplacementGroup.Create(name, jars, jars.Select(jar => jar.Replacement.Coordinate)));
-        var guava = Jar("com.google.guava", "guava", "33.6.0-jre", "33.7.2-jre", '4');
         var api = Jar("io.opentelemetry", "opentelemetry-api", "1.62.0", "1.67.0", '6');
         var common = Jar("io.opentelemetry", fault == "missing-common" ? "other" : "opentelemetry-common", "1.62.0", "1.67.0", '7');
         var context = Jar("io.opentelemetry", "opentelemetry-context", "1.62.0", fault == "old-context" ? "1.63.0" : "1.67.0", '8');
-        // Keep every coordinate and observation valid while breaking only the reviewed replacement group.
-        if (fault == "split-common") (common, guava) = (guava, common);
-        if (fault == "split-context") (context, guava) = (guava, context);
-        if (fault is not ("missing-guava" or "extra-otel-member"))
-            yield return Group("guava", guava);
-        yield return Group("mariadb", Jar("org.mariadb.jdbc", "mariadb-java-client", "3.5.10", "3.5.11", '5'));
+        if (fault == "split-common")
+        {
+            yield return Group("otel-api", api);
+            yield return Group("otel-rest", common, context);
+            yield break;
+        }
+        if (fault == "split-context")
+        {
+            yield return Group("otel-api", api, common);
+            yield return Group("otel-context", context);
+            yield break;
+        }
         if (fault == "extra-jar") yield return Group("extra", Jar("other", "other", "1", "2", '9'));
         if (fault != "missing-group")
-            yield return fault == "extra-otel-member"
-                ? Group("otel", api, common, context, guava)
-                : Group("otel", api, common, context);
+            yield return fault switch
+            {
+                "extra-otel-member" => Group("otel", api, common, context, Jar("io.opentelemetry", "opentelemetry-sdk", "1.62.0", "1.67.0", '9')),
+                "wrong-otel-order" => Group("otel", context, common, api),
+                _ => Group("otel", api, common, context)
+            };
     }
+
+    private static (string Id, string FileName, string Sha256)[] SourceJars() =>
+    [
+        ("guava", "com.google.guava.guava-33.7.2-jre.jar", "b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c"),
+        ("mariadb", "org.mariadb.jdbc.mariadb-java-client-3.5.11.jar", "42604178b9e57ec08ee0035079961516f086e455d0141f0b22c6eff29fb2fff4"),
+        ("services", "org.keycloak.keycloak-services-26.8.4.jar", "6cf642bb12cb6c6658e0b7701037ed1d773abca13dc1b98ec05124167ade8731"),
+        ("themes", "org.keycloak.keycloak-themes-26.8.4.jar", "bb174cbfa8e4a13af0987a18127547f3fd2c83adc6e39bb87f913987629a20ae")
+    ];
 
     private string Hash(string path) =>
         Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(TestPathUtils.PathUnder(_root, path))));

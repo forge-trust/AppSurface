@@ -217,10 +217,16 @@ observer. The proof measures state at those two points and does not grant author
 The acceptance fixtures exercise this ordering on loopback with a neutral public client and a confidential
 Skoolit configuration.
 
-To rehearse a reviewed 26.8.2 server, call [`UseBrandedImage`](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#register-through-the-public-adapter)
+To rehearse a reviewed 26.8.4 server, call [`UseBrandedImage`](https://github.com/forge-trust/AppSurface/blob/main/tests/keycloak-identity-feasibility/branded-image/README.md#register-through-the-public-adapter)
 on the supervised options before registration. Supply the approved profile, live captured plan, inspection and
 two-class repair result. Only the reviewed launcher receives the three derived public links. Use a matching
 login theme and baseline and separate approval for existing test data. Live qualification remains pending.
+
+Treat earlier approvals as history. A 26.8.2 inspection cannot authorize a 26.8.4 launch. Review the new
+source, template and [runtime policies](../Auth/ForgeTrust.AppSurface.Auth.Keycloak/docs/alpine-runtime.md)
+for each platform. Preserve the accepted receipt and package version floors when updating an existing scope.
+The separate stock 26.7.2 fixture and the retired 26.8.2 image fall within the affected range of
+[CVE-2026-127227](https://github.com/advisories/GHSA-rhfc-r2wr-85hh). Keep them out of real brokered sign-ins.
 
 ## Legacy volume migration
 

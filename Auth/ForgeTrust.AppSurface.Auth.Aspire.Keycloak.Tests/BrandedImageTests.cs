@@ -21,12 +21,14 @@ public sealed class BrandedImageTests
     [InlineData("source")]
     [InlineData("runtime")]
     [InlineData("runtime-template")]
+    [InlineData("retired-tag")]
     [InlineData("extra-runtime")]
     [InlineData("missing-runtime")]
     [InlineData("extra-profile")]
     [InlineData("version")]
     [InlineData("platform")]
     [InlineData("image")]
+    [InlineData("source-manifest")]
     [InlineData("wrapper")]
     [InlineData("missing-wrapper")]
     [InlineData("changed-wrapper")]
@@ -35,10 +37,19 @@ public sealed class BrandedImageTests
     [InlineData("missing-common")]
     [InlineData("split-common")]
     [InlineData("split-context")]
+    [InlineData("wrong-otel-order")]
     [InlineData("extra-otel-member")]
     [InlineData("old-context")]
-    [InlineData("missing-guava")]
-    [InlineData("changed-mariadb-path")]
+    [InlineData("changed-original-common")]
+    [InlineData("changed-original-context")]
+    [InlineData("missing-source-guava")]
+    [InlineData("changed-source-guava")]
+    [InlineData("missing-source-mariadb")]
+    [InlineData("changed-source-mariadb")]
+    [InlineData("missing-source-services")]
+    [InlineData("changed-source-services")]
+    [InlineData("missing-source-themes")]
+    [InlineData("changed-source-themes")]
     [InlineData("original-api")]
     [InlineData("pristine-api")]
     [InlineData("derived-api")]
@@ -48,6 +59,8 @@ public sealed class BrandedImageTests
     [InlineData("missing-check")]
     [InlineData("changed-check")]
     [InlineData("baseline")]
+    [InlineData("baseline-path")]
+    [InlineData("baseline-archive")]
     [InlineData("missing-origin")]
     [InlineData("runtime-config")]
     [InlineData("wrong-expected-config")]
@@ -168,7 +181,7 @@ public sealed class BrandedImageTests
     }
 
     [Fact]
-    public async Task HarborUsesThePublicRepairAndLoginRegistrationThroughStoppedInventory()
+    public async Task RejectsPublicRepairFromSyntheticSourceAgainstPinnedProductionInput()
     {
         using var temp = new TempDirectory();
         var source = WriteApi("1.62.0", "internal/ConfigUtil.class", "internal/InstrumentationUtil.class");
@@ -176,7 +189,35 @@ public sealed class BrandedImageTests
         var output = TestPathUtils.PathUnder(temp.Path, "repaired.jar");
         var repair = await OpenTelemetryApiRepair.CreateAsync(source, pristine, output);
         var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
-        Harbor.Configure(options, repair: repair);
+
+        var error = Assert.Throws<AppSurfaceKeycloakException>(() => Harbor.Configure(options, repair: repair));
+
+        Assert.Equal(AppSurfaceKeycloakDiagnosticCodes.InvalidThemeConfiguration, error.Code);
+        Assert.Null(options.SupervisedExecution!.BrandedImage);
+        Assert.Equal(AppSurfaceKeycloakSupervisedOptions.QualifiedKeycloakImage, options.SupervisedExecution.KeycloakImage);
+
+        (string Path, string Sha256) WriteApi(string version, params string[] classes)
+        {
+            var path = TestPathUtils.PathUnder(temp.Path, version + ".jar");
+            using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
+            {
+                using (var manifest = archive.CreateEntry("META-INF/MANIFEST.MF").Open())
+                    manifest.Write(Encoding.UTF8.GetBytes($"Manifest-Version: 1.0\r\nImplementation-Version: {version}\r\n\r\n"));
+                foreach (var name in classes)
+                {
+                    using var entry = archive.CreateEntry("io/opentelemetry/api/" + name).Open();
+                    entry.Write(Encoding.UTF8.GetBytes(name));
+                }
+            }
+            return (path, Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))));
+        }
+    }
+
+    [Fact]
+    public void HarborUsesSourceBoundControlledRepairAndLoginRegistrationThroughStoppedInventory()
+    {
+        var options = new AppSurfaceKeycloakOptions { SupervisedExecution = new(), RequireIdentitySeed = true };
+        Harbor.Configure(options, repair: BrandedFixture.SourceBoundRepair);
         var snapshot = options.CreateRegistrationSnapshot();
         Assert.Equal("harbor", snapshot.Theme!.Manifest.ThemeName);
         Assert.Equal(Harbor.Reference.Value, snapshot.Options.SupervisedExecution!.KeycloakImage);
@@ -197,22 +238,6 @@ public sealed class BrandedImageTests
         Assert.False(profile.Matches(observed.Profile with { BrandedLaunchDigest = Orchard.Bind().ExpectedLaunchDigest }));
         Assert.Throws<InvalidOperationException>(() => profile.CreateArguments("owner", false, [], image.Environment));
         Assert.Throws<InvalidOperationException>(() => profile.CreateArguments("owner", false, [], Orchard.Bind().Environment, image));
-
-        (string Path, string Sha256) WriteApi(string version, params string[] classes)
-        {
-            var path = TestPathUtils.PathUnder(temp.Path, version + ".jar");
-            using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
-            {
-                using (var manifest = archive.CreateEntry("META-INF/MANIFEST.MF").Open())
-                    manifest.Write(Encoding.UTF8.GetBytes($"Manifest-Version: 1.0\r\nImplementation-Version: {version}\r\n\r\n"));
-                foreach (var name in classes)
-                {
-                    using var entry = archive.CreateEntry("io/opentelemetry/api/" + name).Open();
-                    entry.Write(Encoding.UTF8.GetBytes(name));
-                }
-            }
-            return (path, Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))));
-        }
     }
 
     [Theory]
@@ -274,7 +299,7 @@ public sealed class BrandedImageTests
         if (fault == "renamed") login.Name = "harbor";
         if (fault == "repository")
         {
-            var other = AppSurfaceKeycloakImageReference.Parse("registry.example/other:26.8.2@" + Orchard.Manifest);
+            var other = AppSurfaceKeycloakImageReference.Parse("registry.example/other:26.8.4@" + Orchard.Manifest);
             login.BaseImage = other;
             options.SupervisedExecution.KeycloakImage = other.Value;
         }

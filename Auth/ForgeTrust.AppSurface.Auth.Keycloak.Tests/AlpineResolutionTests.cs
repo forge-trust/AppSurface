@@ -12,6 +12,27 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 /// </summary>
 public sealed partial class AlpineResolutionTests
 {
+    /// <summary>Only the reviewed Alpine version may enter capture, even if all stale profile names agree.</summary>
+    [Theory]
+    [InlineData("amd64")]
+    [InlineData("arm64")]
+    public void AlpineRecipeRejectsRetiredAndUnreviewedVersions(string architecture)
+    {
+        using var fixture = new Candidate(architecture);
+        var canonical = KeycloakCanonicalJson.Write(fixture.Seed);
+        var current = KeycloakCanonicalJson.ReadRecipe(canonical);
+        Assert.Equal("26.8.4", current.KeycloakVersion);
+        Assert.Equal("keycloak-26.8.4", Assert.Single(current.SourceProfiles));
+
+        var text = Encoding.UTF8.GetString(canonical);
+        foreach (var version in new[] { "26.8.2", "26.8.5" })
+        {
+            var changed = Encoding.UTF8.GetBytes(text.Replace("26.8.4", version, StringComparison.Ordinal));
+            var error = Assert.Throws<KeycloakSecurityException>(() => KeycloakCanonicalJson.ReadRecipe(changed));
+            Assert.Equal(KeycloakFailureCode.Invalid, error.Code);
+        }
+    }
+
     /// <summary>All BusyBox siblings must roll without new owner approval. The old capture must survive removal of its sources.</summary>
     [Theory]
     [InlineData("amd64")]
@@ -49,6 +70,10 @@ public sealed partial class AlpineResolutionTests
         using var final = FinalImage(original, architecture, "", fixture.RuntimeLayers);
         var evidence = await KeycloakSecurity.InspectCoreAsync(plan, final.InspectionImage, default, Command(final));
         Assert.Equal(plan.Digest, evidence.PlanDigest);
+        // The supervised profile relies on unchanged upstream files retaining their source identity.
+        var launcher = Assert.Single(evidence.Checks, check => check.Id == "file:opt/keycloak/bin/kc.sh");
+        Assert.Equal("source", launcher.OperationId);
+        Assert.Equal(launcher.Expected, launcher.Observed);
         Assert.Equal(6, evidence.Checks.Count(x => x.Id.StartsWith("payload:", StringComparison.Ordinal)));
         Assert.Contains(evidence.Checks, x => x.Id == "runtime:installed-inventory");
     }
@@ -575,7 +600,7 @@ public sealed partial class AlpineResolutionTests
         return Task.FromResult(args[0] switch
         {
             "version" => DockerInspectionTests.Observation("29.7.2"),
-            "start" => DockerInspectionTests.Observation("Keycloak 26.8.2"),
+            "start" => DockerInspectionTests.Observation("Keycloak 26.8.4"),
             _ => DockerInspectionTests.Reply(args, fixture.InspectionImage, fixture.InspectionImage.ManifestDigest)
         });
     };
@@ -636,7 +661,7 @@ public sealed partial class AlpineResolutionTests
                 "zlib" => new(name, name, "1.4-r0", Sha256: Digest("apk-zlib")),
                 _ => new(name, "busybox", "1.37.0-r34", "LatestRevision")
             }).ToImmutableArray();
-            var profile = new RuntimeProfile("runtime", "1", RuntimeUpdatePolicy.Template, ["keycloak-26.8.2"])
+            var profile = new RuntimeProfile("runtime", "1", RuntimeUpdatePolicy.Template, ["keycloak-26.8.4"])
             {
                 RuntimeOciIdentities = [image],
                 RepositorySnapshots = [new("alpine", State.IndexUri, State.SnapshotDigest, key, "v3.24", ["main"], [arch])
@@ -654,7 +679,7 @@ public sealed partial class AlpineResolutionTests
                     .Select(id => new KeycloakMaterialReference(id, "", Digest(id), 1048576) { CapturedHostInput = true })).ToImmutableArray();
             Seed = Image.Recipe with
             {
-                KeycloakVersion = "26.8.2",
+                KeycloakVersion = "26.8.4",
                 Mode = KeycloakRecipeMode.Security,
                 SourceProfiles = profile.SupportedSourceProfiles,
                 Operations = [new KeycloakOperation.RuntimeProfileOperation(profile)],

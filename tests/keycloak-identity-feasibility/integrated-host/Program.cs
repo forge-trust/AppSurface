@@ -52,7 +52,7 @@ static void CheckImageComparison()
 {
     var manifest = "sha256:" + new string('a', 64);
     var config = "sha256:" + new string('b', 64);
-    var reference = "registry.example/harbor/keycloak:26.8.2@" + manifest;
+    var reference = IntegratedDriver.HarborImageReferencePrefix + manifest;
     var inspection = new string('c', 64);
     var image = new KeycloakInspectionImage(manifest, config, "linux/arm64", [manifest, config]);
     var repair = new { OriginalSha256 = "original", PristineSha256 = "pristine", DerivedSha256 = "derived" };
@@ -72,6 +72,8 @@ static void CheckImageComparison()
     Reject(JsonSerializer.SerializeToElement(observed with { image = image with { DiffIds = [config, manifest] } }), inspection, reference);
     Reject(JsonSerializer.SerializeToElement(observed with { policyDigest = "update" }), inspection, reference);
     Reject(JsonSerializer.SerializeToElement(observed with { repair = repair with { DerivedSha256 = "pristine" } }), inspection, reference);
+    var staleReference = "registry.example/harbor/keycloak:26.8.2@" + manifest;
+    Reject(registration, inspection, staleReference);
 
     void Reject(JsonElement changed, string hash, string label)
     {
