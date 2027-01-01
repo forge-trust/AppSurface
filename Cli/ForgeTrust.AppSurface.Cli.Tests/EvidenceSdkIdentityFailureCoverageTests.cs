@@ -86,9 +86,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
     [InlineData(true)]
     public async Task SdkPipeDrainHonorsDeadlineAndCancellationAfterTheRootExits(bool cancelCaller)
     {
-        var repository = template.Copy();
-        var (plan, solution) = await CreatePlanAsync(repository);
-        var fixture = new SdkProcessFixture(repository.Root, "root-exits-with-pipe-child");
+        var (repository, plan, solution, fixture) = await PrepareSdkProbeAsync("root-exits-with-pipe-child");
         using var cancellation = new CancellationTokenSource();
         using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         Process? child = null;
@@ -152,6 +150,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
             {
                 fixture.RestoreProcessState();
                 child?.Dispose();
+                // The child can outlive its root and still need the staged files after a join timeout.
                 if (settled)
                 {
                     CoverageLeaseProbeStager.DeleteAfterExit(fixture.ExecutablePath);
@@ -376,20 +375,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
     [Fact]
     public async Task CancellingSdkDiscoveryKillsAndJoinsTheActualQueryBeforeReturningCancellation()
     {
-        var repository = template.Copy();
-        EvidencePlan plan;
-        string solution;
-        SdkProcessFixture fixture;
-        try
-        {
-            (plan, solution) = await CreatePlanAsync(repository);
-            fixture = new SdkProcessFixture(repository.Root, "cancel");
-        }
-        catch
-        {
-            repository.Dispose();
-            throw;
-        }
+        var (repository, plan, solution, fixture) = await PrepareSdkProbeAsync("cancel");
         using var cancellation = new CancellationTokenSource();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         Process? query = null;
@@ -443,6 +429,24 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests(EvidenceRepositoryTe
                     repository.Dispose();
                 }
             }
+        }
+    }
+
+    /// <summary>Clean up setup failures before launch. After launch the caller must confirm process exit
+    /// before deleting the staged executable and its checkout.</summary>
+    private async Task<(EvidenceTestRepository Repository, EvidencePlan Plan, string Solution, SdkProcessFixture Fixture)>
+        PrepareSdkProbeAsync(string mode)
+    {
+        var repository = template.Copy();
+        try
+        {
+            var (plan, solution) = await CreatePlanAsync(repository);
+            return (repository, plan, solution, new SdkProcessFixture(repository.Root, mode));
+        }
+        catch
+        {
+            repository.Dispose();
+            throw;
         }
     }
 

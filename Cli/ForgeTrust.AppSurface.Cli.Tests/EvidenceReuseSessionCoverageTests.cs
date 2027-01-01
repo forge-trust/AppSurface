@@ -925,6 +925,7 @@ public sealed class EvidenceReuseSessionCoverageTests(EvidenceReuseSessionCovera
                     catch (TimeoutException) { }
                 }
             }
+            // A timed-out join can leave the callback using this checkout after the test returns.
             if (preparationSettled && producer.CallbackSettled && callbackJoined && sessionCleanupSettled)
                 repository.Dispose();
         }
