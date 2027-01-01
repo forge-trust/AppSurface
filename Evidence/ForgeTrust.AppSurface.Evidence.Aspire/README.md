@@ -105,6 +105,11 @@ The canonical [EvidenceHost guide](https://github.com/forge-trust/AppSurface/blo
 
 Release profiles always require an explicit verifier. For a targeted profile, set `EvidenceHostOptions.RequireTrustedEnvelope` to `true` to require one. It defaults to `false`. In v1, `Accepted` controls whether execution can proceed. An accepted envelope records `ValidatedNotAttested` even when the verifier returns `Attested: true`.
 
+The [trusted EvidenceHost example](https://github.com/forge-trust/AppSurface/blob/main/examples/evidencehost-trusted/README.md) registers a verifier and a
+digest producer from protected code. It resolves the expected plan independently, then uses
+`PrepareAsync` to check it against the candidate and the current CI attempt before opening the release input.
+The workflow owns the provenance of those inputs and the isolation of the job.
+
 | Required envelope | Direct host `RunAsync` | `EvidenceHostBootstrap.PrepareAsync` |
 | --- | --- | --- |
 | No verifier registered | Returns a manifest with envelope status `Unavailable` | Throws `EvidenceHostException` with code `ASEVD302` |
