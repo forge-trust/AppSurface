@@ -18,7 +18,7 @@ dotnet new appsurface-durable-worker -n FirstDurableWorker
 dotnet test FirstDurableWorker --filter FullyQualifiedName~FirstDurableWork --logger "console;verbosity=detailed"
 ```
 
-The first command installs the native .NET template. The second creates this solution. The third runs the real PostgreSQL-backed proof. It requires the .NET 10 SDK and a running Docker daemon with Linux-container support. The test itself owns a disposable PostgreSQL 16.5 container, schema, role manifest, runtime epoch, SDK exporter, and cleanup; no manual database provisioning or host-installed `psql` is required for these commands. If Docker is unavailable, the test fails without emitting a successful checkpoint. Start Docker and rerun the third command.
+The first command installs the native .NET template. The second creates this solution. The third runs the real PostgreSQL-backed proof. It requires the .NET 10 SDK and a running Docker daemon with Linux-container support. The test itself owns a disposable PostgreSQL 16.16 container, schema, role manifest, runtime epoch, SDK exporter, and cleanup; no manual database provisioning or host-installed `psql` is required for these commands. If Docker is unavailable, the test fails without emitting a successful checkpoint. Start Docker and rerun the third command.
 
 Expected checkpoint lines are shown below. They are assertions required by the proof, not a transcript of a run already performed:
 

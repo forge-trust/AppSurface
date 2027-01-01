@@ -121,7 +121,7 @@ The host owns finite, nonzero PostgreSQL `lock_timeout`, `statement_timeout`, an
 
 ## Local prerequisites and supported proof commands
 
-Run from the repository root. The equipped/ready path requires the .NET 10 SDK, Docker installed and running, and the checkout. The strict PostgreSQL rail uses the repository's pinned PostgreSQL `16.5` Testcontainers image; it can pull that image on first use. An explicitly configured `APPSURFACE_POSTGRES_TEST_CONNECTION` may select an external PostgreSQL 16.0+ server for the ordinary rail, but do not use that override to label Docker readiness evidence. The packed consumer rail uses a fresh coordinated package version and runs the public-only consumer against the strict pinned PostgreSQL path. It accepts no positional test-case selector.
+Run from the repository root. The equipped/ready path requires the .NET 10 SDK, Docker installed and running, and the checkout. The strict PostgreSQL rail uses the repository's pinned PostgreSQL `16.16` Testcontainers image; it can pull that image on first use. An explicitly configured `APPSURFACE_POSTGRES_TEST_CONNECTION` may select an external PostgreSQL 16.0+ server for the ordinary rail, but do not use that override to label Docker readiness evidence. The packed consumer rail uses a fresh coordinated package version and runs the public-only consumer against the strict pinned PostgreSQL path. It accepts no positional test-case selector.
 
 For the public handoff consumer's first run, use the same supported packed command in either cache state. The ready path confirms the pinned image is already present; the cold path leaves it absent so Testcontainers downloads it during the command. Both paths still include isolated NuGet restore and package build work:
 
@@ -129,7 +129,7 @@ For the public handoff consumer's first run, use the same supported packed comma
 # Ready/equipped: .NET 10 and Docker are ready; the exact PostgreSQL image is cached.
 dotnet --version
 docker info
-docker image inspect 'postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877' >/dev/null
+docker image inspect 'postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084' >/dev/null
 CI=true APP_SURFACE_PACKAGE_VERSION=0.2.0-issue869.4 ./Durable/verify-packed-consumers.sh
 ```
 

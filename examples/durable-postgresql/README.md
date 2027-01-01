@@ -31,7 +31,7 @@ bash examples/durable-postgresql/run-local-proof.sh
 ```
 
 The script checks .NET 10 and Docker, asks Docker to atomically allocate a free loopback port, starts the pinned
-PostgreSQL 16.5 image with local container-only trust authentication, creates the migration owner, retention operator,
+PostgreSQL 16.16 image with local container-only trust authentication, creates the migration owner, retention operator,
 and two restricted dispatcher/runtime pairs, builds with one MSBuild node and shared compilation disabled, explicitly
 runs schema 12 migrations, reconciles the forwarding pair, performs its single-pair structural preflight, enrolls the
 complete two-pair manifest, verifies an identical rerun and omitted-pair refusal, and
@@ -59,7 +59,7 @@ The canonical [`configure-postgresql-roles.sql`](https://github.com/forge-trust/
 
 :::tabs "Which environment are you preparing?"
 :::tab "Local proof"
-Continue with the disposable PostgreSQL 16.5 transcript below. It creates restricted loopback-only roles and proves one bounded worker pass without application-startup DDL.
+Continue with the disposable PostgreSQL 16.16 transcript below. It creates restricted loopback-only roles and proves one bounded worker pass without application-startup DDL.
 :::
 :::tab "Production"
 Use the reviewed migration-owner workflow, deployment secrets, role recipe, preflight, and forward-only recovery guidance. The local transcript is not a production runbook.
@@ -215,7 +215,7 @@ In Terminal 1, run a disposable database:
 docker run --rm --name appsurface-durable-postgres \
   -e POSTGRES_HOST_AUTH_METHOD=trust \
   -e POSTGRES_DB=appsurface_durable_example \
-  -p "127.0.0.1:${APPSURFACE_DURABLE_LOCAL_PORT}:5432" postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877
+  -p "127.0.0.1:${APPSURFACE_DURABLE_LOCAL_PORT}:5432" postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
 ```
 
 In Terminal 2, wait at most 30 seconds for the final server before any migration operation. The image entrypoint

@@ -118,7 +118,7 @@ public sealed class ReferenceWorkloadEvidenceTests
     public void PostgreSqlImage_IsPinnedToAnImmutableMultiPlatformDigest()
     {
         Assert.Matches(
-            "^postgres:16\\.5@sha256:[0-9a-f]{64}$",
+            "^postgres:16\\.16@sha256:[0-9a-f]{64}$",
             PostgreSqlTestContainerImage.Reference);
     }
 }
