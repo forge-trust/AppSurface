@@ -670,8 +670,30 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains("--event-file $env:GITHUB_EVENT_PATH", command);
         Assert.Contains("--event-name $env:GITHUB_EVENT_NAME", command);
         Assert.Contains("--workflow-sha $env:GITHUB_SHA", command);
+    }
+
+    [Fact]
+    public void NativeLaneSummaryReportsTheTestedHeadAndPullRequestComparison()
+    {
+        var steps = NativeJob["steps"].AsSequence();
+        var collect = FindStep(steps, "Collect event-bound changed paths");
+        Assert.Equal("diff", collect["id"].AsScalar());
+        var command = collect["run"].AsScalar();
         Assert.Contains("source-state.json", command);
-        Assert.Contains("$sourceState.headCommit", command);
+        Assert.Contains("source_commit=$($sourceState.headCommit)", command);
+        Assert.Contains("if ($env:GITHUB_EVENT_NAME -eq 'pull_request')", command);
+        Assert.Contains("pr_target=$($sourceState.comparisonCommit)", command);
+        Assert.Contains("merge_base=$($sourceState.baseCommit)", command);
+
+        var summary = FindStep(steps, "Write lane summary");
+        var environment = summary["env"].AsMapping();
+        Assert.Equal("${{ steps.diff.outputs.pr_target }}", environment["PR_TARGET"].AsScalar());
+        Assert.Equal("${{ steps.diff.outputs.merge_base }}", environment["MERGE_BASE"].AsScalar());
+        var script = summary["run"].AsScalar();
+        Assert.Contains("Source commit: ${{ steps.diff.outputs.source_commit || 'unavailable' }}", script);
+        Assert.Contains("if ($env:PR_TARGET)", script);
+        Assert.Contains("PR target: $env:PR_TARGET", script);
+        Assert.Contains("Merge base: $env:MERGE_BASE", script);
     }
 
     [Fact]
@@ -1660,6 +1682,31 @@ public sealed partial class RepositoryEvidenceWorkflowContractTests
         Assert.Contains(packedRoot + "packed-progress.jsonl", packedPaths);
         Assert.Contains(packedRoot + "proof.json", packedPaths);
         Assert.Contains(packedRoot + "*.log", packedPaths);
+    }
+
+    [Fact]
+    public void NativeSummaryUsesOnlyTheFinalVerifierReportAndPreservesItsExitCode()
+    {
+        var steps = NativeJob["steps"].AsSequence();
+        var verify = FindStep(steps, "Verify retained evidence manifest");
+        Assert.Equal("verify", verify["id"].AsScalar());
+        Assert.Contains("--github-output $env:GITHUB_OUTPUT", verify["run"].AsScalar());
+        Assert.Contains("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", verify["run"].AsScalar());
+        Assert.DoesNotContain("steps.run.outcome", verify["if"].AsScalar());
+
+        var summary = FindStep(steps, "Write lane summary");
+        Assert.Equal("${{ always() }}", summary["if"].AsScalar());
+        var environment = summary["env"].AsMapping();
+        Assert.Equal("${{ steps.run.outcome == 'success' && steps.verify.outcome == 'success' && steps.verify.outputs.verified_report || '' }}",
+            environment["VERIFIED_REPORT"].AsScalar());
+        Assert.Equal("${{ steps.verify.outcome == 'failure' && steps.verify.outputs.rejected_report || '' }}",
+            environment["REJECTED_REPORT"].AsScalar());
+        var command = summary["run"].AsScalar();
+        Assert.Contains("$lines.Add($env:VERIFIED_REPORT)", command);
+        Assert.Contains("$lines.Add($env:REJECTED_REPORT)", command);
+        Assert.Contains("Native evidence report unavailable", command);
+        Assert.Contains("Coverage and package checks report separately", command);
+        Assert.DoesNotContain("Get-Content", command);
     }
 
     [Fact]

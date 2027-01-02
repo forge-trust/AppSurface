@@ -127,6 +127,8 @@ public sealed class EvidenceValidationCommandTests : IDisposable
         RepositoryEvidenceRequest[] requests =
         [
             run with { Scope = "typo" },
+            run with { GitHubOutput = missing },
+            run with { Operation = RepositoryEvidenceOperation.Verify, GitHubOutput = " " },
             run with { FullCoverage = true },
             run with { Output = _root },
             run with { Dotnet = "dotnet" },

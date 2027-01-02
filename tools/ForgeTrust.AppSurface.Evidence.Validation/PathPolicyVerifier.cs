@@ -258,7 +258,7 @@ internal static partial class PathPolicyVerifier
         {
             range = target is not null
                 ? await git.CollectCommittedPathPolicyAsync(repository, target, cancellationToken)
-                : await git.CollectPullRequestPathPolicyAsync(repository, Path.GetFullPath(eventFile!), cancellationToken);
+                : await git.CollectPullRequestRangeAsync(repository, Path.GetFullPath(eventFile!), cancellationToken);
         }
         catch (InvalidOperationException exception)
         {

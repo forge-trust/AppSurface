@@ -98,6 +98,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["verify --plan"] = AnyNonblank,
         ["verify --manifest"] = AnyNonblank,
         ["verify --artifact-root"] = AnyNonblank,
+        ["verify --github-output"] = AnyNonblank,
         ["local --repository"] = "{root}",
         ["local --base"] = "main\nHEAD",
         ["local --policy"] = AnyNonblank,

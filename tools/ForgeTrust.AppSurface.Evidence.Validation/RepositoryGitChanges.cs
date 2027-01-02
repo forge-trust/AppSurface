@@ -14,8 +14,9 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <summary>A pinned repository snapshot and its canonical changed-path inventory.</summary>
 internal sealed record RepositoryChangeSet(string HeadCommit, string BaseCommit, IReadOnlyList<NormalizedDiffPath> Paths, string SourceDigest)
 {
-    /// <summary>Gets the resolved local comparison revision before taking its merge base with HEAD.</summary>
-    internal string ComparisonCommit { get; init; } = BaseCommit;
+    /// <summary>Gets the PR target or resolved local comparison revision before merge-base selection.
+    /// For direct comparisons and whole-tree inventories this equals <see cref="BaseCommit"/>.</summary>
+    public string ComparisonCommit { get; init; } = BaseCommit;
 }
 
 /// <summary>A pinned regular-file blob identity and its Git executable mode.</summary>
@@ -185,25 +186,19 @@ internal sealed class RepositoryGitChanges
     /// <param name="workflowSha">GitHub workflow commit used when the event omits a usable commit.</param>
     /// <param name="ct">Cancels payload reads and Git operations.</param>
     /// <returns>The verified range, normalized files, and inventory digest.</returns>
-    /// <exception cref="InvalidOperationException">Git cannot verify the range, or the event's head differs from the checkout.</exception>
+    /// <exception cref="InvalidOperationException">Git cannot verify a unique range, the event head differs from the checkout, or no paths changed.</exception>
     internal async Task<RepositoryChangeSet> CollectEventAsync(string repository, string eventFile, string eventName,
         string? workflowSha, CancellationToken ct)
     {
         var root = Path.GetFullPath(repository);
+        if (eventName == "pull_request")
+            return RequireChanges(await CollectPullRequestRangeAsync(root, eventFile, ct));
+
         using var doc = ValidationProof.ReadJsonFile(eventFile, MaximumOutputBytes, ct);
         var data = doc.RootElement;
         string head, @base;
         IReadOnlyList<NormalizedDiffPath> paths;
-        if (eventName == "pull_request")
-        {
-            var pr = data.GetProperty("pull_request");
-            var targetBase = Commit(pr.GetProperty("base").GetProperty("sha").GetString());
-            head = Commit(pr.GetProperty("head").GetProperty("sha").GetString());
-            await GitText(root, ct, "cat-file", "-e", targetBase + "^{commit}");
-            @base = await GitText(root, ct, "merge-base", targetBase, head);
-            paths = await Diff(root, @base, head, ct);
-        }
-        else if (eventName == "push")
+        if (eventName == "push")
         {
             @base = Commit(data.GetProperty("before").GetString());
             head = Commit(data.TryGetProperty("after", out var after) ? after.GetString() : workflowSha);
@@ -226,8 +221,11 @@ internal sealed class RepositoryGitChanges
         var actualHead = await GitText(root, ct, "rev-parse", "--verify", "HEAD^{commit}");
         if (!string.Equals(actualHead, head, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Checked-out HEAD does not match the workflow event head.");
         var canonical = Canonicalize(paths);
-        if (canonical.Count == 0) throw new InvalidOperationException("Workflow event produced an empty changed-path inventory.");
-        return new(head, @base, canonical, DigestInventory(head, @base, canonical));
+        return RequireChanges(new(head, @base, canonical, DigestInventory(head, @base, canonical)));
+
+        static RepositoryChangeSet RequireChanges(RepositoryChangeSet changes) => changes.Paths.Count > 0
+            ? changes
+            : throw new InvalidOperationException("Workflow event produced an empty changed-path inventory.");
     }
 
     /// <summary>Collects the same committed comparison used by PR path policy against a local target ref.</summary>
@@ -237,16 +235,16 @@ internal sealed class RepositoryGitChanges
         var root = Path.GetFullPath(repository);
         var head = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"));
         var target = Commit(await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", targetRevision + "^{commit}"));
-        return await CollectCommittedPathPolicyRangeAsync(root, target, head, ct);
+        return await CollectCommittedRangeAsync(root, target, head, ct);
     }
 
-    /// <summary>Collects a pull-request path-policy range from its event payload and verifies the checked-out head.</summary>
+    /// <summary>Collects the PR range shared by evidence planning and path policy. Only path policy permits an empty diff.</summary>
     /// <param name="repository">Git checkout with the history needed by the pull request.</param>
     /// <param name="eventFile">GitHub pull-request event payload file.</param>
     /// <param name="ct">Cancels payload reads and Git operations.</param>
     /// <returns>The verified committed range, normalized files, and inventory digest.</returns>
     /// <exception cref="InvalidOperationException">Git cannot verify a unique merge base or the event head differs from the checkout.</exception>
-    internal async Task<RepositoryChangeSet> CollectPullRequestPathPolicyAsync(string repository, string eventFile,
+    internal async Task<RepositoryChangeSet> CollectPullRequestRangeAsync(string repository, string eventFile,
         CancellationToken ct)
     {
         var root = Path.GetFullPath(repository);
@@ -254,7 +252,7 @@ internal sealed class RepositoryGitChanges
         var pullRequest = doc.RootElement.GetProperty("pull_request");
         var target = Commit(pullRequest.GetProperty("base").GetProperty("sha").GetString());
         var head = Commit(pullRequest.GetProperty("head").GetProperty("sha").GetString());
-        var range = await CollectCommittedPathPolicyRangeAsync(root, target, head, ct);
+        var range = await CollectCommittedRangeAsync(root, target, head, ct);
 
         var actualHead = await GitText(root, ct, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}");
         if (!actualHead.Equals(head, StringComparison.OrdinalIgnoreCase))
@@ -262,20 +260,20 @@ internal sealed class RepositoryGitChanges
         return range;
     }
 
-    private static async Task<RepositoryChangeSet> CollectCommittedPathPolicyRangeAsync(string repository,
+    private static async Task<RepositoryChangeSet> CollectCommittedRangeAsync(string repository,
         string target, string head, CancellationToken ct)
     {
         // merge-base resolves both inputs as commits and returns the actual base object. Both callers
         // bind head to the checkout's verified commit. Keep the event check after the diff to catch drift.
         var @base = await UniqueMergeBaseAsync(repository, target, head, ct);
         var paths = await ReadNameStatusAsync(repository, ct, [@base, head], "--no-replace-objects");
-        return new(head, @base, paths, DigestInventory(head, @base, paths));
+        return new(head, @base, paths, DigestInventory(head, @base, paths)) { ComparisonCommit = target };
     }
 
     private static async Task<string> UniqueMergeBaseAsync(string repository, string target, string head, CancellationToken ct)
     {
         var result = await GitText(repository, ct, "--no-replace-objects", "merge-base", "--all", target, head);
-        if (result.Contains('\n')) throw new InvalidOperationException("Path policy requires exactly one merge base. Rebase the comparison or choose an unambiguous target ref.");
+        if (result.Contains('\n')) throw new InvalidOperationException("The comparison requires exactly one merge base. Rebase the comparison or choose an unambiguous target ref.");
         return Commit(result);
     }
 

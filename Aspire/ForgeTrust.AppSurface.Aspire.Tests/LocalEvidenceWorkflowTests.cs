@@ -318,27 +318,63 @@ public sealed class LocalEvidenceWorkflowTests(
     }
 
     [Fact]
-    public async Task CiCollectionEntryPoint_WritesInputsForTheSamePolicyPlanner()
+    public async Task CiCollectionEntryPoint_PushComparesAgainstTheBeforeCommit()
+    {
+        var (fixture, head) = await CreateDocsChangeAsync();
+        var eventFile = await RepositoryEventFixture.WriteAsync(_root, new { before = fixture.Head, after = head });
+
+        var (comparison, output) = await CollectAndPlanDocsAsync(fixture, head, "push", eventFile);
+
+        Assert.Equal(fixture.Head, comparison);
+        Assert.DoesNotContain("PR target", output);
+    }
+
+    [Fact]
+    public async Task CiCollectionEntryPoint_PullRequestReportsTheTargetSeparatelyFromTheMergeBase()
+    {
+        var (fixture, head) = await CreateDocsChangeAsync();
+        await GitAsync(fixture.Root, "checkout", "--detach", fixture.Head);
+        await GitAsync(fixture.Root, "commit", "--allow-empty", "-qm", "advance target");
+        var target = (await GitAsync(fixture.Root, "rev-parse", "HEAD")).Trim();
+        await GitAsync(fixture.Root, "checkout", "--detach", head);
+        var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, target, head);
+
+        var (comparison, output) = await CollectAndPlanDocsAsync(fixture, head, "pull_request", eventFile);
+
+        Assert.Equal(target, comparison);
+        Assert.Contains($"PR target {target}, merge base {fixture.Head}.", output);
+    }
+
+    private async Task<(Fixture Fixture, string Head)> CreateDocsChangeAsync()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "docs/guide.md", "committed docs");
         await GitAsync(fixture.Root, "add", ".");
         await GitAsync(fixture.Root, "commit", "-qm", "docs change");
         var head = (await GitAsync(fixture.Root, "rev-parse", "HEAD")).Trim();
-        var eventFile = Path.Join(_root, "event.json");
-        await File.WriteAllTextAsync(eventFile, JsonSerializer.Serialize(new { before = fixture.Head, after = head }));
-        var collection = Path.Join(_root, "collected");
+        return (fixture, head);
+    }
+
+    private async Task<(string? Comparison, string Output)> CollectAndPlanDocsAsync(
+        Fixture fixture, string head, string eventName, string eventFile)
+    {
+        var collection = TestPathUtils.PathUnder(_root, "collected");
+        using var console = new FakeInMemoryConsole();
         Assert.Equal(0, await Program.RunAsync(["collect", "--repository", fixture.Root,
-            "--event-file", eventFile, "--event-name", "push", "--workflow-sha", head, "--output", collection]));
-        var paths = EvidenceCanonicalJson.Deserialize<NormalizedDiffPath[]>(await File.ReadAllBytesAsync(Path.Join(collection, "changed-paths.json")));
+            "--event-file", eventFile, "--event-name", eventName, "--workflow-sha", head, "--output", collection], console: console));
+        var changedPaths = TestPathUtils.PathUnder(collection, "changed-paths.json");
+        var paths = EvidenceCanonicalJson.Deserialize<NormalizedDiffPath[]>(await File.ReadAllBytesAsync(changedPaths));
         Assert.Equal("docs/guide.md", Assert.Single(paths).Path);
-        using var state = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Join(collection, "source-state.json")));
+        using var state = JsonDocument.Parse(await File.ReadAllTextAsync(TestPathUtils.PathUnder(collection, "source-state.json")));
         Assert.Equal(head, state.RootElement.GetProperty("headCommit").GetString());
-        var planned = Path.Join(_root, "ci-plan");
+        Assert.Equal(fixture.Head, state.RootElement.GetProperty("baseCommit").GetString());
+
+        var planned = TestPathUtils.PathUnder(_root, "ci-plan");
         Assert.Equal(0, await Program.RunAsync(["plan", "--policy", TestPathUtils.PathUnder(fixture.Root, PolicyPath),
-            "--changed-paths", Path.Join(collection, "changed-paths.json"), "--output", planned]));
-        var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(Path.Join(planned, "evidence-plan.json")));
+            "--changed-paths", changedPaths, "--output", planned]));
+        var plan = EvidenceCanonicalJson.Deserialize<EvidencePlan>(await File.ReadAllBytesAsync(TestPathUtils.PathUnder(planned, "evidence-plan.json")));
         Assert.Equal("no-evidence", plan.Profile.Id);
+        return (state.RootElement.GetProperty("comparisonCommit").GetString(), console.ReadOutputString());
     }
 
     [Fact]

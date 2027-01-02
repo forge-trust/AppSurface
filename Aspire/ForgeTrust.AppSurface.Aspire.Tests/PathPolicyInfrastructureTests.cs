@@ -655,22 +655,17 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         Write("src/Paths.cs", "internal static class Paths { static string Value => \"committed\"; }\n");
         var head = await CommitAllAsync("committed change");
         await GitAsync("replace", head, baseline);
-        var eventFile = await WriteEventAsync("pull-request.json", new
-        {
-            pull_request = new
-            {
-                @base = new { sha = baseline },
-                head = new { sha = head },
-            },
-        });
+        var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, baseline, head);
 
         var local = await _changes.CollectCommittedPathPolicyAsync(_root, baseline, CancellationToken.None);
-        var pullRequest = await _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None);
+        var pullRequest = await _changes.CollectPullRequestRangeAsync(_root, eventFile, CancellationToken.None);
+        var evidence = await _changes.CollectEventAsync(_root, eventFile, "pull_request", head, CancellationToken.None);
         var source = await RepositoryGitChanges.ReadPathPolicyBlobAsync(_root, head, "src/Paths.cs", CancellationToken.None);
 
         Assert.Equal(baseline, local.BaseCommit);
         Assert.Equal(head, local.HeadCommit);
         Assert.Equal(local.SourceDigest, pullRequest.SourceDigest);
+        Assert.Equal(pullRequest.SourceDigest, evidence.SourceDigest);
         Assert.Equal("src/Paths.cs", Assert.Single(local.Paths).Path);
         Assert.Contains("\"committed\"", source, StringComparison.Ordinal);
     }
@@ -1049,7 +1044,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public async Task CollectCommittedPathPolicyAsync_RejectsCrissCrossMergeBases()
+    public async Task PathPolicyAndEvidencePlanningRejectCrissCrossMergeBases()
     {
         await InitializeRepositoryAsync();
         Write("tracked.txt", "original source\n");
@@ -1065,24 +1060,22 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             _changes.CollectCommittedPathPolicyAsync(_root, target, CancellationToken.None));
 
         Assert.Contains("requires exactly one merge base", failure.Message, StringComparison.Ordinal);
+
+        var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, target, head);
+        var planning = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _changes.CollectEventAsync(_root, eventFile, "pull_request", head, CancellationToken.None));
+        Assert.Equal(failure.Message, planning.Message);
     }
 
     [Fact]
-    public async Task CollectPullRequestPathPolicyAsync_AllowsAnEmptyRangeWhileGeneralCollectorRejectsIt()
+    public async Task CollectPullRequestRangeAsync_AllowsAnEmptyRangeWhileGeneralCollectorRejectsIt()
     {
         await InitializeRepositoryAsync();
         Write("tracked.txt", "committed source\n");
         var head = await CommitAllAsync("baseline");
-        var eventFile = await WriteEventAsync("pull-request.json", new
-        {
-            pull_request = new
-            {
-                @base = new { sha = head },
-                head = new { sha = head },
-            },
-        });
+        var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, head, head);
 
-        var changes = await _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None);
+        var changes = await _changes.CollectPullRequestRangeAsync(_root, eventFile, CancellationToken.None);
         var generalFailure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             _changes.CollectEventAsync(_root, eventFile, "pull_request", head, CancellationToken.None));
 
@@ -1093,7 +1086,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
     }
 
     [Fact]
-    public async Task CollectPullRequestPathPolicyAsync_RejectsMissingAndNonCommitTargets()
+    public async Task CollectPullRequestRangeAsync_RejectsMissingAndNonCommitTargets()
     {
         await InitializeRepositoryAsync();
         Write("tracked.txt", "baseline\n");
@@ -1101,35 +1094,25 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var tree = await GitAsync("rev-parse", "HEAD^{tree}");
         foreach (var target in new[] { tree, new string('0', head.Length) })
         {
-            var eventFile = await WriteEventAsync("pull-request.json", new
-            {
-                pull_request = new { @base = new { sha = target }, head = new { sha = head } },
-            });
+            var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, target, head);
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None));
+                _changes.CollectPullRequestRangeAsync(_root, eventFile, CancellationToken.None));
             Assert.Contains("Git command failed", failure.Message, StringComparison.Ordinal);
         }
     }
 
     [Fact]
-    public async Task CollectPullRequestPathPolicyAsync_RequiresTheEventHeadToMatchTheCheckout()
+    public async Task CollectPullRequestRangeAsync_RequiresTheEventHeadToMatchTheCheckout()
     {
         await InitializeRepositoryAsync();
         Write("tracked.txt", "base source\n");
         var eventHead = await CommitAllAsync("event head");
         Write("tracked.txt", "checked-out source\n");
         await CommitAllAsync("checked-out head");
-        var eventFile = await WriteEventAsync("pull-request.json", new
-        {
-            pull_request = new
-            {
-                @base = new { sha = eventHead },
-                head = new { sha = eventHead },
-            },
-        });
+        var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, eventHead, eventHead);
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _changes.CollectPullRequestPathPolicyAsync(_root, eventFile, CancellationToken.None));
+            _changes.CollectPullRequestRangeAsync(_root, eventFile, CancellationToken.None));
 
         Assert.Equal("Checked-out HEAD does not match the workflow event head.", failure.Message);
     }
@@ -1146,14 +1129,7 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var baseCommit = await CommitAllAsync("base source");
         Write(PathPolicyExceptions.RepositoryPath, Document(Entry(ValidFields(sourceKey, "src/Missing.cs"))));
         var head = await CommitAllAsync("allowlist declares a missing source");
-        var eventFile = await WriteEventAsync("pull-request.json", new
-        {
-            pull_request = new
-            {
-                @base = new { sha = baseCommit },
-                head = new { sha = head },
-            },
-        });
+        var eventFile = await RepositoryEventFixture.WritePullRequestAsync(_root, baseCommit, head);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => PathPolicyVerifier.RunAsync(
             new PathPolicyRequest(_root, EventFile: eventFile, EventName: "pull_request", Dotnet: Environment.ProcessPath!), CancellationToken.None));
@@ -1215,20 +1191,20 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
             _changes.CollectEventAsync(_root, missingEvent, "push", head, CancellationToken.None));
         Assert.Contains("Candidate JSON is missing", missingFile.Message, StringComparison.Ordinal);
 
-        var emptyEvent = await WriteEventAsync("empty-event.json", new { });
+        var emptyEvent = await RepositoryEventFixture.WriteAsync(_root, new { }, "empty-event.json");
         await Assert.ThrowsAsync<KeyNotFoundException>(() =>
             _changes.CollectEventAsync(_root, emptyEvent, "push", head, CancellationToken.None));
         await Assert.ThrowsAsync<KeyNotFoundException>(() =>
             _changes.CollectEventAsync(_root, emptyEvent, "workflow_dispatch", null, CancellationToken.None));
 
-        var missingPullRequestHead = await WriteEventAsync("missing-head.json", new
+        var missingPullRequestHead = await RepositoryEventFixture.WriteAsync(_root, new
         {
             pull_request = new
             {
                 @base = new { sha = head },
                 head = new { },
             },
-        });
+        }, "missing-head.json");
         await Assert.ThrowsAsync<KeyNotFoundException>(() =>
             _changes.CollectEventAsync(_root, missingPullRequestHead, "pull_request", head, CancellationToken.None));
     }
@@ -1298,13 +1274,6 @@ public sealed class PathPolicyInfrastructureTests : IDisposable
         var path = TestPathUtils.PathUnder(_root, relativePath.Split('/'));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllBytes(path, content);
-    }
-
-    private async Task<string> WriteEventAsync(string fileName, object payload)
-    {
-        var path = TestPathUtils.PathUnder(_root, fileName);
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(payload));
-        return path;
     }
 
     private async Task<string> GitAsync(params string[] arguments)

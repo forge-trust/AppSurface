@@ -39,6 +39,48 @@ appsurface evidence run --path docs/README.md
 
 The manifest can claim `NoEvidenceRequired`. Do not use this as a broad `**/*.cs` escape hatch, and do not point `conservativeProfileId` at it: unknown changes must select real evidence.
 
+## Pull request evidence from an explicit diff
+
+Start with a reviewed [CLI policy](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#first-run)
+and a pinned [AppSurface CLI](../Cli/ForgeTrust.AppSurface.Cli/README.md). Run this Bash example in a
+trusted job with the solution restored, the exact PR head checked out and full Git history available.
+Pass `PR_TARGET` and `PR_HEAD` from the event's `pull_request.base.sha` and `pull_request.head.sha`.
+Set `POLICY` to the trusted copy of your checked-in policy and `SOLUTION` to your solution path.
+Use the runner's private `RUNNER_TEMP` directory for fresh outputs on each attempt.
+
+```bash
+set -euo pipefail
+[[ "$PR_TARGET" =~ ^[0-9a-f]{40}$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
+test "$(git --no-replace-objects rev-parse HEAD)" = "$PR_HEAD"
+base="$(git --no-replace-objects merge-base --all "$PR_TARGET" "$PR_HEAD")"
+[[ "$base" =~ ^[0-9a-f]{40}$ ]]
+work="$(mktemp -d "$RUNNER_TEMP/pr-evidence.XXXXXXXX")"
+git --no-replace-objects diff --no-ext-diff --no-textconv --find-renames \
+  "$base" "$PR_HEAD" -- > "$work/change.patch"
+selection=(--policy "$POLICY" --diff-file "$work/change.patch")
+appsurface evidence explain "${selection[@]}" --output "$work/expected"
+appsurface evidence run "${selection[@]}" --solution "$SOLUTION" --output "$work/run"
+appsurface evidence verify "$work/run/evidence-manifest.json" \
+  --plan "$work/expected/evidence-plan.json" --for-gate
+```
+
+Keep the expected plan independent of producer output. Retain the run directory with its manifest
+and artifacts, and record both event revisions, the merge base, run ID, attempt and artifact ID.
+The [verification command](../Evidence/ForgeTrust.AppSurface.Evidence.Cli/README.md#verifying-evidence)
+checks the bundle against the expected plan. Only accept a successful run **and** gate verification for
+the current comparison. A changed PR target can leave the plan unchanged.
+
+Use [observation-only execution](../Evidence/ForgeTrust.AppSurface.Evidence.Aspire/README.md#execution-envelopes-and-observations)
+for untrusted code. Keep credentials, privileged jobs and release authority outside that execution.
+The flag `--observation-only` limits the claim and provides no process isolation. For required
+[test profiles](#tests-only-evidence-for-tooling-paths), declare every required project and group,
+its minimum test count and the assertions each producer must close. A missing dependency, an
+omitted test group or unconfirmed cleanup leaves the requirement open. Browser and database
+obligations need a [consumer-owned host](#resource-backed-browser-e2e).
+
+AppSurface's [native CI report](../tools/ForgeTrust.AppSurface.Evidence.Validation/README.md#reading-the-native-verification-report)
+illustrates how to report a single lane. Its repository-specific validator and policy use AppSurface's own producers.
+
 ## Named full runs on protected main
 
 Use a named profile for scheduled or manually dispatched runs whose workload comes from policy, even when there are no changed paths. Configure the exact profile ID in the workflow checked in to protected `main`. Give the full profile the complete test workload and overall coverage thresholds.
