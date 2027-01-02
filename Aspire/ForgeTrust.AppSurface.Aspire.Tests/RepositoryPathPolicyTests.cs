@@ -605,10 +605,13 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_ReleaseSelfComparisonPairsExistingFindingsAndKeepsGeneratedDocumentsUnderTheOwner()
+    public async Task Operation_ReleaseSelfComparisonPairsExistingFindingsWithLinkedExceptionsAndGeneratedDocuments()
     {
         var files = SolutionFixtureFiles();
-        files["app/Existing.cs"] = PathPolicyRepository.LegacyProductionSource;
+        // Keep an unapproved legacy call in the same compilation as the linked, approved
+        // occurrence. Both must survive a self-comparison, but only one has an exception.
+        files["app/Existing.cs"] = PathPolicyRepository.LegacyProductionSource.Replace(
+            "Fixture.Production", "Fixture.Unapproved", StringComparison.Ordinal);
         files["app/Patterns.cs"] = """
             using System.Text.RegularExpressions;
             public static partial class Patterns
@@ -617,13 +620,29 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
                 public static partial Regex MatchAbc();
             }
             """;
+        // The shared solution and the supplemental owner see different line endings.
+        const string path = "src/ExistingPaths.cs";
+        var linked = PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n");
+        var call = Assert.Single(CSharpSyntaxTree.ParseText(linked).GetRoot().DescendantNodes()
+            .OfType<InvocationExpressionSyntax>());
+        files[".gitattributes"] = "src/ExistingPaths.cs text eol=crlf\n";
+        files[path] = linked.ReplaceLineEndings("\r\n");
+        files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + path]);
+        files["outside/Outside.csproj"] = files["app/App.csproj"];
+        files["outside/packages.lock.json"] = EmptyPackageLock;
+        files[PathPolicyExceptions.RepositoryPath] = PathPolicyRepository.Allowlist(
+            PathPolicyExceptions.Key("DynamicUnderBasePath", path, call));
         await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
+        var endings = await repository.GitAsync("ls-files", "--eol", "--", path);
+        Assert.Contains("i/lf", endings, StringComparison.Ordinal);
+        Assert.Contains("w/crlf", endings, StringComparison.Ordinal);
         await repository.RestoreSolutionLockedAsync();
 
         var result = await repository.RunBuildSolutionAsync("HEAD");
 
         AssertExitCode(result, 0);
-        Assert.Contains("head Release: scanning 2 compiler contexts, 2 distinct files", result.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("head Release: scanning 4 compiler contexts, 3 distinct files", result.StandardOutput,
+            StringComparison.Ordinal);
         Assert.Contains("comparison completed with 0 violations", result.StandardOutput, StringComparison.Ordinal);
         Assert.DoesNotContain("materializing base snapshot", result.StandardOutput, StringComparison.Ordinal);
 
@@ -686,35 +705,9 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Operation_BuildSolutionMatchesOneExceptionAcrossCheckoutAndCommittedLineEndings()
-    {
-        const string path = "src/ExistingPaths.cs";
-        var source = PathPolicyRepository.LegacyProductionSource.ReplaceLineEndings("\n");
-        var call = Assert.Single(CSharpSyntaxTree.ParseText(source).GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>());
-        var files = SolutionFixtureFiles();
-        files[".gitattributes"] = "*.cs text eol=crlf\n";
-        files[path] = source.ReplaceLineEndings("\r\n");
-        files["app/App.csproj"] = PathPolicyRepository.ClassLibraryProject(linkedSources: ["../" + path]);
-        files["outside/Outside.csproj"] = files["app/App.csproj"];
-        files["outside/packages.lock.json"] = EmptyPackageLock;
-        files[PathPolicyExceptions.RepositoryPath] = PathPolicyRepository.Allowlist(
-            PathPolicyExceptions.Key("DynamicUnderBasePath", path, call));
-        await using var repository = await PathPolicyRepository.CreateFromFilesAsync(files);
-        var endings = await repository.GitAsync("ls-files", "--eol", "--", path);
-        Assert.Contains("i/lf", endings, StringComparison.Ordinal);
-        Assert.Contains("w/crlf", endings, StringComparison.Ordinal);
-        await repository.RestoreSolutionLockedAsync();
-
-        var result = await repository.RunBuildSolutionAsync("HEAD");
-
-        AssertExitCode(result, 0);
-        Assert.Contains("scanning 2 compiler contexts, 1 distinct files", result.StandardOutput, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task Operation_RejectsRetiredPathPolicyOptions()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync();
+        await using var repository = PathPolicyRepository.CreateCommandDirectory();
         string[][] retiredOptions =
         [
             ["--phase", "plan"],
@@ -724,7 +717,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
 
         foreach (var options in retiredOptions)
         {
-            var result = await repository.RunExecutableAsync(repository.OperationArguments(["--base", "main", .. options]));
+            var result = await repository.RunLocalAsync("main", options);
             AssertExitCode(result, 2);
             Assert.Contains(options[0], result.Output, StringComparison.Ordinal);
         }
@@ -752,7 +745,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     [Fact]
     public async Task Operation_ReturnsTheCancellationExitCodeWhenAlreadyCancelled()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync();
+        await using var repository = PathPolicyRepository.CreateCommandDirectory();
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
 
@@ -827,7 +820,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
     [Fact]
     public async Task Operation_HelpDocumentsThePathPolicyEntryPointAndExitCodes()
     {
-        await using var repository = await PathPolicyRepository.CreateAsync();
+        await using var repository = PathPolicyRepository.CreateCommandDirectory();
 
         var help = await repository.RunExecutableAsync(["path-policy", "--help"]);
 
@@ -2646,6 +2639,18 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             return CreateFromFilesAsync(files);
         }
 
+        /// <summary>Creates private scratch for help, parser failures and cancellation before repository access.</summary>
+        /// <remarks>Use a committed fixture for any check that reads Git history or evaluates a project.</remarks>
+        internal static PathPolicyRepository CreateCommandDirectory() => CreateDirectory([]);
+
+        private static PathPolicyRepository CreateDirectory(IEnumerable<string> basePaths)
+        {
+            var scratch = Directory.CreateTempSubdirectory("appsurface-repository-path-policy-").FullName;
+            var root = TestPathUtils.PathUnder(scratch, "repository");
+            Directory.CreateDirectory(root);
+            return new PathPolicyRepository(scratch, root, basePaths);
+        }
+
         /// <summary>
         /// Commits only the supplied repository-relative files plus an empty allowlist if absent.
         /// Extra scripts require SDK evaluation on every scan. An unrelated nested project can
@@ -2653,11 +2658,7 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
         /// </summary>
         internal static async Task<PathPolicyRepository> CreateFromFilesAsync(IReadOnlyDictionary<string, string> files)
         {
-            var scratch = Directory.CreateTempSubdirectory("appsurface-repository-path-policy-").FullName;
-            var root = TestPathUtils.PathUnder(scratch, "repository");
-            Directory.CreateDirectory(root);
-            var fixture = new PathPolicyRepository(scratch, root, files.Keys);
-
+            var fixture = CreateDirectory(files.Keys);
             if (!files.ContainsKey("global.json"))
                 await fixture.WriteAsync("global.json", TestSdkSelection.ReadRepositoryConfiguration());
             if (!files.ContainsKey(PathPolicyExceptions.RepositoryPath))
@@ -2705,8 +2706,11 @@ public sealed class RepositoryPathPolicyTests(ITestOutputHelper output)
             await GitCommitAsync(branch);
         }
 
-        internal Task<PathPolicyProcessResult> RunLocalAsync(string target) =>
-            RunCommandAsync(OperationArguments("--base", target));
+        /// <summary>Runs the local comparison through the validator parser with a fresh console.</summary>
+        /// <param name="target">The base supplied to the local comparison.</param>
+        /// <param name="options">Additional option tokens for parser checks, empty for ordinary comparisons.</param>
+        internal Task<PathPolicyProcessResult> RunLocalAsync(string target, params string[] options) =>
+            RunCommandAsync(OperationArguments(["--base", target, .. options]));
 
         /// <summary>Runs the full tracked-source check using the optional solution build switch.</summary>
         internal async Task<PathPolicyProcessResult> RunBuildSolutionAsync(string target)

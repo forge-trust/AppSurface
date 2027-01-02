@@ -6,7 +6,8 @@ namespace ForgeTrust.AppSurface.Docs.Tests;
 
 /// <summary>
 /// Shares one immutable harvest of the checked-out Markdown corpus within this test process.
-/// Each test still creates its own aggregator and cache around this read-only input.
+/// Read-only fixtures may share an aggregator and cache within their own lifetime.
+/// Tests that change harvest inputs need a separate harvester.
 /// </summary>
 internal static class RepositoryMarkdownHarvest
 {

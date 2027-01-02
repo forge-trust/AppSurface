@@ -42,9 +42,11 @@ internal static partial class PathPolicyRules
     /// <param name="cancellationToken">Cancellation requested by the caller.</param>
     /// <param name="graphCreated">Optional diagnostic observer for each outer control-flow graph constructed.
     /// Nested functions are analyzed within the corresponding outer graph traversal.</param>
+    /// <param name="operationRequested">Optional observer for invocation operation lookups during the direct scan.
+    /// Does not count operations visited later by flow analysis.</param>
     /// <returns>Stable, de-duplicated findings in source order.</returns>
     internal static IReadOnlyList<PathPolicyFinding> Scan(SemanticModel model, CancellationToken cancellationToken,
-        Action<SyntaxNode>? graphCreated = null)
+        Action<SyntaxNode>? graphCreated = null, Action<InvocationExpressionSyntax>? operationRequested = null)
     {
         ArgumentNullException.ThrowIfNull(model);
         cancellationToken.ThrowIfCancellationRequested();
@@ -52,7 +54,7 @@ internal static partial class PathPolicyRules
         var framework = FrameworkSymbols.Create(model.Compilation);
         var findings = new Dictionary<FindingKey, PathPolicyFinding>();
 
-        var flowRoots = ScanDirectCallsAndCollectFlowRoots(model, framework, findings, cancellationToken);
+        var flowRoots = ScanDirectCallsAndCollectFlowRoots(model, framework, findings, cancellationToken, operationRequested);
         if (flowRoots.Count > 0)
             new PathPolicyFlowScanner(model, framework, findings, cancellationToken).Scan(flowRoots, graphCreated);
 
@@ -69,18 +71,35 @@ internal static partial class PathPolicyRules
         SemanticModel model,
         FrameworkSymbols framework,
         Dictionary<FindingKey, PathPolicyFinding> findings,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<InvocationExpressionSyntax>? operationRequested)
     {
         var root = model.SyntaxTree.GetRoot(cancellationToken);
         var flowRoots = new HashSet<SyntaxNode>();
         var fileSystemRoots = new HashSet<SyntaxNode>();
+        SyntaxNode? importScope = null;
+        var aliases = new HashSet<string>(StringComparer.Ordinal);
         foreach (var syntax in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // A static import still uses the method's declared name. Never rule out
+            // complex receivers or a possible invalid member of File or Directory.
+            if (syntax.Expression is SimpleNameSyntax name && !framework.HasPolicyName(name))
+                continue;
+            if (syntax.Expression is MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax receiver } member
+                && !framework.HasPolicyName(member.Name) && !CouldNameFileSystemType(receiver))
+                continue;
+
+            // GetOperation can materialize a whole method body. Reject only calls that bind
+            // unambiguously to unrelated methods. Keep unresolved calls for the checks below.
+            var binding = model.GetSymbolInfo(syntax, cancellationToken);
+            if (binding.Symbol is IMethodSymbol bound && !framework.IsPolicyMethod(bound))
+                continue;
+
+            operationRequested?.Invoke(syntax);
             if (model.GetOperation(syntax, cancellationToken) is not IInvocationOperation invocation)
             {
-                var candidates = model.GetSymbolInfo(syntax, cancellationToken).CandidateSymbols;
-                if (candidates.OfType<IMethodSymbol>().Any(framework.IsPolicyMethod)
+                if (binding.CandidateSymbols.OfType<IMethodSymbol>().Any(framework.IsPolicyMethod)
                     || syntax.Expression is MemberAccessExpressionSyntax access
                     && model.GetSymbolInfo(access.Expression, cancellationToken).Symbol is INamedTypeSymbol owner
                     && framework.IsPolicyMember(owner, access.Name.Identifier.ValueText))
@@ -134,6 +153,26 @@ internal static partial class PathPolicyRules
                 flowRoots.Add(declaration);
         }
         return flowRoots;
+
+        // An unknown method on File or Directory must still fail. A simple receiver can
+        // also name one through a namespace, file or global alias, including another tree.
+        bool CouldNameFileSystemType(IdentifierNameSyntax receiver)
+        {
+            var name = receiver.Identifier.ValueText;
+            if (name is "File" or "Directory")
+                return true;
+
+            var scope = receiver.FirstAncestorOrSelf<BaseNamespaceDeclarationSyntax>() ?? root;
+            if (scope != importScope)
+            {
+                importScope = scope;
+                aliases.Clear();
+                foreach (var imports in model.GetImportScopes(receiver.SpanStart, cancellationToken))
+                    foreach (var alias in imports.Aliases)
+                        aliases.Add(alias.Name);
+            }
+            return aliases.Contains(name);
+        }
     }
 
     // Local functions and lambdas need the enclosing graph to retain assignments and guards.
@@ -539,12 +578,14 @@ internal static partial class PathPolicyRules
         private readonly INamedTypeSymbol _path;
         private readonly INamedTypeSymbol _file;
         private readonly INamedTypeSymbol _directory;
+        private readonly HashSet<string> _fileSystemNames;
 
         private FrameworkSymbols(Compilation compilation)
         {
             _path = GetExternalType(compilation, "System.IO.Path");
             _file = GetExternalType(compilation, "System.IO.File");
             _directory = GetExternalType(compilation, "System.IO.Directory");
+            _fileSystemNames = _file.MemberNames.Concat(_directory.MemberNames).ToHashSet(StringComparer.Ordinal);
             ExceptionType = GetExternalType(compilation, "System.Exception");
         }
 
@@ -582,11 +623,18 @@ internal static partial class PathPolicyRules
             return FlowUseKind.None;
         }
 
+        /// <summary>Includes every filesystem member exposed by this compilation's reference assemblies.</summary>
+        /// <remarks>Use the decoded identifier to retain escaped names. A name match still needs a binding.</remarks>
+        internal bool HasPolicyName(SimpleNameSyntax name) =>
+            IsPathMemberName(name.Identifier.ValueText) || _fileSystemNames.Contains(name.Identifier.ValueText);
+
+        private static bool IsPathMemberName(string name) => name is "Combine" or "Join" or "GetFullPath";
+
         internal bool IsPolicyMethod(IMethodSymbol method) => IsPolicyMember(method.ContainingType, method.Name);
 
         internal bool IsPolicyMember(INamedTypeSymbol type, string name) =>
             SameType(type, _file) || SameType(type, _directory)
-            || SameType(type, _path) && name is "Combine" or "Join" or "GetFullPath";
+            || SameType(type, _path) && IsPathMemberName(name);
 
         internal bool IsPathParameter(IMethodSymbol method, IParameterSymbol parameter)
         {

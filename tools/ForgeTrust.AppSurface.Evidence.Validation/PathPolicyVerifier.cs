@@ -58,7 +58,7 @@ internal sealed class PathPolicySourceReader(Func<string, string, CancellationTo
         }
         if (requests.Count < 2) return;
 
-        var batch = await RepositoryGitChanges.ReadPathPolicyInputBatchAsync(repository, requests.Values, token);
+        var batch = await PathPolicyGit.ReadInputBatchAsync(repository, requests.Values, token);
         token.ThrowIfCancellationRequested();
         foreach (var (key, id) in requests)
             if (batch.TryGetValue(id, out var bytes))
@@ -71,7 +71,7 @@ internal sealed class PathPolicySourceReader(Func<string, string, CancellationTo
     {
         token.ThrowIfCancellationRequested();
         var text = _pending.Remove((commit, path), out var bytes)
-            ? RepositoryGitChanges.DecodePathPolicyBlob(bytes)
+            ? PathPolicyGit.DecodeBlob(bytes)
             : await read(commit, path, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         return text;
@@ -149,16 +149,16 @@ internal static partial class PathPolicyVerifier
             await VerifyCheckoutAsync(repository, range.HeadCommit, cancellationToken);
         ReportProgress(request.BuildSolution
             ? "selecting every tracked C# source and project" : "reading source trees and expanding affected paths");
-        var headTree = await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.HeadCommit, cancellationToken);
+        var headTree = await PathPolicyGit.ReadTreeAsync(repository, range.HeadCommit, cancellationToken);
         var baseTree = range.HeadCommit == range.BaseCommit ? headTree
-            : await RepositoryGitChanges.ReadPathPolicyTreeAsync(repository, range.BaseCommit, cancellationToken);
+            : await PathPolicyGit.ReadTreeAsync(repository, range.BaseCommit, cancellationToken);
         var headFiles = headTree.Files;
         var changed = range.Paths.SelectMany(change => change.PreviousPath is { } previous
             ? new[] { change.Path, previous } : new[] { change.Path }).ToHashSet(StringComparer.Ordinal);
         var responseFiles = changed.Count == 0 ? [] : headFiles.Keys.Where(path =>
             ResponseFileScope(Path.GetFileName(path.AsSpan())) != BuildScope.None && !changed.Contains(path)).ToArray();
         var sourceReader = new PathPolicySourceReader((commit, path, token) =>
-            RepositoryGitChanges.ReadPathPolicyBlobAsync(repository, commit, path, token));
+            PathPolicyGit.ReadBlobAsync(repository, commit, path, token));
         await sourceReader.PrefetchAsync(repository, ComparisonInputs(headTree, baseTree, changed, responseFiles), cancellationToken);
         var exceptions = PathPolicyExceptions.Parse(await sourceReader.ReadOnceAsync(
             headTree.Commit, PathPolicyExceptions.RepositoryPath, cancellationToken));
@@ -206,12 +206,12 @@ internal static partial class PathPolicyVerifier
             var headRoot = PathUtils.PathUnder(scratch, "head");
             var headArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "head-context")).FullName;
             ReportProgress("materializing head snapshot");
-            await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, headTree, headRoot, scratch, cancellationToken);
+            await PathPolicyGit.MaterializeTreeAsync(repository, headTree, headRoot, scratch, cancellationToken);
             var compatibilityRunnerRoot = headRoot;
             if (partialTypes.Count > 0)
                 await AddPartialTypeSourcesAsync(compatibilityRunnerRoot, headFiles.Keys,
                     partialTypes, pathsToCompare, cancellationToken);
-            var (head, expandedHeadPaths) = await ScanAsync(
+            var (head, expandedHeadPaths, headPackages) = await ScanAsync(
                 snapshot: new PathPolicyScanSnapshot(
                     Repository: repository,
                     Commit: headTree.Commit,
@@ -249,11 +249,11 @@ internal static partial class PathPolicyVerifier
                 var baseRoot = PathUtils.PathUnder(scratch, "base");
                 var baseArtifacts = Directory.CreateDirectory(PathUtils.PathUnder(scratch, "base-context")).FullName;
                 ReportProgress($"materializing base snapshot for {beforePaths.Length} paths");
-                await RepositoryGitChanges.MaterializePathPolicyTreeAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
+                await PathPolicyGit.MaterializeTreeAsync(repository, baseTree, baseRoot, scratch, cancellationToken);
                 // Only a path with a finding and an actual Git predecessor can need a baseline.
                 // Older snapshots without the solution retain per-owner SDK capture.
                 var buildBase = request.BuildSolution && File.Exists(RepositorySolution.PathIn(baseRoot));
-                (before, _) = await ScanAsync(
+                (before, _, _) = await ScanAsync(
                     snapshot: new PathPolicyScanSnapshot(
                         Repository: repository,
                         Commit: baseTree.Commit,
@@ -267,7 +267,8 @@ internal static partial class PathPolicyVerifier
                     solutionBuild: buildBase ? new(SolutionBuildMode.FilteredBaseline, baseRoot) : null,
                     dotnet: dotnet,
                     reportProgress: ReportProgress,
-                    cancellationToken: cancellationToken);
+                    cancellationToken: cancellationToken,
+                    headPackages: headPackages);
             }
 
             ReportProgress("verifying head and matching occurrences");
@@ -390,8 +391,8 @@ internal static partial class PathPolicyVerifier
 
             if (Path.GetFileName(path) == "global.json" && baseTree.Files.ContainsKey(path) && headFiles.ContainsKey(path)
                 && await PathPolicySdkSelection.IsUnchangedAsync(
-                    await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, baseTree.Commit, path, cancellationToken),
-                    await RepositoryGitChanges.ReadPathPolicyBlobBytesAsync(repository, headTree.Commit, path, cancellationToken),
+                    await PathPolicyGit.ReadBlobBytesAsync(repository, baseTree.Commit, path, cancellationToken),
+                    await PathPolicyGit.ReadBlobBytesAsync(repository, headTree.Commit, path, cancellationToken),
                     dotnet, cancellationToken))
             {
                 // The same SDK compiles unchanged sources identically in both snapshots.
@@ -621,14 +622,22 @@ internal static partial class PathPolicyVerifier
         }
     }
 
-    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths)> ScanAsync(
+    private static async Task<(List<Occurrence> Findings, HashSet<string> ExpandedPaths,
+        PathPolicyCompatibilityInputs? Packages)> ScanAsync(
         PathPolicyScanSnapshot snapshot, PathPolicySolutionBuild? solutionBuild, string dotnet,
-        Action<string> reportProgress, CancellationToken cancellationToken)
+        Action<string> reportProgress, CancellationToken cancellationToken, PathPolicyCompatibilityInputs? headPackages = null)
     {
         void Report(string message) => reportProgress($"{snapshot.Label} {ReleaseConfiguration}: {message}");
         var docsTargets = PathUtils.PathUnder(snapshot.CompatibilityRunnerRoot, "tests", "fixtures", "DocsPathPolicyReferences.targets");
+        PathPolicyCompatibilityInputs? packages = null;
         var projectSettings = new PathPolicyProjectSettings(File.Exists(docsTargets) ? docsTargets : null,
-            compatibilityInputs: PrepareCompatibilityAsync);
+            compatibilityInputs: PrepareCompatibilityAsync,
+            copyHistorical: headPackages is null ? null : () =>
+            {
+                var copy = headPackages.CopyHistoricalTo(snapshot.Scratch);
+                Report("verified historical Config packages from the head scan");
+                return copy;
+            });
         Report($"loading compiler inputs for {snapshot.Paths.Count} paths");
         var contexts = await PathPolicyCompilation.LoadAsync(snapshot.Root, snapshot.Paths, dotnet, snapshot.Scratch,
             cancellationToken, new PathPolicyCompilationOptions(snapshot.ExpandOwners, snapshot.LateSourceCandidates,
@@ -652,29 +661,33 @@ internal static partial class PathPolicyVerifier
             findings.AddRange(context.GetFindings(cancellationToken));
         }
         Report("scan complete");
-        return (findings, expanded);
+        return (findings, expanded, packages);
 
         async Task<PathPolicyCompatibilityInputs> PrepareCompatibilityAsync(CancellationToken token)
         {
             Report("building Config compatibility packages");
             var started = Stopwatch.GetTimestamp();
-            var inputs = await PathPolicyCompatibilityInputs.PrepareAsync(snapshot.Repository,
+            packages = await PathPolicyCompatibilityInputs.PrepareAsync(snapshot.Repository,
                 snapshot.CompatibilityRunnerRoot, snapshot.Commit, ReleaseConfiguration, snapshot.Scratch, dotnet, token);
             Report(FormattableString.Invariant($"verified Config compatibility packages in {Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s"));
-            return inputs;
+            return packages;
         }
     }
 
     /// <summary>Applies identical binding, control flow, helper selection and identities inside and outside the compiler.</summary>
     internal static List<Occurrence> AnalyzeSource(BoundSourceContext context, CancellationToken cancellationToken)
     {
-        var result = new List<Occurrence>();
+        var findings = PathPolicyRules.Scan(context.Model, cancellationToken);
+        if (findings.Count == 0)
+            return [];
+
+        var result = new List<Occurrence>(findings.Count);
         // MSBuild decides whether this owner can use test helpers. The source role
         // further limits when its diagnostics can recommend a relative fixture path.
         var rootedHelper = context.IsTest ? PathHelper.TestPathUnder : PathHelper.ProductionPathUnder;
         var relativeHelper = context.IsTest && IsFixtureSource(context.Model)
             ? PathHelper.TestRelativePath : rootedHelper;
-        foreach (var finding in PathPolicyRules.Scan(context.Model, cancellationToken))
+        foreach (var finding in findings)
         {
             var helper = finding.SupportsRelativeReplacement ? relativeHelper : rootedHelper;
             result.Add(Occurrence.Create(context, finding, helper, cancellationToken));
@@ -795,7 +808,7 @@ internal static partial class PathPolicyVerifier
             var afterPath = PathUtils.PathUnder(scratch, "pairing-after.txt");
             await WriteComparisonTextAsync(baseTree.Commit, file.BasePath, beforePath);
             await WriteComparisonTextAsync(headTree.Commit, file.HeadPath, afterPath);
-            var diff = await RepositoryGitChanges.DiffPathPolicyLinesAsync(scratch, beforePath, afterPath, cancellationToken);
+            var diff = await PathPolicyGit.DiffLinesAsync(scratch, beforePath, afterPath, cancellationToken);
             return diff.Split('\n').Select(line => HunkHeader().Match(line)).Where(match => match.Success)
                 .Select(match => new Hunk(Number(match, 1, 0), Number(match, 2, 1), Number(match, 3, 0), Number(match, 4, 1))).ToArray();
 

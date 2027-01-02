@@ -731,6 +731,9 @@ internal static partial class PathPolicyRules
             internal ImmutableArray<PathOrigin> Origins { get; }
             internal bool HasOrigins => !Origins.IsDefaultOrEmpty;
 
+            /// <summary>True when omitting the value from a flow state preserves all facts and origins.</summary>
+            internal bool IsUnknown => !HasOrigins && !IsRelative && !IsNonEmpty;
+
             internal PathValue WithRelative() => IsRelative ? this : new PathValue(true, Origins, IsNonEmpty);
             internal PathValue WithoutProofs() => !HasOrigins ? Unknown
                 : IsRelative || IsNonEmpty ? new PathValue(false, Origins) : this;
@@ -739,7 +742,7 @@ internal static partial class PathPolicyRules
             {
                 if (ReferenceEquals(left, right))
                     return left;
-                if (!right.HasOrigins && !right.IsRelative && !right.IsNonEmpty)
+                if (right.IsUnknown)
                     return left.WithoutProofs();
                 return new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty && right.IsNonEmpty);
             }
@@ -771,10 +774,10 @@ internal static partial class PathPolicyRules
             private static void Store<TKey>(Dictionary<TKey, PathValue> values, TKey key, PathValue value)
                 where TKey : notnull
             {
-                if (value.HasOrigins || value.IsRelative || value.IsNonEmpty)
-                    values[key] = value;
-                else
+                if (value.IsUnknown)
                     values.Remove(key);
+                else
+                    values[key] = value;
             }
 
             internal State Clone()

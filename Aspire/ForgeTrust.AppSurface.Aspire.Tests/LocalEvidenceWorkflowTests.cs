@@ -1186,7 +1186,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         // Two distinct one-byte files must fit exactly, even when their contents are identical.
         // Following an alias twice would exhaust this budget. Deduplicating by digest would fit in one.
-        var ignored = await RepositoryGitChanges.ReadIgnoredDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await LocalEvidenceIgnoredPaths.ReadDirectoriesAsync(fixture.Root, CancellationToken.None);
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         await LocalEvidenceInputFingerprint.CaptureIgnoredFilesAsync(fixture.Root, files, ignored, 2, CancellationToken.None);
         Assert.Equal(files[TestPathUtils.PathUnder(alias, "dependency")],
@@ -1272,7 +1272,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var alternateCase = TestPathUtils.PathUnder(fixture.Root, "src", "wEb", "bIN", "nested");
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "generated"),
             Directory.Exists(alternateCase) ? alternateCase : "../src/web/Bin/nested");
-        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         Assert.Contains("src/web/Bin", ignored);
 
         var options = ManagedOptions(fixture, scope: "packages");
@@ -1314,7 +1314,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "generated"),
             TestPathUtils.PathUnder(fixture.Root, "src", decomposed, "Bin"));
-        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         Assert.Contains($"src/{composed}/Bin", ignored);
         Assert.DoesNotContain($"src/{decomposed}/Bin", ignored);
 
@@ -1374,7 +1374,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Contains(objProject, ignored, StringComparison.Ordinal);
         // Only project bytes change below. Share this inventory for the digest assertions.
         // Each real workflow still asks Git which build directories are ignored.
-        var ignoredBuildDirectories = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignoredBuildDirectories = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         var afterBuild = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(
             fixture.Root, CancellationToken.None, ignoredBuildDirectories);
         Assert.True(afterBuild.IsCaptured);
@@ -1850,7 +1850,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         const string scratchProject = "TestResults/repository-evidence/local/.scratch/Cli/Generated.csproj";
         await ChangeAsync(fixture, scratchProject, "<Project />");
-        var ignoredBuildDirectories = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignoredBuildDirectories = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         var discovered = RepositoryPackageProjectPaths.EnumerateProofProjects(fixture.Root, ignoredBuildDirectories)
             .Select(project => Path.GetRelativePath(fixture.Root, project.LogicalPath).Replace(Path.DirectorySeparatorChar, '/'))
             .ToArray();

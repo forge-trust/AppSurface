@@ -115,7 +115,7 @@ internal static class LocalEvidenceInputFingerprint
         try
         {
             var ignored = inputs.IncludesPackageChecks || inputs.Dotnet is not null
-                ? await RepositoryGitChanges.ReadIgnoredDirectoriesAsync(inputs.Repository, cancellationToken)
+                ? await LocalEvidenceIgnoredPaths.ReadDirectoriesAsync(inputs.Repository, cancellationToken)
                 : null;
             ignoredBuildDirectories = ignored?.BuildDirectories;
             // Keep disk inventory independent of reuse. A mixed profile containing a fresh-only
@@ -228,7 +228,7 @@ internal static class LocalEvidenceInputFingerprint
     {
         try
         {
-            ignoredBuildDirectories ??= await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(repository, token);
+            ignoredBuildDirectories ??= await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(repository, token);
             var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
             await HashInputsAsync(EnumeratePackageProjects(repository, ignoredBuildDirectories, token), files, MaximumPackageProjectBytes,
                 includeExecutePermissions: false, token);
@@ -304,9 +304,9 @@ internal static class LocalEvidenceInputFingerprint
     /// <param name="token">Cancels inventory and reads.</param>
     /// <exception cref="IOException">The inputs cannot be read within the budget.</exception>
     internal static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files,
-        RepositoryGitChanges.IgnoredDirectoryInventory ignored, long maximumBytes, CancellationToken token)
+        IgnoredDirectoryInventory ignored, long maximumBytes, CancellationToken token)
     {
-        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(repository, token, ignored);
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(repository, token, ignored);
         var inputs = EnumerateIgnoredInputs(repository, paths, ignored.BuildDirectories, token);
         await HashInputsAsync(inputs, files, maximumBytes, includeExecutePermissions: true, token);
     }

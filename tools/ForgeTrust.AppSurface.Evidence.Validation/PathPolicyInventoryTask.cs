@@ -1,6 +1,8 @@
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using Microsoft.Build.Definition;
 using Microsoft.Build.Evaluation;
+using Microsoft.Build.Evaluation.Context;
 using Microsoft.Build.Execution;
 using Microsoft.Build.Framework;
 
@@ -154,7 +156,11 @@ public sealed class PathPolicyInventoryTask : ITask
     internal static ProjectInventory Evaluate(ProjectCollection collection, string project, PathPolicyBuildSettings settings,
         bool includeSources, bool hasResponses = false)
     {
-        var initial = collection.LoadProject(project, settings.CaptureProperties(), toolsVersion: null);
+        // Share filesystem lookups and glob expansions only across this project's read-only
+        // evaluations. A restore can introduce imports, references and generated files.
+        var evaluation = EvaluationContext.Create(EvaluationContext.SharingPolicy.Shared);
+        var initial = Load(settings);
+        var pinnedFramework = initial.GlobalProperties.ContainsKey("TargetFramework");
         var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(
             initial.GetPropertyValue("TargetFramework"), initial.GetPropertyValue("TargetFrameworks"));
         // Response switches belong to the entry project. Keep the conservative ordering
@@ -168,7 +174,11 @@ public sealed class PathPolicyInventoryTask : ITask
         foreach (var framework in frameworks)
         {
             var inner = settings with { TargetFramework = framework };
-            var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
+            // An automatic response file can pin the explicit framework during discovery.
+            // Let the collection return the matching instance instead of registering it twice.
+            var effective = pinnedFramework
+                ? collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null)
+                : Load(inner);
             writesReferences = writesReferences || HasCustomReferenceTarget(effective);
             canBatch = canBatch && !writesReferences && SupportsBatchCapture(effective);
             if (canBatch)
@@ -190,6 +200,13 @@ public sealed class PathPolicyInventoryTask : ITask
             CanShareOrderingRestore = includeSources && canBatch && HasOnlySdkTargets(initial),
             IntermediatePaths = canBatch ? intermediatePaths.ToArray() : [],
         };
+
+        Project Load(PathPolicyBuildSettings properties) => Project.FromFile(project, new ProjectOptions
+        {
+            ProjectCollection = collection,
+            GlobalProperties = properties.CaptureProperties(),
+            EvaluationContext = evaluation,
+        });
     }
 
     // Ordering restore omits the explicit framework. Only this outer evaluation determines

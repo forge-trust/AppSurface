@@ -144,6 +144,65 @@ public sealed partial class CoverageRunTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Reload_ResourceDiscoveryUsesOnlyRevalidatedTargets(bool selectFramework, bool projectProperty)
+    {
+        using var repo = TempDirectory.Create("coverage-reload-resources-");
+        var project = repo.WriteFile("Sample.Tests.csproj", "<Project />");
+        using var current = PushCurrentDirectory(repo.Path);
+        using var console = new FakeInMemoryConsole();
+        var settings = repo.WriteFile("generated.runsettings", "<RunSettings />");
+        var runner = new RecordingCoverageRunProcessRunner { CapabilityOutput = Capability("", "outer") };
+        runner.CapabilityOutputsByFramework["net9.0"] = Capability("net9.0", "other");
+        runner.CapabilityOutputsByFramework["net10.0"] = Capability("net10.0", "before");
+        runner.BuildExitCodeProvider = _ =>
+        {
+            runner.CapabilityOutputsByFramework["net10.0"] = Capability("net10.0", "after");
+            File.WriteAllText(settings, Settings(Reload.DotNetKey, "true"));
+            return Task.FromResult(0);
+        };
+
+        List<string> arguments = [];
+        if (projectProperty) arguments.Add("-p:Flavor=One");
+        if (selectFramework) arguments.AddRange(["--framework", "net10.0"]);
+        var result = await CreateWorkflow(runner, new RecordingReportGenerator()).RunAsync(
+            CreateRequest(TestProjects: [project], TestArguments: [.. arguments]), console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        string[] probes = selectFramework ? ["msbuild", "msbuild"] : ["msbuild", "msbuild", "msbuild"];
+        Assert.Equal([.. probes, "build", .. probes, "test"],
+            runner.Commands.Select(command => command.Arguments[0]));
+        var test = runner.Commands.Last().Arguments;
+        Assert.Contains("--no-build", test);
+        Assert.DoesNotContain(CoverageReloadPlan.InlineDefault, test);
+        var warnings = console.ReadErrorString();
+        Assert.Contains("ASCOV149 Resource 'after'", warnings, StringComparison.Ordinal);
+        Assert.DoesNotContain("ASCOV149 Resource 'before'", warnings, StringComparison.Ordinal);
+        Assert.DoesNotContain("ASCOV149 Resource 'outer'", warnings, StringComparison.Ordinal);
+        Assert.Equal(!selectFramework, warnings.Contains("ASCOV149 Resource 'other'", StringComparison.Ordinal));
+
+        string Capability(string framework, string resource) => JsonSerializer.Serialize(new
+        {
+            Properties = new
+            {
+                TargetFramework = framework,
+                TargetFrameworks = "net9.0;net10.0",
+                Configuration = "Debug",
+                TargetPath = typeof(CoverageRunRequest).Assembly.Location,
+                VSTestSetting = settings,
+            },
+            Items = new
+            {
+                PackageReference = new[] { new { Identity = "coverlet.collector" }, new { Identity = "coverlet.msbuild" } },
+                TestHostResource = new[] { new { Identity = resource } },
+            },
+        });
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Reload_BuildInvalidatesSettings_RefusesTheAffectedLaunchAndRecordsTerminalState(bool explicitBuild)

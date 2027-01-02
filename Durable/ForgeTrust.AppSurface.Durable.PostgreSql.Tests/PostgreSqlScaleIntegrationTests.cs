@@ -172,20 +172,21 @@ public sealed class PostgreSqlScaleIntegrationTests
             sparseDueRowsPerSurface * 3L);
         WriteRunnerProfile();
 
-        var sparsePlans = await ReadRuntimeHealthPlansAsync(database.DataSource);
-        foreach (var (surfaces, expectedIndexes) in new[]
-                 {
-                     (1, new[] { "ix_dispatch_due" }),
-                     (2, new[] { "ix_flow_dispatch_due" }),
-                     (4, new[] { "ix_schedule_dispatch_due", "ix_schedule_dispatch_lease_expiry_due" }),
-                     (7, new[]
-                     {
-                         "ix_dispatch_due",
-                         "ix_flow_dispatch_due",
-                         "ix_schedule_dispatch_due",
-                         "ix_schedule_dispatch_lease_expiry_due",
-                     }),
-                 })
+        var sparseIndexes = new Dictionary<int, string[]>
+        {
+            [1] = ["ix_dispatch_due"],
+            [2] = ["ix_flow_dispatch_due"],
+            [4] = ["ix_schedule_dispatch_due", "ix_schedule_dispatch_lease_expiry_due"],
+            [7] =
+            [
+                "ix_dispatch_due",
+                "ix_flow_dispatch_due",
+                "ix_schedule_dispatch_due",
+                "ix_schedule_dispatch_lease_expiry_due",
+            ],
+        };
+        var sparsePlans = await ReadRuntimeHealthPlansAsync(database.DataSource, sparseIndexes.Keys);
+        foreach (var (surfaces, expectedIndexes) in sparseIndexes)
         {
             var plan = sparsePlans[surfaces];
             foreach (var expectedIndex in expectedIndexes)
@@ -213,10 +214,9 @@ public sealed class PostgreSqlScaleIntegrationTests
         AssertWarmBatches("sparse", sparseEvidence);
 
         await MakeRuntimeHealthBacklogDenseAsync(database.DataSource, rowsPerSurface);
-        var densePlans = await ReadRuntimeHealthPlansAsync(database.DataSource);
-        foreach (var surfaces in new[] { 1, 2, 4, 7 })
+        var densePlans = await ReadRuntimeHealthPlansAsync(database.DataSource, sparseIndexes.Keys);
+        foreach (var (surfaces, densePlan) in densePlans)
         {
-            var densePlan = densePlans[surfaces];
             Assert.Contains(
                 "\"Shared Hit Blocks\"",
                 densePlan,
@@ -975,12 +975,14 @@ public sealed class PostgreSqlScaleIntegrationTests
     }
 
     // Configure auto_explain once per distribution and release the session before sampling.
-    private static async Task<IReadOnlyDictionary<int, string>> ReadRuntimeHealthPlansAsync(NpgsqlDataSource dataSource)
+    private static async Task<IReadOnlyDictionary<int, string>> ReadRuntimeHealthPlansAsync(
+        NpgsqlDataSource dataSource,
+        IEnumerable<int> surfaceMasks)
     {
         await using var connection = await dataSource.OpenConnectionAsync();
         var notices = await ConfigurePlanCaptureAsync(connection);
         var plans = new Dictionary<int, string>();
-        foreach (var surfaces in new[] { 1, 2, 4, 7 })
+        foreach (var surfaces in surfaceMasks)
         {
             plans.Add(surfaces, await ReadNestedPlanAsync(
                 connection,

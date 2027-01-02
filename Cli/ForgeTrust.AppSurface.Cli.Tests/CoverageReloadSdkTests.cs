@@ -35,26 +35,32 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         var originalDotNet = Environment.GetEnvironmentVariable(SdkFixture.DotNetKey);
         var originalWeb = Environment.GetEnvironmentVariable(SdkFixture.WebKey);
 
-        // Restore both targets in the mixed build even if a path test last restored just one.
+        // These settings change the launch, never the assembly. Restore both frameworks first
+        // even if a single-target case ran earlier. Exercise the automatic mixed build and the
+        // explicit unset build once each, then launch the other settings on the same binaries.
+        // CoverageRunTests.Reload_Mixed_BuildsOnlyWhenNecessaryAndIsolatesFallback covers both drivers.
+        var mixedFirst = driver == CoverageRunDriver.Collector;
+        var built = await _fixture.RunAsync(driver, mixedFirst ? "mixed" : "unset", build: !mixedFirst);
+        Assert.Single(built.Runner.Commands, command => command[0] == "build");
+        _fixture.AssertBuildEnvironment(built.ObservationDirectory, expectRestore: true);
+        var reused = await _fixture.RunAsync(driver, mixedFirst ? "unset" : "mixed", noBuild: true, noRestore: true);
+        Assert.DoesNotContain(reused.Runner.Commands, command => command[0] == "build");
+        Assert.Contains("--no-build", Assert.Single(reused.Runner.Commands, command => command[0] == "test"));
+
         // VSTest applies the second target's explicit value after the child-only default.
-        var mixed = await _fixture.RunAsync(driver, "mixed");
-        Assert.Single(mixed.Runner.Commands, command => command[0] == "build");
+        var mixed = mixedFirst ? built : reused;
         var mixedTest = Assert.Single(mixed.Runner.Commands, command => command[0] == "test");
         AssertLaunchArguments(mixedTest, driver, inline: false);
         Assert.Contains("--no-build", mixedTest);
         Assert.Contains("--no-restore", mixedTest);
         _fixture.AssertHost(mixed.ObservationDirectory, "first", "false", null);
         _fixture.AssertHost(mixed.ObservationDirectory, "second", "true", null);
-        _fixture.AssertBuildEnvironment(mixed.ObservationDirectory, expectRestore: true);
 
-        // An explicit build must see the original environment. The test invocation adds just the inline leaf.
-        var unset = await _fixture.RunAsync(driver, "unset", build: true, noRestore: true);
-        Assert.Single(unset.Runner.Commands, command => command[0] == "build");
+        var unset = mixedFirst ? reused : built;
         var unsetTest = Assert.Single(unset.Runner.Commands, command => command[0] == "test");
         AssertLaunchArguments(unsetTest, driver, inline: true);
         _fixture.AssertHost(unset.ObservationDirectory, "first", "false", null);
         _fixture.AssertHost(unset.ObservationDirectory, "second", "false", null);
-        _fixture.AssertBuildEnvironment(unset.ObservationDirectory, expectRestore: false);
 
         // Exercise each no-build settings pair once with real hosts. The driver matrix lives
         // in CoverageRunTests.Reload_UniformOrExplicit_PreservesOneInvocation.
@@ -71,6 +77,11 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         File.Copy(TestPathUtils.PathUnder(_fixture.Root, "Probe", "unset.runsettings"),
             TestPathUtils.PathUnder(_fixture.Root, "Probe", "rewritten.runsettings"), overwrite: true);
         var rewritten = await _fixture.RunAsync(driver, "rewrite-" + replacement, noRestore: true, framework: "net10.0");
+        // Each side of the rewrite needs the outer and selected inner build. Resource discovery
+        // can use the current inner response on both passes without another SDK process.
+        var probes = rewritten.Runner.Commands.Where(command => command[0] == "msbuild").ToArray();
+        Assert.Equal(4, probes.Length);
+        Assert.All(probes, command => Assert.Contains("-getItem:PackageReference", command));
         var build = Assert.Single(rewritten.Runner.Commands, command => command[0] == "build");
         Assert.Contains("--framework", build);
         Assert.Contains("--no-restore", build);
@@ -227,7 +238,7 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 && Directory.EnumerateDirectories(TestPathUtils.PathUnder(source, "microsoft.aspnetcore.app.ref"), "9.*").Any();
             var second = hasNine ? "net9.0" : "net10.0-windows";
             WriteProject(second);
-            WriteSubject(second);
+            WriteSubject();
             WriteProbe();
 
             var restore = await RestoreAsync();
@@ -237,7 +248,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             {
                 // The installed SDK may require a different targeting-pack patch than the cached one.
                 WriteProject("net10.0-windows");
-                WriteSubject("net10.0-windows");
                 restore = await RestoreAsync();
             }
             if (restore.ExitCode != 0)
@@ -315,6 +325,9 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 var result = await run.Workflow.RunAsync(run.Request with { NoBuild = noBuild }, console, timeout.Token);
                 Assert.True(result.Success, console.ReadErrorString());
                 Assert.True(File.Exists(result.CoveragePath));
+                var report = XDocument.Load(result.CoveragePath);
+                var subject = Assert.Single(report.Descendants("class"), item => (string?)item.Attribute("name") == "Subject");
+                Assert.Contains(subject.Descendants("line"), line => (int?)line.Attribute("hits") > 0);
             }
             catch (CoverageExecutionException exception) when (exception.Message.StartsWith("ASCOV115", StringComparison.Ordinal)
                 && !IsSingleTarget(scenario) && (framework is null || driver == CoverageRunDriver.Msbuild))
@@ -406,12 +419,14 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 """);
         }
 
-        private void WriteSubject(string second)
+        // Only the probe varies by framework. Each VSTest host instruments its own output
+        // copy of the same library, including when the second targeting pack is unavailable.
+        private void WriteSubject()
         {
-            _directory.WriteFile("Subject/Subject.csproj", $$"""
+            _directory.WriteFile("Subject/Subject.csproj", """
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
-                    <TargetFrameworks>net10.0;{{second}}</TargetFrameworks>
+                    <TargetFramework>netstandard2.1</TargetFramework>
                     <RestorePackagesPath>$(MSBuildProjectDirectory)/../packages</RestorePackagesPath>
                     <RestoreNoCache>true</RestoreNoCache><NuGetAudit>false</NuGetAudit>
                     <UseSharedCompilation>false</UseSharedCompilation>

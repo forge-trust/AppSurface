@@ -130,20 +130,34 @@ internal sealed record CoverageResourceBuildInputs
     /// <summary>True when the caller supplied <c>--no-restore</c> or <c>--no-build</c>.</summary>
     internal bool NoRestore { get; }
 
-    /// <summary>Checks whether a passive resource query has the same SDK inputs as capability discovery.</summary>
-    /// <param name="reload">The reload arguments used by the same project in this preflight.</param>
-    /// <returns>True for the same framework selection, ordered properties and child environment.</returns>
-    /// <remarks>Use only within the current evaluation pass. An inline build can replace imported properties.</remarks>
-    internal bool MatchesEvaluation(CoverageReloadArguments reload)
+    /// <summary>Matches a passive resource query to the current project or selected inner evaluation.</summary>
+    /// <param name="reload">Arguments used for capability discovery in this pass.</param>
+    /// <param name="selectedFramework">On success, null for the original project and its inner queries,
+    /// or the one inner framework that supplies both resource responses. Ignore on failure.</param>
+    /// <returns>True only for an identical selector, ordered properties and child environment.</returns>
+    internal bool TryMatchEvaluation(CoverageReloadArguments reload, out string? selectedFramework)
     {
-        if (TargetFramework != reload.Framework || !EvaluationArguments.SequenceEqual(reload.Properties))
+        selectedFramework = null;
+        if (TargetFramework != reload.Framework)
             return false;
 
         var environment = reload.EnvironmentOverrides;
-        return environment is null
-            ? EnvironmentOverrides.Count == 0
-            : EnvironmentOverrides.Count == environment.Count
-                && EnvironmentOverrides.All(pair => environment.TryGetValue(pair.Key, out var value) && value == pair.Value);
+        if (EnvironmentOverrides.Count != (environment?.Count ?? 0)
+            || environment is not null && EnvironmentOverrides.Any(pair =>
+                !environment.TryGetValue(pair.Key, out var value) || value != pair.Value))
+            return false;
+
+        if (EvaluationArguments.SequenceEqual(reload.Properties))
+            return true;
+
+        // Resource discovery may put the selector on the outer query too. Only a final
+        // selector preserves the property precedence of the corresponding inner query.
+        if (TargetFramework is null || !EvaluationArguments.SequenceEqual(
+            reload.Properties.Add(CoverageReloadArguments.FrameworkProperty(TargetFramework))))
+            return false;
+
+        selectedFramework = TargetFramework;
+        return true;
     }
 
     /// <summary>Creates matching build, listing, and evaluation inputs from literal test tokens.</summary>
@@ -348,7 +362,7 @@ internal sealed record CoverageResourceBuildInputs
         {
             AddBuildAndListingOption("TargetFramework", argument, value);
             _framework = value;
-            _evaluation.Add($"-property:TargetFramework={value}");
+            _evaluation.Add(CoverageReloadArguments.FrameworkProperty(value));
         }
 
         public void ProjectRuntime(string argument, string value)
@@ -1011,7 +1025,7 @@ internal static class CoverageRunDriverPreflight
                 $"-property:Configuration={configuration}",
             };
             args.AddRange(_evaluationArguments);
-            if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
+            if (targetFramework is not null) args.Add(CoverageReloadArguments.FrameworkProperty(targetFramework));
             args.Add("-nologo");
 
             return await RunMsBuildAsync(args, continueOnCapturedContext: true, simulateTestEnvironment);
@@ -1030,7 +1044,7 @@ internal static class CoverageRunDriverPreflight
             };
             args.AddRange(_evaluationArguments);
             args.Add($"-property:Configuration={configuration}");
-            if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
+            if (targetFramework is not null) args.Add(CoverageReloadArguments.FrameworkProperty(targetFramework));
             args.Add("-nologo");
 
             var result = await RunMsBuildAsync(args, continueOnCapturedContext: false).ConfigureAwait(false);

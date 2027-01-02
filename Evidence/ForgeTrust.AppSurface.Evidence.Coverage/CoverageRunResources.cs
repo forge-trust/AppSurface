@@ -256,12 +256,12 @@ internal sealed partial class CoverageRunWorkflow
         var inputs = request.ResourceInputs ?? ProjectPassiveInputs(request, solutionDirectory);
         if (inputs is null) return null;
 
-        // Enforced preflight uses these inputs directly. Passive discovery may project different
-        // properties. Never carry a pre-build response across an inline test build.
-        var usePreflight = !afterInlineBuild && (request.ResourceInputs is not null || inputs.MatchesEvaluation(state.Reload.Inputs));
+        // Enforced discovery uses the preflight projection directly.
+        Func<string?, string?>? lookup = request.ResourceInputs is not null
+            ? state.FindTargetEvaluation
+            : state.GetPassiveEvaluationLookup(inputs, afterInlineBuild);
         var refreshed = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
-            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token,
-            usePreflight ? state.FindTargetEvaluation : null);
+            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token, lookup);
         if (plan is not null && (refreshed.Count != 1
             || CoverageRunTestHosts.TryReadPlan(refreshed[0]) is not { } actual
             || !actual.Hosts.SequenceEqual(plan.Hosts)

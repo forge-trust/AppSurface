@@ -14,9 +14,17 @@ For eligible split projects, identifiable standard xUnit v2 `MemberData` and `Cl
 
 Without a capacity limit, [resource discovery](./CoverageRunResources.cs) can read the current
 [driver preflight](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRunDrivers.cs) response when the framework,
-ordered MSBuild properties and child environment agree. A different projection or a missing response
-requires a separate SDK query. An inline build may rewrite the project or its imports, so its final
-resource query cannot reuse a pre-build response. Explicit builds still get a fresh preflight.
+ordered MSBuild properties and child environment agree. With an explicit framework, resource
+discovery also sets the framework on its outer query. It can use the selected inner response
+for both queries when the selector is the final property in both projections. A different
+property order, an environment change or a missing target requires a separate SDK query.
+
+A build can rewrite the project, its imports or its runsettings. When the
+[reload policy](./CoverageReloadPlan.cs) requires a separate build, the [coverage workflow](../../Cli/ForgeTrust.AppSurface.Cli/CoverageRun.cs)
+replaces the project's retained evaluations only after the entire post-build check succeeds.
+The test runs with `--no-build`, so the final resource pass can read those fresh responses and
+inspect the built assembly. A build inside `dotnet test` has no such check and cannot reuse
+pre-build responses for a projected query. Explicit builds still get a fresh preflight.
 
 The built-in in-process Evidence producer creates its own request and retains the empty-map default. It does not inherit CLI arguments or producer-policy settings. An EvidenceHost wrapper that invokes the CLI can pass `--resource-capacity` through to that coverage command. The [Evidence producer guide](../ForgeTrust.AppSurface.Evidence.Cli/README.md) describes its independent configuration surface. This internal request property and dispatcher do not add a consumer API or an Evidence policy field.
 

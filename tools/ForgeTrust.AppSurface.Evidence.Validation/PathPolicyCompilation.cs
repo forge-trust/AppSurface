@@ -172,29 +172,30 @@ internal static partial class PathPolicyCompilation
             var collectSources = expandedProjectPaths.Count > 0 || expandedSourcePaths.Count > 0;
             scriptCandidates = EnumerateFileBasedEntries(snapshotRoot, collectSources ? snapshotSources : null, cancellationToken);
         }
-        // In a full head scan, every requested script is an owner even when its sources
-        // are supplied only by build targets. Filtered predecessors keep their own selection.
-        var expandedScriptPaths = scriptCandidates.Where(path => expandedSourcePaths.Contains(path)
-            || options.SolutionBuild is { IsShared: true } && requestedByFullPath.ContainsKey(path)).ToHashSet(PathComparer);
-        var scriptSelections = new List<string>();
+
+        // Both discovery paths return candidates in compiler order. Retain that order through selection.
+        var scriptSelections = new List<(string Path, bool IsExpanded)>();
         options.ReportProgress?.Invoke($"evaluating {scriptCandidates.Length} file-based entries");
         foreach (var scriptPath in scriptCandidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            // This entry is already requested with its full include set. Neither
-            // Compile nor ProjectReference discovery can change its selection.
-            if (allProjectsSelected && expandedScriptPaths.Contains(scriptPath) && requestedByFullPath.ContainsKey(scriptPath))
+            // A full head scan includes even sources supplied only by build targets.
+            // Filtered predecessors retain their own selection.
+            var isRequested = requestedByFullPath.ContainsKey(scriptPath);
+            var isExpanded = expandedSourcePaths.Contains(scriptPath)
+                || options.SolutionBuild is { IsShared: true } && isRequested;
+            var canSkipEvaluation = allProjectsSelected && isRequested && isExpanded;
+            if (!canSkipEvaluation)
             {
-                scriptSelections.Add(scriptPath);
-                continue;
+                var evaluation = await EvaluateScriptAsync(workspace, scriptPath, cancellationToken)
+                    .ConfigureAwait(false);
+                unclaimed.ExceptWith(evaluation.CompilePaths);
+                isExpanded = isExpanded || evaluation.ProjectReferences.Any(expandedProjectPaths.Contains);
+                if (!isExpanded && !evaluation.CompilePaths.Any(requestedByFullPath.ContainsKey))
+                    continue;
             }
-            var evaluation = await EvaluateScriptAsync(workspace, scriptPath, cancellationToken)
-                .ConfigureAwait(false);
-            unclaimed.ExceptWith(evaluation.CompilePaths);
-            if (evaluation.ProjectReferences.Any(expandedProjectPaths.Contains))
-                expandedScriptPaths.Add(scriptPath);
-            if (expandedScriptPaths.Contains(scriptPath) || evaluation.CompilePaths.Any(requestedByFullPath.ContainsKey))
-                scriptSelections.Add(scriptPath);
+
+            scriptSelections.Add((scriptPath, isExpanded));
         }
 
         var fixtures = new Dictionary<string, string>(PathComparer);
@@ -228,10 +229,9 @@ internal static partial class PathPolicyCompilation
             AddOwnedContexts(selected, loaded, result, selection.IsExpanded);
         }
 
-        foreach (var scriptPath in scriptSelections.OrderBy(path => path, PathComparer))
+        foreach (var (scriptPath, isExpanded) in scriptSelections)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var isExpanded = expandedScriptPaths.Contains(scriptPath);
             var loaded = await LoadScriptContextAsync(workspace, scriptPath, cancellationToken)
                 .ConfigureAwait(false);
             var selected = SelectCompilerSources(loaded.CompilerSourcePaths, requestedByFullPath, snapshotRoot, snapshotSources, isExpanded);
@@ -1012,11 +1012,15 @@ internal static partial class PathPolicyCompilation
 /// <summary>Supplies project-specific SDK arguments for one snapshot and build configuration.</summary>
 /// <param name="docsOverlayPath">Absolute path to the committed Docs project-reference overlay. Null uses the generated Docs feed.</param>
 /// <param name="compatibilityInputs">Prepares verified Config feeds once per snapshot that needs them.</param>
+/// <param name="copyHistorical">Optional isolated copy of the same comparison's verified historical feed.
+/// Supply only for the base scan. Candidate fixtures always use the snapshot-specific provider.</param>
 internal sealed class PathPolicyProjectSettings(
     string? docsOverlayPath = null,
-    Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? compatibilityInputs = null)
+    Func<CancellationToken, Task<PathPolicyCompatibilityInputs>>? compatibilityInputs = null,
+    Func<PathPolicyCompatibilityInputs>? copyHistorical = null)
 {
     private Task<PathPolicyCompatibilityInputs>? _preparedCompatibilityInputs;
+    private PathPolicyCompatibilityInputs? _historical;
 
     /// <summary>Raw head overlay passed to the SDK inventory worker. Null keeps ordinary package discovery.</summary>
     internal string? DocsOverlayPath { get; } = docsOverlayPath;
@@ -1053,8 +1057,14 @@ internal sealed class PathPolicyProjectSettings(
     /// <remarks>Call after inventory and before ordering restores. Scoped checks use the same provider on demand.</remarks>
     internal async Task PrepareCompatibilityAsync(IEnumerable<string> projects, CancellationToken cancellationToken)
     {
-        if (projects.FirstOrDefault(PathPolicyCompatibilityInputs.AppliesTo) is { } project)
+        // A candidate build already produces both families. Prefer that single preparation
+        // regardless of owner order. Historical-only scans can use the copy on first restore.
+        if (projects.FirstOrDefault(NeedsPackageBuild) is { } project)
             await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
+
+        bool NeedsPackageBuild(string path) =>
+            PathPolicyCompatibilityInputs.GetConfigPackageFamily(path) is { } family
+            && (family != PathPolicyFixturePackages.ConfigHistorical || copyHistorical is null);
     }
 
     private Task<PathPolicyCompatibilityInputs> GetCompatibilityInputsAsync(string project, CancellationToken cancellationToken) =>
@@ -1076,7 +1086,12 @@ internal sealed class PathPolicyProjectSettings(
         IReadOnlyList<string>? resolved = null;
         if (configFamily is not null)
         {
-            var inputs = await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
+            // Keep the same cache and lock for an ordering restore and its capture, even if a
+            // late candidate requested a snapshot build between the two.
+            var inputs = configFamily == PathPolicyFixturePackages.ConfigHistorical && copyHistorical is not null
+                && (_historical is not null || _preparedCompatibilityInputs is null)
+                ? _historical ??= copyHistorical()
+                : await GetCompatibilityInputsAsync(project, cancellationToken).ConfigureAwait(false);
             resolved = inputs.GetRestoreArguments(project);
         }
         else if (RequiresDocsFeed(family))

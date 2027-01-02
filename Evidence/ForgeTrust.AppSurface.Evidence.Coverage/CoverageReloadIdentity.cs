@@ -48,7 +48,7 @@ internal sealed class CoverageReloadIdentity
             "msbuild", projectPath, "-getProperty:" + CoverageArtifactSettings.EvaluationProperties,
             $"-property:Configuration={configuration}", "-nologo",
         };
-        if (framework is not null) arguments.Add($"-property:TargetFramework={framework}");
+        if (framework is not null) arguments.Add(CoverageReloadArguments.FrameworkProperty(framework));
         return arguments;
     }
 
