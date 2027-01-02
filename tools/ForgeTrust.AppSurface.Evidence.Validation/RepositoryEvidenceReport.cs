@@ -88,9 +88,10 @@ internal sealed class RepositoryEvidenceReport(string scope, EvidencePlan plan, 
     /// <remarks>Separate output names prevent a failed or cancelled step from exposing a success as its failure report.</remarks>
     internal async Task PublishAsync(string? githubOutput, string? summaryPath)
     {
+        // Keep the report identical on legacy Windows consoles and in the UTF-8 GitHub output file.
         var (output, result) = Stage == VerificationStage.Verified && _boundManifest is { } accepted
-            ? ("verified_report", $"**Verified for `{scope}` only** — `{accepted.ClaimKind}`")
-            : ("rejected_report", $"**No verified claim for `{scope}`** — {FailureReason}");
+            ? ("verified_report", $"**Verified for `{scope}` only** - `{accepted.ClaimKind}`")
+            : ("rejected_report", $"**No verified claim for `{scope}`** - {FailureReason}");
         if (_boundManifest is { } manifest) result += ManifestDetails(manifest);
         if (summaryPath is not null)
         {
@@ -118,7 +119,7 @@ internal sealed class RepositoryEvidenceReport(string scope, EvidencePlan plan, 
         var ids = values.Take(MaximumDisplayedIds + 1).ToArray();
         if (ids.Length == 0) return "none";
         return string.Join(", ", ids.Take(MaximumDisplayedIds).Select(Identifier))
-            + (ids.Length > MaximumDisplayedIds ? " … (list truncated)" : "");
+            + (ids.Length > MaximumDisplayedIds ? " (list truncated)" : "");
     }
 
     private static string Identifier(string id) =>

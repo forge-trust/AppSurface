@@ -909,6 +909,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         Assert.Contains("`rule-16`", summary);
         Assert.DoesNotContain("`rule-17`", summary);
         Assert.Contains("list truncated", summary);
+        Assert.True(Ascii.IsValid(summary), "List truncation must survive non-UTF-8 consoles.");
         Assert.Contains(obligation.Id, summary);
     }
 
@@ -1299,6 +1300,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
         await File.WriteAllTextAsync(github, "existing=value\n");
         var (exit, report, _) = await RunNativeVerifierAsync(plan, manifest, artifactRoot, github);
         Assert.Equal(expectedExit, exit);
+        Assert.True(Ascii.IsValid(report), "Console and GitHub output must agree even on legacy Windows code pages.");
         var field = expectedExit == 0 ? "verified_report" : "rejected_report";
         Assert.Equal($"existing=value\n{field}<<END_EVIDENCE\n{report}\nEND_EVIDENCE\n", await File.ReadAllTextAsync(github));
         Assert.Contains(plan.PlanDigest, report);
