@@ -592,7 +592,7 @@ internal static class Program
                 }
             }
             """).ConfigureAwait(false);
-        await File.WriteAllTextAsync(Path.Join(tests, "Branchy.Tests.csproj"), """
+        const string testProjectXml = """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
@@ -612,7 +612,8 @@ internal static class Program
                 <ProjectReference Include="../Branchy/Branchy.csproj" />
               </ItemGroup>
             </Project>
-            """).ConfigureAwait(false);
+            """;
+        await File.WriteAllTextAsync(Path.Join(tests, "Branchy.Tests.csproj"), testProjectXml).ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Join(tests, "DecisionTests.cs"), """
             using Branchy;
             using Xunit;
@@ -631,27 +632,7 @@ internal static class Program
             }
             """).ConfigureAwait(false);
 
-        await File.WriteAllTextAsync(Path.Join(nativeTests, "Branchy.Native.Tests.csproj"), """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net10.0</TargetFramework>
-                <ImplicitUsings>enable</ImplicitUsings>
-                <Nullable>enable</Nullable>
-                <IsPackable>false</IsPackable>
-                <IsTestProject>true</IsTestProject>
-              </PropertyGroup>
-              <ItemGroup>
-                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
-                <PackageReference Include="coverlet.collector" Version="10.0.1" PrivateAssets="all" />
-                <PackageReference Include="xunit" Version="2.9.3" />
-                <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" PrivateAssets="all" />
-                <PackageReference Include="JunitXml.TestLogger" Version="8.1.0" PrivateAssets="all" />
-              </ItemGroup>
-              <ItemGroup>
-                <ProjectReference Include="../Branchy/Branchy.csproj" />
-              </ItemGroup>
-            </Project>
-            """).ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Join(nativeTests, "Branchy.Native.Tests.csproj"), testProjectXml).ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Join(nativeTests, "NativeDecisionTests.cs"), """
             using Branchy;
             using Xunit;
