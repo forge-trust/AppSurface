@@ -828,7 +828,7 @@
         "type": "Project",
         "dependencies": {
           "ForgeTrust.AppSurface.Web.OpenApi": "[0.1.0, )",
-          "Scalar.AspNetCore": "[2.21.0, )"
+          "Scalar.AspNetCore": "[3.6.0, )"
         }
       },
       "manydependencyinjectioncontrollers": {
@@ -934,9 +934,9 @@
       },
       "Scalar.AspNetCore": {
         "type": "CentralTransitive",
-        "requested": "[2.21.0, )",
-        "resolved": "2.21.0",
-        "contentHash": "pDaxW7B1HqQIU5T64Jn1Txn2JKyVqoOvskCAqTb/lffZyUS8hBxhxmOkJum4wbzFmhc2LsKULVQ/4GDHLb7yjQ=="
+        "requested": "[3.6.0, )",
+        "resolved": "3.6.0",
+        "contentHash": "pgxaNOG0zXCKE7JpyiIAHUkfn/azr1X8WR3dDYMacfEmQvBLoj/+TZAtp2ShiyMMXzGtpuPaRqKVvpl7wc+t5A=="
       },
       "Volo.Abp.AspNetCore.Mvc": {
         "type": "CentralTransitive",

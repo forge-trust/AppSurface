@@ -25,7 +25,7 @@ acceptance; external provider effects remain governed by the Work registration's
 Historically, this workload also executes against
 `postgres:17.5@sha256:aadf2c0696f5ef357aa7a68da995137f0cf17bad0bf6e1f17de06ae5c769b302` for preserved proof evidence.
 Current default strict verification uses
-`postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877`.
+`postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084`.
 
 Run the proof from the repository root:
 

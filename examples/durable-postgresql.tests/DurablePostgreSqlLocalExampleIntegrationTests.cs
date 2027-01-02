@@ -26,7 +26,7 @@ public sealed class DurablePostgreSqlLocalExampleIntegrationTests
     private const string RetentionOperatorPassword = "durable-retention-test-password";
     private const string RoleRecipeContainerPath = "/tmp/configure-postgresql-roles.sql";
     private const string PostgreSqlImage =
-        "postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877";
+        "postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084";
 
     [Fact]
     public async Task Commands_bootstrap_and_verify_the_restricted_local_postgresql_proof()

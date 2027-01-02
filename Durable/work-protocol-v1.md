@@ -182,7 +182,7 @@ but exclude connection strings, credentials, parameter values, payloads, and pro
 
 ## Scale and contention gates
 
-The strict PostgreSQL verification gate uses PostgreSQL 16.5 via `postgres:16.5@sha256:53f3e608f9475ce120ced2d0f430b89458d7faa28530e0b0977a6af64d294877` and must prove all of the following:
+The strict PostgreSQL verification gate uses PostgreSQL 16.16 via `postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084` and must prove all of the following:
 
 - registry-scoped Work discovery uses `discover_work_dispatch` and `ix_work_contract_dispatch_lookup` across 100,000
   Work/dispatch rows in 100 scopes;
