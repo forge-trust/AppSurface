@@ -137,7 +137,7 @@ internal static class CoverageHistoryData
         // OpenEntryStream replaces SharpCompress's central header with the local header.
         var method = entry.CompressionType;
         var size = checked((int)entry.Size);
-        var crc = unchecked((uint)entry.Crc);
+        var crc = entry.Crc;
         if (method != CompressionType.None && TimingDecoders.GetProvider(method) is null)
         {
             throw new InvalidDataException("timings.json uses a ZIP compression method Python does not support.");
@@ -162,6 +162,7 @@ internal static class CoverageHistoryData
             throw new InvalidDataException("timings.json exceeds its declared size.");
         }
 
+        // A missing CRC must fail comparison even when the computed checksum is zero.
         if (Crc32(contents) != crc)
         {
             throw new InvalidDataException("ZIP timings.json CRC does not match.");

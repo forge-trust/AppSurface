@@ -12,9 +12,22 @@ internal static class CoverageEvidenceFixture
 
     /// <summary>Completes each lease and writes synthetic collector and optional JUnit output.</summary>
     /// <param name="projectPath">Single project returned by solution listing.</param>
-    /// <param name="onTestInvocation">Optional mutation after counting each test invocation and before writing its results.</param>
-    internal sealed class ProcessRunner(string projectPath, Action? onTestInvocation = null) : ICoverageRunProcessRunner
+    /// <param name="onTestInvocationAsync">Optional work to await after counting a test command and before writing its results.</param>
+    internal sealed class ProcessRunner(string projectPath, Func<CancellationToken, Task>? onTestInvocationAsync = null)
+        : ICoverageRunProcessRunner
     {
+        /// <summary>Runs a synchronous fixture mutation before writing the test results.</summary>
+        /// <param name="projectPath">Single project returned by solution listing.</param>
+        /// <param name="onTestInvocation">Mutation to apply for each test command.</param>
+        internal ProcessRunner(string projectPath, Action onTestInvocation)
+            : this(projectPath, _ =>
+            {
+                onTestInvocation();
+                return Task.CompletedTask;
+            })
+        {
+        }
+
         /// <summary>Number of commands, including project discovery and evaluation.</summary>
         internal int InvocationCount { get; private set; }
 
@@ -36,7 +49,8 @@ internal static class CoverageEvidenceFixture
             if (request.Arguments[0] == "test")
             {
                 TestInvocationCount++;
-                onTestInvocation?.Invoke();
+                if (onTestInvocationAsync is not null)
+                    await onTestInvocationAsync(cancellationToken);
                 var resultIndex = request.Arguments.ToList().IndexOf("--results-directory");
                 var raw = TestPathUtils.PathUnder(request.Arguments[resultIndex + 1], "collector");
                 Directory.CreateDirectory(raw);

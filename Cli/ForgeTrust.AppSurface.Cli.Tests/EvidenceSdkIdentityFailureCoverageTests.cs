@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Cli;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Coverage;
@@ -14,7 +15,10 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 [Trait("TestHost", "evidence-reuse")]
 public sealed class EvidenceSdkIdentityFailureCoverageTests
 {
+    private static readonly TimeSpan ReadinessPollInterval = TimeSpan.FromMilliseconds(20);
+
     // These tests wait for a successful handoff, including publication on slower Windows runners.
+    private static readonly TimeSpan ContendedRunReadinessTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ContendedReceiptWait = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan ContendedRunWatchdog = TimeSpan.FromSeconds(45);
 
@@ -55,7 +59,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             while (!File.Exists(pid) && !running.IsCompleted)
             {
                 // gstack-timing-ok: wait for the real SDK probe to reach its blocking operation.
-                await Task.Delay(TimeSpan.FromMilliseconds(20), watchdog.Token);
+                await Task.Delay(ReadinessPollInterval, watchdog.Token);
             }
             Assert.True(File.Exists(pid));
             ExpireSdkDeadline(clock, running);
@@ -101,7 +105,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             while (!File.Exists(childPid) || !File.Exists(rootPid))
             {
                 // gstack-timing-ok: readiness waits for published PIDs, not elapsed-time evidence.
-                await Task.Delay(TimeSpan.FromMilliseconds(20), readiness.Token);
+                await Task.Delay(ReadinessPollInterval, readiness.Token);
             }
             child = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(childPid, readiness.Token)));
             try
@@ -301,14 +305,10 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         using var fixture = new SdkProcessFixture(repository.Root, "stable");
         var producerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseProducer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var testCalls = 0;
-        var resolver = Resolver(out var runner, fixture.ExecutablePath, () =>
+        var resolver = Resolver(out var runner, fixture.ExecutablePath, async cancellationToken =>
         {
-            if (Interlocked.Increment(ref testCalls) == 1)
-            {
-                producerEntered.TrySetResult();
-                releaseProducer.Task.GetAwaiter().GetResult();
-            }
+            if (producerEntered.TrySetResult())
+                await releaseProducer.Task.WaitAsync(cancellationToken);
         });
         Task<EvidenceReuseRunResult>? first = null;
         Task<EvidenceReuseRunResult>? waiting = null;
@@ -317,9 +317,11 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
         try
         {
             first = RunAsync("first", TextWriter.Null);
-            await producerEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await producerEntered.Task.WaitAsync(ContendedRunReadinessTimeout);
             waiting = RunAsync("waiting", diagnosticWriter);
 
+            // SDK discovery and key preparation precede the store's five-second progress interval.
+            await WaitForSecondReservationAsync(store, waiting);
             var progress = await waitingProgress.WaitAsync(TimeSpan.FromSeconds(9));
             Assert.StartsWith("reuse.waiting key=", progress, StringComparison.Ordinal);
             Assert.False(releaseProducer.Task.IsCompleted);
@@ -349,6 +351,38 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             if (task is null) return;
             try { await task.WaitAsync(ContendedRunWatchdog); }
             catch (Exception) when (task.IsCompleted) { }
+        }
+    }
+
+    private static async Task WaitForSecondReservationAsync(string store, Task<EvidenceReuseRunResult> waiting)
+    {
+        using var readiness = new CancellationTokenSource(ContendedRunReadinessTimeout);
+        while (!waiting.IsCompleted)
+        {
+            if (HasSecondReservation(store)) return;
+
+            // gstack-timing-ok: bounded readiness poll for the second reservation on this key.
+            await Task.Delay(ReadinessPollInterval, readiness.Token);
+        }
+
+        AssertContendedRunPassed(await waiting);
+        Assert.Fail("The waiter completed before reserving the held receipt key.");
+    }
+
+    private static bool HasSecondReservation(string store)
+    {
+        try
+        {
+            // Read under the shared lease so the waiter can replace the index on Windows between polls.
+            using var lease = CoverageArtifactOperationLease.Acquire(store, exclusive: false);
+            using var stream = File.OpenRead(TestPathUtils.PathUnder(store, "quota-index.json"));
+            var index = JsonSerializer.Deserialize<EvidenceReceiptQuotaIndex>(stream);
+            Assert.NotNull(index);
+            return Assert.Single(index.Entries).EssentialReservationIds is { Count: 2 };
+        }
+        catch (CoverageExecutionException exception) when (CoverageArtifactOperationLease.IsContention(exception))
+        {
+            return false;
         }
     }
 
@@ -390,7 +424,7 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
             {
                 deadline.Token.ThrowIfCancellationRequested();
                 // gstack-timing-ok: bounded readiness poll for the actual SDK query, not elapsed-time evidence.
-                await Task.Delay(TimeSpan.FromMilliseconds(20), deadline.Token);
+                await Task.Delay(ReadinessPollInterval, deadline.Token);
             }
             query = Process.GetProcessById(int.Parse(await File.ReadAllTextAsync(pid, deadline.Token)));
             Assert.False(explaining.IsCompleted);
@@ -445,9 +479,9 @@ public sealed class EvidenceSdkIdentityFailureCoverageTests
     }
 
     private static EvidenceReuseExecutionResolver Resolver(out CoverageEvidenceFixture.ProcessRunner runner,
-        string? executable = null, Action? onTestInvocation = null, TimeProvider? sdkClock = null)
+        string? executable = null, Func<CancellationToken, Task>? onTestInvocationAsync = null, TimeProvider? sdkClock = null)
     {
-        runner = new("tests/Sample.Tests/Sample.Tests.csproj", onTestInvocation);
+        runner = new("tests/Sample.Tests/Sample.Tests.csproj", onTestInvocationAsync);
         return new(new CoverageEvidenceProducer(new CoverageEvidenceExecutionWorkflow(new CoverageRunWorkflow(
             runner, new CoverageEvidenceFixture.ReportGenerator(), TimeProvider.System))), executable, sdkClock);
     }

@@ -1300,13 +1300,14 @@ On Ubuntu, a separate comparison measured Python's ZIP behavior against the .NET
 `ZipArchive` reader. Python accepts stored, deflate, BZIP2 and LZMA, while `ZipArchive` rejects BZIP2 and
 LZMA and accepts method 9, which Python rejects. The production file app's sole ZIP reader is the
 [SharpCompress implementation](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/CoverageHistoryData.cs),
-using the [exact SharpCompress 0.50.12 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props)
-to address the [Zip64 reader advisory](https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg).
+using the [exact SharpCompress 0.51.0 pin](https://github.com/forge-trust/AppSurface/blob/main/Directory.Packages.props).
+This version retains the fix for the [Zip64 reader advisory](https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg).
 Its resolved [file-app package graph](https://github.com/forge-trust/AppSurface/blob/main/.github/scripts/packages.lock.json)
 contains no `net10.0` transitive package entries. The SharpCompress reader explicitly limits ZIP methods
 to the Python-supported set before decoding, so method 9 remains invalid. Stored and deflate archives remain
 supported. The local entry must match the selected directory entry's name, method and uncompressed
 size. The helper checks the decoded bytes against the directory entry's CRC before restoring them.
+A missing CRC fails validation. A CRC of zero is valid when the computed checksum is also zero.
 
 Run the offline [contracts](https://github.com/forge-trust/AppSurface/blob/main/tests/coverage-schedule-history/contracts.cs)
 from the repository root with the SDK pinned by

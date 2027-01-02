@@ -145,7 +145,7 @@ public sealed class CoverageResourceCommandFixture : IAsyncLifetime
               <ItemGroup>
                 <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
                 <PackageReference Include="xunit" Version="2.9.3" />
-                <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+                <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
                 <PackageReference Include="coverlet.collector" Version="10.0.1" />
                 <PackageReference Include="JunitXml.TestLogger" Version="8.1.0" />
                 <ProjectReference Include="../subject/Subject.csproj" />
