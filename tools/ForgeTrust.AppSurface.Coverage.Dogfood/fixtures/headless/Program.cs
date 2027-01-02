@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using ForgeTrust.AppSurface.Core;
 using ForgeTrust.AppSurface.Coverage;
 
 internal static class Program
@@ -613,7 +614,8 @@ internal static class Program
               </ItemGroup>
             </Project>
             """;
-        await File.WriteAllTextAsync(Path.Join(tests, "Branchy.Tests.csproj"), testProjectXml).ConfigureAwait(false);
+        await File.WriteAllTextAsync(PathUtils.PathUnder(tests, "Branchy.Tests.csproj"), testProjectXml)
+            .ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Join(tests, "DecisionTests.cs"), """
             using Branchy;
             using Xunit;
@@ -632,7 +634,8 @@ internal static class Program
             }
             """).ConfigureAwait(false);
 
-        await File.WriteAllTextAsync(Path.Join(nativeTests, "Branchy.Native.Tests.csproj"), testProjectXml).ConfigureAwait(false);
+        await File.WriteAllTextAsync(PathUtils.PathUnder(nativeTests, "Branchy.Native.Tests.csproj"), testProjectXml)
+            .ConfigureAwait(false);
         await File.WriteAllTextAsync(Path.Join(nativeTests, "NativeDecisionTests.cs"), """
             using Branchy;
             using Xunit;
