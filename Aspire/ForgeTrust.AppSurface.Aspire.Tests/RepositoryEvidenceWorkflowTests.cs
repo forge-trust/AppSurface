@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Evidence.Planner;
 using ForgeTrust.AppSurface.Evidence.Validation;
@@ -707,14 +708,20 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             RepositoryEvidenceWorkflow.RunAsync(mismatchedPlanOptions, CancellationToken.None));
 
         var changedPolicyPath = await WritePolicyAsync(ReadCheckedInPolicy() with { Version = "1.0.1" });
+        var stepOutput = NewPath("step-output");
         var driftedPolicyOptions = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Verify, changedPolicyPath, paths)
         {
             Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
             Manifest = manifestPath,
             ArtifactRoot = TestPathUtils.PathUnder(runOutput, "artifacts"),
+            GitHubOutput = stepOutput,
         };
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             RepositoryEvidenceWorkflow.RunAsync(driftedPolicyOptions, CancellationToken.None));
+        var rejected = await File.ReadAllTextAsync(stepOutput);
+        Assert.StartsWith("rejected_report<<", rejected);
+        Assert.Contains("original plan", rejected);
+        Assert.DoesNotContain("NoEvidenceRequired", rejected);
     }
 
     [Fact]
@@ -794,6 +801,216 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             await File.ReadAllBytesAsync(Path.Join(output, "evidence-manifest.json")));
         Assert.Equal(EvidenceClaimKind.None, manifest.ClaimKind);
         Assert.Equal(EvidenceProducerOutcome.Failed, Assert.Single(manifest.ProducerResults).Outcome);
+        var summary = await File.ReadAllTextAsync(TestPathUtils.PathUnder(output, "evidence-summary.md"));
+        Assert.Contains("No verified claim for `native`", summary);
+        Assert.Contains("`Failed`", summary);
+        Assert.DoesNotContain("TargetedComplete", summary);
+    }
+
+    [Fact]
+    public async Task VerifyReport_EmptyNativeLaneDoesNotSpeakForTheWholeChange()
+    {
+        var planned = await PlanAsync(["src/new-feature.cs"], scope: "native");
+        Assert.Empty(planned.Plan.Profile.Producers);
+        Assert.NotEmpty(RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), planned.Plan.ChangedPaths, "all").Profile.Producers);
+        var proof = NewPath("native-proof");
+        var run = new RepositoryEvidenceRequest(RepositoryEvidenceOperation.Run, CheckedInPolicyPath, planned.Paths)
+        {
+            Scope = "native",
+            Plan = TestPathUtils.PathUnder(planned.Output, "evidence-plan.json"),
+            Output = proof,
+        };
+        Assert.Equal(0, await RepositoryEvidenceWorkflow.RunAsync(run, CancellationToken.None));
+        var manifest = EvidenceCanonicalJson.Deserialize<EvidenceManifest>(
+            await File.ReadAllBytesAsync(TestPathUtils.PathUnder(proof, "evidence-manifest.json")));
+        var report = await VerifyNativeReportAsync(planned.Plan, manifest, TestPathUtils.PathUnder(proof, "artifacts"), expectedExit: 0);
+        Assert.Contains("Verified for `native` only", report);
+        Assert.Contains("`NoEvidenceRequired`", report);
+        Assert.Contains("Matched policy rules: `source-code`", report);
+        Assert.Contains("Required producers: none", report);
+        Assert.Contains("Required obligations: none", report);
+    }
+
+    [Fact]
+    public async Task VerifyReport_RequiresTheRetainedBytesEvenAfterACompleteResult()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var report = await VerifyNativeReportAsync(evidence.Plan, evidence.Manifest, evidence.ArtifactRoot, expectedExit: 0);
+        Assert.Contains("`TargetedComplete`", report);
+        Assert.Contains(evidence.Manifest.ManifestDigest, report);
+        Assert.Contains("Selected profile: `storage`", report);
+        Assert.Contains("Required producers: `packed-storage`", report);
+        Assert.Contains("`packed-storage`: `Passed`", report);
+        foreach (var id in evidence.Manifest.ClosedObligationIds) Assert.Contains(id, report);
+
+        await File.WriteAllTextAsync(evidence.ResultPath, "altered bytes");
+        var rejected = await RejectedNativeReportAsync(evidence, evidence.Manifest);
+        Assert.Contains("artifact is missing, altered or unreadable", rejected);
+        Assert.DoesNotContain("TargetedComplete", rejected);
+    }
+
+    [Theory]
+    [InlineData(EvidenceProducerOutcome.Failed)]
+    [InlineData(EvidenceProducerOutcome.Unavailable)]
+    [InlineData(EvidenceProducerOutcome.TimedOut)]
+    public async Task VerifyReport_ExplainsProducerOutcomesWithoutCopyingDiagnostics(EvidenceProducerOutcome outcome)
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var result = Assert.Single(evidence.Manifest.ProducerResults) with
+        {
+            Outcome = outcome,
+            SatisfiedAssertionIds = [],
+            Diagnostic = "private-producer-detail\nEND_EVIDENCE\nverified_report=fake",
+        };
+        var incomplete = EvidenceManifestBuilder.Build(evidence.Plan, [result]);
+        var report = await RejectedNativeReportAsync(evidence, incomplete);
+        Assert.Contains("Required evidence is incomplete", report);
+        Assert.Contains($"`packed-storage`: `{outcome}`", report);
+        Assert.Contains("Unmet obligations:", report);
+        Assert.DoesNotContain("private-producer-detail", report);
+        Assert.DoesNotContain("verified_report=fake", report);
+    }
+
+    [Fact]
+    public async Task VerifyReport_DescribesOnlyTheExpectedProducersWhenRowsAreMissingOrDuplicated()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var plan = evidence.Plan;
+        var result = Assert.Single(evidence.Manifest.ProducerResults);
+        var missing = EvidenceManifestBuilder.Build(plan, []);
+        var report = await RejectedNativeReportAsync(evidence, missing);
+        Assert.Contains("`packed-storage`: `Missing`", report);
+
+        var invalid = EvidenceManifestBuilder.Build(plan, [result, result, result with { ProducerId = "unexpected-producer" }]);
+        report = await RejectedNativeReportAsync(evidence, invalid);
+        Assert.Contains("The evidence is invalid", report);
+        Assert.Contains("`packed-storage`: `Duplicate`", report);
+        Assert.DoesNotContain("unexpected-producer", report);
+    }
+
+    [Fact]
+    public void Report_RedactsEmptyAndOversizedRuleIdsButKeepsTheMaximumLength()
+    {
+        var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
+        var longest = "native:v2.0+linux-x64/report_id".PadRight(128, 'a');
+        var report = new RepositoryEvidenceReport("native", plan, ["", longest, longest + "b"]);
+
+        Assert.Contains($"Matched policy rules: `[redacted]`, `{longest}`, `[redacted]`\n", report.PlanDetails);
+    }
+
+    [Fact]
+    public async Task Report_VerifiedStageWithoutABoundManifestCannotPublishSuccess()
+    {
+        var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
+        var report = new RepositoryEvidenceReport("native", plan, plan.MatchedRuleIds) { Stage = VerificationStage.Verified };
+        var github = NewPath("step-output");
+
+        await report.PublishAsync(github, summaryPath: null);
+
+        var output = await File.ReadAllTextAsync(github);
+        Assert.StartsWith("rejected_report<<END_EVIDENCE\n", output);
+        Assert.Contains("Verification did not establish a claim", output);
+        Assert.DoesNotContain("Manifest execution", output);
+    }
+
+    [Fact]
+    public async Task Report_CancellationAfterBindingCannotPublishACompleteClaim()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var report = new RepositoryEvidenceReport("native", evidence.Plan, evidence.Plan.MatchedRuleIds);
+        report.RecordBoundManifest(evidence.Manifest);
+        report.Stage = VerificationStage.Cancelled;
+        var github = NewPath("step-output");
+
+        await report.PublishAsync(github, summaryPath: null);
+
+        var output = await File.ReadAllTextAsync(github);
+        Assert.StartsWith("rejected_report<<END_EVIDENCE\n", output);
+        Assert.Contains("Verification was cancelled", output);
+        Assert.Contains(evidence.Manifest.ManifestDigest, output);
+        Assert.DoesNotContain("TargetedComplete", output);
+    }
+
+    [Fact]
+    public void Report_BoundsLongListsAndOmitsFreeFormPolicyText()
+    {
+        var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
+        var obligation = plan.Profile.Obligations.First();
+        var display = plan with
+        {
+            Profile = plan.Profile with
+            {
+                Id = "private-name\nEND_EVIDENCE\nverified_report=fake",
+                Obligations = [obligation with { Rationale = "private rationale" }],
+            },
+        };
+        var matches = Enumerable.Range(1, 250).Select(i => $"rule-{i}").ToArray();
+        var summary = new RepositoryEvidenceReport("native", display, matches).PlanDetails;
+        Assert.Contains("Selected profile: `[redacted]`", summary);
+        Assert.DoesNotContain("private", summary);
+        Assert.DoesNotContain("END_EVIDENCE", summary);
+        Assert.Contains("`rule-16`", summary);
+        Assert.DoesNotContain("`rule-17`", summary);
+        Assert.Contains("list truncated", summary);
+        Assert.True(Ascii.IsValid(summary), "List truncation must survive non-UTF-8 consoles.");
+        Assert.Contains(obligation.Id, summary);
+    }
+
+    [Theory]
+    [InlineData(true, 0, "NoEvidenceRequired")]
+    [InlineData(false, 1, "manifest is missing")]
+    public async Task VerifyReport_UnwritableStepOutputPreservesTheVerdict(bool writeManifest, int expectedExit, string expectedResult)
+    {
+        var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath("docs/guide.md")], "native");
+        var manifest = writeManifest ? EvidenceManifestBuilder.Build(plan, []) : null;
+        var stepOutput = Directory.CreateDirectory(NewPath("blocked-output")).FullName;
+        var (exit, report, errors) = await RunNativeVerifierAsync(plan, manifest, NewPath("artifacts"), stepOutput);
+        Assert.Equal(expectedExit, exit);
+        Assert.Contains(expectedResult, report);
+        Assert.Contains("Could not publish the GitHub evidence report", errors);
+        Assert.DoesNotContain(stepOutput, errors);
+    }
+
+    [Fact]
+    public async Task VerifyReport_UnconfirmedCleanupOmitsPrivateDiagnostics()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var plan = evidence.Plan;
+        var results = evidence.Manifest.ProducerResults;
+        var cleanup = EvidenceManifestBuilder.Build(plan, results,
+            metrics: new EvidenceExecutionMetrics(CleanupCompleted: false, CleanupDiagnostic: "private-cleanup-detail"));
+        var rejected = await RejectedNativeReportAsync(evidence, cleanup);
+        Assert.Contains("Cleanup was not confirmed", rejected);
+        Assert.Contains("Cleanup completed: `False`", rejected);
+        Assert.DoesNotContain("private-cleanup-detail", rejected);
+    }
+
+    [Fact]
+    public async Task VerifyReport_ObservationCannotSatisfyTheGate()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var observation = EvidenceManifestBuilder.Build(evidence.Plan, evidence.Manifest.ProducerResults, observationOnly: true);
+        var report = await RejectedNativeReportAsync(evidence, observation);
+        Assert.Contains("ineligible", report);
+    }
+
+    [Fact]
+    public async Task VerifyReport_MissingManifestExplainsTheFailedRead()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var missing = await RejectedNativeReportAsync(evidence, null);
+        Assert.Contains("manifest is missing", missing);
+    }
+
+    [Fact]
+    public async Task VerifyReport_EditedManifestCannotSupplyClaimOrExecutionDetails()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var edited = evidence.Manifest with { ClaimKind = EvidenceClaimKind.ReleaseComplete };
+        var altered = await RejectedNativeReportAsync(evidence, edited);
+        Assert.Contains("manifest failed verification", altered);
+        Assert.DoesNotContain("ReleaseComplete", altered);
+        Assert.DoesNotContain("Manifest execution", altered);
     }
 
     [Fact]
@@ -1117,6 +1334,38 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     private static RepositoryEvidenceRequest PlanRequest(string paths, string policy, string output) =>
         new(RepositoryEvidenceOperation.Plan, policy, paths) { Output = output };
 
+    private Task<string> RejectedNativeReportAsync(SyntheticEvidence evidence, EvidenceManifest? manifest) =>
+        VerifyNativeReportAsync(evidence.Plan, manifest, evidence.ArtifactRoot, expectedExit: 1);
+
+    private async Task<string> VerifyNativeReportAsync(EvidencePlan plan, EvidenceManifest? manifest, string artifactRoot, int expectedExit)
+    {
+        var github = NewPath("step-output");
+        await File.WriteAllTextAsync(github, "existing=value\n");
+        var (exit, report, _) = await RunNativeVerifierAsync(plan, manifest, artifactRoot, github);
+        Assert.Equal(expectedExit, exit);
+        Assert.True(Ascii.IsValid(report), "Console and GitHub output must agree even on legacy Windows code pages.");
+        var field = expectedExit == 0 ? "verified_report" : "rejected_report";
+        Assert.Equal($"existing=value\n{field}<<END_EVIDENCE\n{report}\nEND_EVIDENCE\n", await File.ReadAllTextAsync(github));
+        Assert.Contains(plan.PlanDigest, report);
+        if (expectedExit != 0) Assert.Contains("No verified claim", report);
+        return report;
+    }
+
+    private async Task<(int Exit, string Report, string Errors)> RunNativeVerifierAsync(
+        EvidencePlan plan, EvidenceManifest? manifest, string artifactRoot, string github)
+    {
+        var paths = await WritePathsAsync(plan.ChangedPaths);
+        var original = NewPath("plan.json");
+        var retained = NewPath("manifest.json");
+        await File.WriteAllBytesAsync(original, EvidenceCanonicalJson.Serialize(plan));
+        if (manifest is not null) await File.WriteAllBytesAsync(retained, EvidenceCanonicalJson.Serialize(manifest));
+        using var console = new FakeInMemoryConsole();
+        var exit = await Program.RunAsync(["verify", "--scope", "native", "--policy", CheckedInPolicyPath,
+            "--changed-paths", paths, "--plan", original, "--manifest", retained, "--artifact-root", artifactRoot,
+            "--github-output", github], console: console);
+        return (exit, console.ReadOutputString().TrimEnd(), console.ReadErrorString());
+    }
+
     private async Task<SyntheticEvidence> CreateSyntheticEvidenceAsync()
     {
         var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
@@ -1162,7 +1411,7 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
             }).ToArray(),
         };
 
-    private string NewPath(string name) => Path.Join(_temporaryRoot, name + "-" + Guid.NewGuid().ToString("N"));
+    private string NewPath(string name) => TestPathUtils.PathUnder(_temporaryRoot, name + "-" + Guid.NewGuid().ToString("N"));
 
     private static string ExistingProcessPath()
     {

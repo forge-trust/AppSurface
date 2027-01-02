@@ -157,6 +157,10 @@ internal sealed partial class VerifyCommand(EvidenceValidationInvocation invocat
     [CommandOption("artifact-root", Validators = [typeof(NonblankOptionValidator)], Description = "Artifact directory written by run.")]
     public required string ArtifactRoot { get; set; }
 
+    /// <summary>Gets or sets the current verify step's output file for the bounded lane report.</summary>
+    [CommandOption("github-output", Validators = [typeof(NonblankOptionValidator)], Description = "Append the verification report to this step's GITHUB_OUTPUT file.")]
+    public string? GitHubOutput { get; set; }
+
     /// <inheritdoc />
     internal override RepositoryEvidenceRequest CreateRequest() =>
         new(RepositoryEvidenceOperation.Verify, Policy, ChangedPaths)
@@ -167,5 +171,6 @@ internal sealed partial class VerifyCommand(EvidenceValidationInvocation invocat
             Plan = Plan,
             Manifest = Manifest,
             ArtifactRoot = ArtifactRoot,
+            GitHubOutput = GitHubOutput,
         };
 }

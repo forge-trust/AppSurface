@@ -59,6 +59,9 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
     /// <summary>Gets the retained artifact root. Required to verify.</summary>
     internal string? ArtifactRoot { get; init; }
 
+    /// <summary>Gets the optional GitHub Actions output file for the retained manifest verification step.</summary>
+    internal string? GitHubOutput { get; init; }
+
     /// <summary>Gets the checkout; null selects the current directory.</summary>
     internal string? Repository { get; init; }
 
@@ -110,6 +113,12 @@ internal sealed record RepositoryEvidenceRequest(RepositoryEvidenceOperation Ope
     internal void Validate()
     {
         ValidationInputs.FullCoverage(FullCoverage, ValidationInputs.Scope(Scope));
+        if (GitHubOutput is not null)
+        {
+            if (Operation != RepositoryEvidenceOperation.Verify)
+                throw new ValidationUsageException("--github-output is only supported by verify.");
+            ValidationInputs.Required(GitHubOutput, "--github-output");
+        }
         if (Lifecycle is not null && (Scope != "native" || Lifecycle is not ("all" or "remaining" or "solution")))
             throw new ValidationUsageException("--lifecycle requires --scope native and all, remaining or solution.");
         if (ValidationInputs.OptionalPath(Output, "--output") is { } output) ValidationInputs.FreshOutput(output);
@@ -213,12 +222,11 @@ internal static class RepositoryEvidenceWorkflow
             ?? throw new InvalidOperationException("Local repository execution did not produce a manifest.");
     }
 
-    private static async Task<EvidenceManifest?> RunCoreAsync(RepositoryEvidenceRequest request,
-        CancellationToken cancellationToken, LocalExecutionContext? localExecution, LocalEvidenceOutputClaim? planClaim = null)
+    // Keep the plan used by the gate together with its coverage routing and display context.
+    private sealed record RepositoryLane(EvidencePlan Plan, CoverageRoute Coverage, RepositoryEvidenceReport Report);
+
+    private static RepositoryLane ResolveLane(RepositoryEvidenceRequest request, CancellationToken cancellationToken)
     {
-        request.Validate();
-        var operation = request.Operation;
-        var managedRun = localExecution?.ManagedRun;
         var policy = Read<EvidencePolicy>(ValidationInputs.Required(request.Policy, "--policy"), cancellationToken);
         var paths = Read<NormalizedDiffPath[]>(ValidationInputs.Required(request.ChangedPaths, "--changed-paths"), cancellationToken);
         var rootPlan = ResolveRoot(policy, paths);
@@ -231,57 +239,66 @@ internal static class RepositoryEvidenceWorkflow
             || conservative.Producers.All(producer => rootPlan.Profile.Producers.Any(selected => selected.Id == producer.Id)), "policy changes require conservative evidence");
         var scope = request.Scope;
         var plan = coverageRoute.ProjectScope(policy, scope, request.FullCoverage, request.Lifecycle);
-        ValidationConsole.Out.WriteLine($"Evidence profile: {plan.Profile.Id}; rules: {string.Join(", ", plan.MatchedRuleIds)}");
-        ValidationConsole.Out.WriteLine("Required producers: " + string.Join(", ", plan.Profile.Producers.Select(producer => producer.Id)));
+        return new(plan, coverageRoute, new RepositoryEvidenceReport(scope, plan, rootPlan.MatchedRuleIds));
+    }
 
-        if (operation != RepositoryEvidenceOperation.Plan)
+    private static (RepositoryCheckSettings? Checks, ValidationSettings? Candidate) PrepareExecution(
+        RepositoryEvidenceRequest request, RepositoryLane lane, string output, LocalExecutionContext? localExecution)
+    {
+        var nativeCoverageDirectory = request.NativeCoverageDirectory;
+        var nativeCoverageContractVersion = lane.Coverage.ResolveExecutionContract(request, lane.Plan, localExecution is not null);
+        if (request.Operation != RepositoryEvidenceOperation.Run || lane.Plan.Profile.Producers.Count == 0)
+            return (null, null);
+
+        var dotnet = ValidationInputs.Required(request.Dotnet, "--dotnet");
+        var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
+        var coverageCli = ValidationInputs.OptionalPath(request.CoverageCli, "--coverage-cli");
+        if (!string.IsNullOrWhiteSpace(nativeCoverageDirectory) && coverageCli is null)
+            throw new ValidationUsageException("Native coverage requires --coverage-cli with the installed candidate executable.");
+        ValidationSettings? candidate = null;
+        if (RequiresPackage(lane.Plan.Profile))
+            candidate = new ValidationSettings(repository, Path.GetFullPath(ValidationInputs.Required(request.Package, "--package")), ValidationInputs.Required(request.PackageVersion, "--version"),
+                ValidationInputs.Required(request.SourceCommit, "--source-commit"), dotnet,
+                ValidationInputs.OptionalPath(request.ScratchParent, "--scratch-parent") ?? Path.GetFullPath(Path.GetTempPath()), output);
+        var checks = new RepositoryCheckSettings(repository, dotnet, output,
+            request.DiffBase, nativeCoverageDirectory, request.DiffFile, coverageCli)
         {
-            var original = Read<EvidencePlan>(ValidationInputs.Required(request.Plan, "--plan"), cancellationToken);
-            ValidationProof.Require(EvidenceCanonicalJson.Serialize(original).AsSpan().SequenceEqual(EvidenceCanonicalJson.Serialize(plan)),
-                "original plan matches current policy and changed paths");
-        }
+            NativeCoverageContractVersion = nativeCoverageContractVersion,
+            IncludeKeycloakNativeCoverage = lane.Coverage.IncludesKeycloakForContract(nativeCoverageContractVersion),
+            VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
+            PackageRestoreCache = localExecution?.ManagedRun.PackageRestoreCache,
+            CoverageCollectionDirectory = ValidationInputs.OptionalPath(request.CoverageCollection, "--coverage-collection"),
+            EvidenceAttempt = request.EvidenceAttempt,
+            CoverageScheduleTimingsPath = ValidationInputs.OptionalPath(request.CoverageScheduleTimings, "--coverage-schedule-timings"),
+        };
+        return (checks, candidate);
+    }
 
+    private static async Task<EvidenceManifest?> RunCoreAsync(RepositoryEvidenceRequest request,
+        CancellationToken cancellationToken, LocalExecutionContext? localExecution, LocalEvidenceOutputClaim? planClaim = null)
+    {
+        request.Validate();
+        var operation = request.Operation;
+        var managedRun = localExecution?.ManagedRun;
+        var lane = ResolveLane(request, cancellationToken);
+        var plan = lane.Plan;
         if (operation == RepositoryEvidenceOperation.Verify)
         {
-            var manifest = Read<EvidenceManifest>(ValidationInputs.Required(request.Manifest, "--manifest"), cancellationToken);
-            await VerifyAsync(plan, manifest, ValidationInputs.Required(request.ArtifactRoot, "--artifact-root"), cancellationToken);
-            ValidationConsole.Out.WriteLine($"Evidence gate passed: {manifest.ClaimKind} ({plan.PlanDigest})");
+            await VerifyAndReportAsync(request, lane, cancellationToken);
             return null;
         }
 
+        if (operation != RepositoryEvidenceOperation.Plan)
+            RequireOriginalPlan(request, plan, cancellationToken);
+
         var output = Path.GetFullPath(ValidationInputs.Required(request.Output, "--output"));
-        var nativeCoverageDirectory = request.NativeCoverageDirectory;
-        var nativeCoverageContractVersion = coverageRoute.ResolveExecutionContract(request, plan, localExecution is not null);
-        ValidationSettings? settings = null;
-        RepositoryCheckSettings? checks = null;
-        if (operation == RepositoryEvidenceOperation.Run && plan.Profile.Producers.Count > 0)
-        {
-            var dotnet = ValidationInputs.Required(request.Dotnet, "--dotnet");
-            var repository = ValidationInputs.OptionalPath(request.Repository, "--repository") ?? Directory.GetCurrentDirectory();
-            var coverageCli = ValidationInputs.OptionalPath(request.CoverageCli, "--coverage-cli");
-            if (!string.IsNullOrWhiteSpace(nativeCoverageDirectory) && coverageCli is null)
-                throw new ValidationUsageException("Native coverage requires --coverage-cli with the installed candidate executable.");
-            if (RequiresPackage(plan.Profile))
-                settings = new ValidationSettings(repository, Path.GetFullPath(ValidationInputs.Required(request.Package, "--package")), ValidationInputs.Required(request.PackageVersion, "--version"),
-                    ValidationInputs.Required(request.SourceCommit, "--source-commit"), dotnet,
-                    ValidationInputs.OptionalPath(request.ScratchParent, "--scratch-parent") ?? Path.GetFullPath(Path.GetTempPath()), output);
-            checks = new RepositoryCheckSettings(repository, dotnet, output,
-                request.DiffBase, nativeCoverageDirectory, request.DiffFile, coverageCli)
-            {
-                NativeCoverageContractVersion = nativeCoverageContractVersion,
-                IncludeKeycloakNativeCoverage = coverageRoute.IncludesKeycloakForContract(nativeCoverageContractVersion),
-                VerifyLocalSourceAsync = localExecution?.VerifySourceAsync,
-                PackageRestoreCache = managedRun?.PackageRestoreCache,
-                CoverageCollectionDirectory = ValidationInputs.OptionalPath(request.CoverageCollection, "--coverage-collection"),
-                EvidenceAttempt = request.EvidenceAttempt,
-                CoverageScheduleTimingsPath = ValidationInputs.OptionalPath(request.CoverageScheduleTimings, "--coverage-schedule-timings"),
-            };
-        }
+        var (checks, candidate) = PrepareExecution(request, lane, output, localExecution);
 
         var summaryPath = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SummaryFileName);
         var planBytes = EvidenceCanonicalJson.Serialize(plan);
-        var selection = coverageRoute.SerializeSelection(plan);
-        var summary = Summary(plan);
+        var selection = lane.Coverage.SerializeSelection(plan);
+        var summary = "## Repository evidence plan\n\n" + lane.Report.PlanDetails + "\n";
+        ValidationConsole.Out.WriteLine(summary);
         if ((planClaim ?? managedRun?.OutputClaim) is { } claim)
         {
             var childName = operation == RepositoryEvidenceOperation.Plan
@@ -300,9 +317,9 @@ internal static class RepositoryEvidenceWorkflow
         var runner = new EvidenceCommandRunner();
         var command = managedRun?.Settlement.Track(runner.RunAsync) ?? runner.RunAsync;
         var artifactRoot = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ArtifactsDirectoryName);
-        await using var host = CreateHost(plan, artifactRoot, checks, settings, command);
+        await using var host = CreateHost(plan, artifactRoot, checks, candidate, command);
         if (managedRun is not null && plan.Profile.Producers.Count > 0)
-            VerifyBeforeHostExecution(managedRun, output, settings?.ScratchParent);
+            VerifyBeforeHostExecution(managedRun, output, candidate?.ScratchParent);
         cancellationToken.ThrowIfCancellationRequested();
         managedRun?.BeginHostExecution();
         var result = await host.RunAsync(cancellationToken: cancellationToken);
@@ -317,11 +334,50 @@ internal static class RepositoryEvidenceWorkflow
 
         await File.WriteAllBytesAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ManifestFileName),
             EvidenceCanonicalJson.Serialize(result), CancellationToken.None);
-        await RepositoryEvidenceOutputMessages.AppendSummaryBestEffortAsync(summaryPath,
-            RepositoryEvidenceOutputMessages.CompletedSummaryNote(result));
-        foreach (var producer in result.ProducerResults) ValidationConsole.Out.WriteLine($"{producer.ProducerId}: {producer.Outcome} {producer.Diagnostic}");
-        await VerifyAsync(plan, result, artifactRoot, cancellationToken);
+        await VerifyAndReportAsync(request, lane, cancellationToken, (result, artifactRoot, summaryPath));
         return null;
+    }
+
+    private static void RequireOriginalPlan(RepositoryEvidenceRequest request, EvidencePlan plan, CancellationToken cancellationToken)
+    {
+        var original = Read<EvidencePlan>(ValidationInputs.Required(request.Plan, "--plan"), cancellationToken);
+        ValidationProof.Require(EvidenceCanonicalJson.Serialize(original).AsSpan().SequenceEqual(EvidenceCanonicalJson.Serialize(plan)),
+            "original plan matches current policy and changed paths");
+    }
+
+    private static async Task VerifyAndReportAsync(RepositoryEvidenceRequest request, RepositoryLane lane,
+        CancellationToken cancellationToken,
+        (EvidenceManifest Manifest, string ArtifactRoot, string SummaryPath)? run = null)
+    {
+        var report = lane.Report;
+        try
+        {
+            EvidenceManifest manifest;
+            string artifactRoot;
+            if (run is { } produced)
+            {
+                manifest = produced.Manifest;
+                artifactRoot = produced.ArtifactRoot;
+            }
+            else
+            {
+                RequireOriginalPlan(request, lane.Plan, cancellationToken);
+                report.Stage = VerificationStage.ReadManifest;
+                manifest = Read<EvidenceManifest>(ValidationInputs.Required(request.Manifest, "--manifest"), cancellationToken);
+                artifactRoot = ValidationInputs.Required(request.ArtifactRoot, "--artifact-root");
+            }
+            report.Stage = VerificationStage.BindManifest;
+            await VerifyAsync(lane.Plan, manifest, artifactRoot, cancellationToken, report);
+            report.Stage = VerificationStage.Verified;
+        }
+        catch (Exception failure) when (EvidenceHostBootstrap.IsNonFatalException(failure))
+        {
+            if (failure is OperationCanceledException)
+                report.Stage = VerificationStage.Cancelled;
+            await report.PublishAsync(request.GitHubOutput, run?.SummaryPath);
+            throw;
+        }
+        await report.PublishAsync(request.GitHubOutput, run?.SummaryPath);
     }
 
     /// <summary>Revalidates local output ownership and storage immediately before a repository host starts.</summary>
@@ -447,7 +503,13 @@ internal static class RepositoryEvidenceWorkflow
     }
 
     /// <summary>Rejects edited claims, missing obligations, unsuccessful cleanup, and missing or altered retained artifacts.</summary>
-    internal static async Task VerifyAsync(EvidencePlan plan, EvidenceManifest manifest, string artifactRoot, CancellationToken cancellationToken)
+    /// <param name="plan">The expected plan resolved independently of the manifest.</param>
+    /// <param name="manifest">The candidate evidence to verify.</param>
+    /// <param name="artifactRoot">Root containing producer-owned artifact directories.</param>
+    /// <param name="cancellationToken">Cancels verification and artifact reads.</param>
+    /// <param name="report">Optional diagnostic progress for the calling CI operation. Never controls verification.</param>
+    internal static async Task VerifyAsync(EvidencePlan plan, EvidenceManifest manifest, string artifactRoot,
+        CancellationToken cancellationToken, RepositoryEvidenceReport? report = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ValidateProfile(plan.Profile, projected: true);
@@ -457,10 +519,12 @@ internal static class RepositoryEvidenceWorkflow
                 : new EvidencePlanner().Resolve(plan.PolicySnapshot, plan.ChangedPaths)).PlanDigest == plan.PlanDigest,
             "plan resolves from its policy snapshot");
         ValidationProof.Require(EvidenceManifestBuilder.Verify(plan, manifest), "canonical plan/manifest binding");
+        report?.RecordBoundManifest(manifest);
         ValidationProof.Require(manifest.ExecutionVerdict == EvidenceExecutionVerdict.Passed
             && manifest.Eligibility == EvidenceClaimEligibility.PullRequestGate
             && manifest.ClaimKind is EvidenceClaimKind.TargetedComplete or EvidenceClaimKind.NoEvidenceRequired
             && manifest.Metrics.CleanupCompleted, "gate-eligible complete evidence");
+        if (report is not null) report.Stage = VerificationStage.Artifacts;
         foreach (var producer in manifest.ProducerResults)
         {
             foreach (var artifact in producer.Artifacts ?? [])
@@ -782,10 +846,4 @@ internal static class RepositoryEvidenceWorkflow
             Obligations = profile.Obligations.Where(obligation => obligation.RequiredProducerIds.All(ids.Contains)).ToArray(),
         };
     }
-
-    private static string Summary(EvidencePlan plan) =>
-        $"## Repository evidence plan\n\nProfile: `{plan.Profile.Id}`\n\nRules: {string.Join(", ", plan.MatchedRuleIds.Select(id => $"`{id}`"))}\n\n"
-        + "Required producers: " + (plan.Profile.Producers.Count == 0 ? "none (explicit policy selection)" : string.Join(", ", plan.Profile.Producers.Select(producer => $"`{producer.Id}`")))
-        + "\n\nRequired obligations:\n\n" + string.Join("\n", plan.Profile.Obligations.Select(obligation => $"- `{obligation.Id}`: {obligation.Rationale}"))
-        + $"\n\nPlan digest: `{plan.PlanDigest}`\n";
 }

@@ -1482,11 +1482,52 @@ change (including its rename) if it selects a narrower profile. A policy edit ca
 the full repository acceptance baseline. The executable and workflow remain reviewed repository code; this
 is not a security boundary against a PR that rewrites the gate implementation itself.
 
+### Reading the native verification report
+
+The [native workflow](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml)
+publishes the retained manifest verifier's terminal report alongside the [comparison revisions](#ci-comparison-revisions)
+and artifact link. Read the scope first. A change can require coverage or package checks even when the
+native profile has no work. The independent jobs and the existing combined gates still decide acceptance.
+
+| Result | Meaning and action |
+| --- | --- |
+| `NoEvidenceRequired` | The verified plan selected no work in this scope. Check the other required lanes. |
+| `TargetedComplete` | The selected producers closed their obligations, cleanup completed and the retained artifacts verified. This covers the named scope only. |
+| No verified claim | Check the failed stage. A missing or mismatched plan, invalid manifest or changed artifact requires fresh evidence. For a bound manifest, the report also shows missing, failed or unavailable producers, unmet obligations and cleanup status. |
+| Report unavailable | Inspect the step outcomes and log. An interrupted job or missing report cannot establish a claim. |
+
+`run` records its own verification result in the proof summary after checking the artifacts. A later
+`verify` reads the retained bytes again. It never republishes that earlier Markdown. Pass
+`--github-output "$GITHUB_OUTPUT"` to `verify` to append the same bounded report to the current step's
+output file. Display `verified_report` only when **both** run and verify succeed. On verification failure
+use `rejected_report`, if available. Missing output falls back to the step statuses. Reporting never
+substitutes for the command's exit code.
+
+Use public identifiers in policy. The report shows which rules matched the change before the workflow
+selected the native lane. The profile, plan digest, bound manifest digest and producer outcomes describe
+the lane itself. The report includes the changed-path count and up to 16 IDs in each list. It omits
+free-form rationales, diagnostics and file contents. Inspect the retained plan for all obligations and
+use the recorded revisions and policy to reproduce the selection. For your own repository, start with the
+[pull request cookbook](../../guides/evidencehost-cookbook.md#pull-request-evidence-from-an-explicit-diff).
+
+### CI comparison revisions
+
 The [C# changed-path collector](https://github.com/forge-trust/AppSurface/blob/main/tools/ForgeTrust.AppSurface.Evidence.Validation/RepositoryGitChanges.cs) reads the event file and obtains a
-NUL-delimited Git inventory, including binary and mode-only files and rename provenance. PR runs use the
-PR head with the merge base of the exact event base/head commits; the synthetic merge commit is not the
-test source. Pushes use the event's before/after commits, and manual runs use the complete tracked file
-inventory. Missing history and unrepresentable paths fail planning. CI invokes the same executable:
+NUL-delimited Git inventory, including binary and mode-only files and rename provenance. PR planning and
+[path policy](#repository-filesystem-path-policy) use the same Git objects and require one merge base
+between the event's target and head. Both verify the checked-out PR head and ignore Git replacement
+objects. Pushes use the event's before and after commits. Manual runs use the complete tracked file
+inventory. Missing history and unrepresentable paths fail planning.
+
+For a PR, `collect` and the [native job summary](https://github.com/forge-trust/AppSurface/blob/main/.github/workflows/native-evidence-validation.yml)
+report three revisions from `source-state.json`. Compare `comparisonCommit` (the event target) and
+`headCommit` with the PR before reusing a result. Use `baseCommit` (the merge base) to reproduce the
+changed paths. If the target advances while the merge base stays the same, the inventory's
+`sourceDigest` can stay the same too. That digest alone cannot establish that a result is current.
+Local runs record the resolved comparison ref in `comparisonCommit`. For pushes and manual runs it
+equals `baseCommit`.
+
+Run the collector against the event checkout with the following command.
 
 ```bash
 dotnet tools/ForgeTrust.AppSurface.Evidence.Validation/bin/Release/net10.0/ForgeTrust.AppSurface.Evidence.Validation.dll \

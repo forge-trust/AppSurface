@@ -49,6 +49,8 @@ internal sealed partial class CollectCommand(EvidenceValidationInvocation invoca
         await File.WriteAllTextAsync(PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.SourceStateFileName),
             JsonSerializer.Serialize(changes, Program.JsonOptions), cancellationToken);
         console.Output.WriteLine($"Collected {changes.Paths.Count} changed paths at {changes.HeadCommit}.");
+        if (EventName == "pull_request")
+            console.Output.WriteLine($"PR target {changes.ComparisonCommit}, merge base {changes.BaseCommit}.");
         return 0;
     }
 }

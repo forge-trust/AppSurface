@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Text;
-using System.Text.Json;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Validation;
 using ForgeTrust.AppSurface.Testing;
@@ -418,7 +417,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Write("one.txt", "one\n");
         Write("nested/two.txt", "two\n");
         var head = CommitAll("inventory");
-        var payload = await EventAsync(new { });
+        var payload = await RepositoryEventFixture.WriteAsync(_root, new { });
 
         var result = await _collector.CollectEventAsync(_root, payload, "workflow_dispatch", head, CancellationToken.None);
 
@@ -472,13 +471,20 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Write("base-advanced.txt", "only on main");
         var target = CommitAll("advance main");
         Git("checkout", "-q", "feature");
-        var payload = await EventAsync(new { pull_request = new { @base = new { sha = target }, head = new { sha = head } } });
+        var payload = await RepositoryEventFixture.WritePullRequestAsync(_root, target, head);
 
         var changes = await _collector.CollectEventAsync(_root, payload, "pull_request", target, CancellationToken.None);
 
         Assert.Equal(common, changes.BaseCommit);
+        Assert.Equal(target, changes.ComparisonCommit);
         Assert.Equal(head, changes.HeadCommit);
         Assert.Equal(["first.txt", "second.txt"], changes.Paths.Select(path => path.Path));
+
+        // Advancing the target changes the event identity even when the selected paths stay the same.
+        var earlierPayload = await RepositoryEventFixture.WritePullRequestAsync(_root, common, head);
+        var earlier = await _collector.CollectEventAsync(_root, earlierPayload, "pull_request", head, CancellationToken.None);
+        Assert.Equal(common, earlier.ComparisonCommit);
+        Assert.Equal(changes.SourceDigest, earlier.SourceDigest);
     }
 
     [Fact]
@@ -499,10 +505,11 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Git("update-index", "--chmod=+x", "mode.sh");
         Git("commit", "-qm", "after");
         var head = Git("rev-parse", "HEAD");
-        var payload = await EventAsync(new { before, after = head });
+        var payload = await RepositoryEventFixture.WriteAsync(_root, new { before, after = head });
 
         var changes = await _collector.CollectEventAsync(_root, payload, "push", head, CancellationToken.None);
 
+        Assert.Equal(before, changes.ComparisonCommit);
         Assert.Contains(changes.Paths, path => path.Path == "binary.bin" && path.Kind == "modified");
         Assert.Contains(changes.Paths, path => path.Path == "mode.sh");
         Assert.Contains(changes.Paths, path => path.Path == "delete.txt" && path.Kind == "deleted");
@@ -518,11 +525,13 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         CommitAll("first");
         Write("latest.txt", "second");
         var head = CommitAll("second");
-        var payload = await EventAsync(new { before = new string('0', 40), after = head });
+        var payload = await RepositoryEventFixture.WriteAsync(_root, new { before = new string('0', 40), after = head });
         var initial = await _collector.CollectEventAsync(_root, payload, "push", head, CancellationToken.None);
         var manual = await _collector.CollectEventAsync(_root, payload, "workflow_dispatch", head, CancellationToken.None);
         Assert.Equal(["earlier.txt", "latest.txt"], initial.Paths.Select(path => path.Path));
         Assert.Equal(initial.Paths, manual.Paths);
+        Assert.Equal(initial.BaseCommit, initial.ComparisonCommit);
+        Assert.Equal(head, manual.ComparisonCommit);
     }
 
     [Fact]
@@ -535,10 +544,10 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         var head = CommitAll("second");
         foreach (var pair in new[] { (Before: head, After: head), (Before: new string('f', 40), After: head), (Before: before, After: before) })
         {
-            var payload = await EventAsync(new { before = pair.Before, after = pair.After });
+            var payload = await RepositoryEventFixture.WriteAsync(_root, new { before = pair.Before, after = pair.After });
             await Assert.ThrowsAsync<InvalidOperationException>(() => _collector.CollectEventAsync(_root, payload, "push", head, CancellationToken.None));
         }
-        var invalid = await EventAsync(new { before, after = "HEAD" });
+        var invalid = await RepositoryEventFixture.WriteAsync(_root, new { before, after = "HEAD" });
         await Assert.ThrowsAsync<FormatException>(() => _collector.CollectEventAsync(_root, invalid, "push", head, CancellationToken.None));
         await Assert.ThrowsAsync<InvalidOperationException>(() => _collector.CollectEventAsync(_root, invalid, "schedule", head, CancellationToken.None));
     }
@@ -723,13 +732,6 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Git("add", "-A");
         Git("commit", "-qm", message);
         return Git("rev-parse", "HEAD");
-    }
-
-    private async Task<string> EventAsync<T>(T value)
-    {
-        var path = TestPathUtils.PathUnder(_root, "event.json");
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(value));
-        return path;
     }
 
     private void Write(string relative, string content)

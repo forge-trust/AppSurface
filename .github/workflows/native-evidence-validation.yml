@@ -90,6 +90,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sourceState = Get-Content -Raw (Join-Path $changesPath 'source-state.json') | ConvertFrom-Json
           "source_commit=$($sourceState.headCommit)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            "pr_target=$($sourceState.comparisonCommit)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+            "merge_base=$($sourceState.baseCommit)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          }
       - name: Plan changed-path evidence
         id: plan
         if: ${{ !cancelled() && steps.diff.outcome == 'success' && steps.build.outcome == 'success' }}
@@ -146,7 +150,7 @@ jobs:
           $changedPaths = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
           $proofPath = Join-Path $env:EVIDENCE_ROOT 'proof'
           $validation = $env:VALIDATOR_DLL
-          dotnet $validation verify --scope native --lifecycle $env:NATIVE_LIFECYCLE --policy .github/evidence.policy.json --changed-paths $changedPaths --plan $planPath --manifest (Join-Path $proofPath 'evidence-manifest.json') --artifact-root (Join-Path $proofPath 'artifacts')
+          dotnet $validation verify --scope native --lifecycle $env:NATIVE_LIFECYCLE --policy .github/evidence.policy.json --changed-paths $changedPaths --plan $planPath --manifest (Join-Path $proofPath 'evidence-manifest.json') --artifact-root (Join-Path $proofPath 'artifacts') --github-output $env:GITHUB_OUTPUT
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare shared neutral package feed
         id: prepare-neutral-feed
@@ -260,12 +264,30 @@ jobs:
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
           PACKED_REUSE_ARTIFACT_URL: ${{ steps.upload-packed-reuse.outputs.artifact-url }}
+          PR_TARGET: ${{ steps.diff.outputs.pr_target }}
+          MERGE_BASE: ${{ steps.diff.outputs.merge_base }}
+          VERIFIED_REPORT: ${{ steps.run.outcome == 'success' && steps.verify.outcome == 'success' && steps.verify.outputs.verified_report || '' }}
+          REJECTED_REPORT: ${{ steps.verify.outcome == 'failure' && steps.verify.outputs.rejected_report || '' }}
         run: |
           $lines = [System.Collections.Generic.List[string]]::new()
           $lines.Add('## Native EvidenceHost lane')
           $lines.Add('')
+          if ($env:VERIFIED_REPORT) {
+            $lines.Add($env:VERIFIED_REPORT)
+          } elseif ($env:REJECTED_REPORT) {
+            $lines.Add($env:REJECTED_REPORT)
+          } else {
+            $lines.Add('**Native evidence report unavailable.** Check the run and verification steps below.')
+          }
+          $lines.Add('')
+          $lines.Add('This result covers native evidence only. Coverage and package checks report separately.')
+          $lines.Add('')
           $lines.Add("- OS: $env:RUNNER_OS")
           $lines.Add("- Source commit: ${{ steps.diff.outputs.source_commit || 'unavailable' }}")
+          if ($env:PR_TARGET) {
+            $lines.Add("- PR target: $env:PR_TARGET")
+            $lines.Add("- Merge base: $env:MERGE_BASE")
+          }
           $lines.Add("- Scratch selection: ${{ steps.native-scratch.outcome || 'not run' }}")
           $lines.Add("- Diff collection: ${{ steps.diff.outcome || 'not run' }}")
           $lines.Add("- Validation build: ${{ steps.build.outcome || 'not run' }}")
@@ -273,26 +295,6 @@ jobs:
           $lines.Add("- Producer run: ${{ steps.run.outcome || 'not run' }}")
           $lines.Add("- Manifest verification: ${{ steps.verify.outcome || 'not run' }}")
           $lines.Add("- Native lifecycle selection: $env:NATIVE_LIFECYCLE")
-          if ($env:EVIDENCE_ROOT) {
-            $summaryPath = Join-Path $env:EVIDENCE_ROOT 'plan/evidence-summary.md'
-            $proofSummaryPath = Join-Path $env:EVIDENCE_ROOT 'proof/evidence-summary.md'
-            $changedPathFile = Join-Path $env:EVIDENCE_ROOT 'changes/changed-paths.json'
-            if (Test-Path $changedPathFile) {
-              $changed = Get-Content -Raw $changedPathFile | ConvertFrom-Json
-              $lines.Add("- Changed-path inventory: $(@($changed).Count) paths (retained in the run artifact)")
-            }
-            if (Test-Path $summaryPath) {
-              $selection = Get-Content -Raw (Join-Path $env:EVIDENCE_ROOT 'plan/selection.json') | ConvertFrom-Json
-              $lines.Add("- Selected profile: ``$($selection.profileId)``")
-              $lines.Add("- Required producers: $(@($selection.producerIds) -join ', ')")
-              $lines.Add('')
-              $lines.Add((Get-Content -Raw $summaryPath).Trim())
-            }
-            if (Test-Path $proofSummaryPath) {
-              $lines.Add('')
-              $lines.Add((Get-Content -Raw $proofSummaryPath).Trim())
-            }
-          }
           if ($env:ARTIFACT_URL) { $lines.Add("- Retained run artifact: $env:ARTIFACT_URL") }
           if ($env:PACKED_REUSE_ARTIFACT_URL) { $lines.Add("- Packed reuse proof and logs: $env:PACKED_REUSE_ARTIFACT_URL") }
           $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8NoBOM
