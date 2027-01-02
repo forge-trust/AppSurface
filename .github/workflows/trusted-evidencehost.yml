@@ -1,0 +1,108 @@
+name: Trusted EvidenceHost fixture
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/trusted-evidencehost.yml'
+      - 'examples/evidencehost-trusted/**'
+      - 'Aspire/ForgeTrust.AppSurface.Aspire.Tests/EvidenceHostTrusted*.cs'
+      - 'Aspire/ForgeTrust.AppSurface.Aspire.Tests/ForgeTrust.AppSurface.Aspire.Tests.csproj'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Aspire/**'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Contracts/**'
+      - 'Evidence/ForgeTrust.AppSurface.Evidence.Planner/**'
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'forge-trust/AppSurface' &&
+       github.ref == 'refs/heads/main' && github.ref_protected)
+    name: ${{ github.event_name == 'pull_request' && 'Untrusted PR smoke' || 'Protected main rehearsal' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Reviewed inventory for the release notes snapshot. The subject supplies only bytes.
+      SUBJECT_REVISION: 04a6480234a823bb39095c8fad6c57f05b4fabe1
+      ASSET_PATH: releases/v0.2.0-preview.16.md
+      ASSET_SHA256: 999a04f25a135b07afd5ee64fe4b65c742db1417edc90e2d868b12fc771a1cae
+    steps:
+      - name: Check out the consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/appsurface-dotnet
+        with:
+          dotnet-version: 10.0.405
+      - name: Build before fetching the subject
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          fi
+          project=Aspire/ForgeTrust.AppSurface.Aspire.Tests
+          dotnet restore "$project" --locked-mode
+          dotnet build "$project" -c Release --no-restore
+      - name: Check out only the fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: subject
+          ref: ${{ env.SUBJECT_REVISION }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /${{ env.ASSET_PATH }}
+      - name: Exercise the compiled consumer
+        env:
+          EVENT_REPOSITORY: ${{ github.repository }}
+          EVENT_WORKFLOW: ${{ github.repository }}/.github/workflows/trusted-evidencehost.yml@${{ github.ref }}
+          EVENT_REVISION: ${{ github.sha }}
+          EVENT_RUN: ${{ github.run_id }}
+          EVENT_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          asset="subject/$ASSET_PATH"
+          assembly=tool/Aspire/ForgeTrust.AppSurface.Aspire.Tests/bin/Release/net10.0/ForgeTrust.AppSurface.Aspire.Tests.dll
+          [[ -f "$asset" && ! -L "$asset" ]]
+          tool_sha=$(git -C tool rev-parse HEAD)
+          subject_sha=$(git -C subject rev-parse HEAD)
+          mkdir artifacts "$RUNNER_TEMP/fixture-home"
+          printf '%s\n' 'Substituted fixture' > subject/replacement.md
+
+          # Make both inputs read-only for the consumer. Restore owner access for checkout cleanup.
+          trap 'chmod -R u+w tool subject' EXIT
+          chmod -R a-w tool subject
+          [[ -r "$asset" && ! -w "$asset" && -r "$assembly" && ! -w "$assembly" ]]
+          [[ ! -w tool && ! -w subject ]]
+          [[ -w artifacts ]]
+          digest=$(sha256sum "$asset" | cut -d ' ' -f1)
+          sdk="$RUNNER_TEMP/appsurface-dotnet"
+          env -i HOME="$RUNNER_TEMP/fixture-home" PATH="$sdk:/usr/bin:/bin" \
+            DOTNET_ROOT="$sdk" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
+            APPSURFACE_FIXTURE_ROOT="$GITHUB_WORKSPACE" \
+            EVENT_REPOSITORY="$EVENT_REPOSITORY" EVENT_WORKFLOW="$EVENT_WORKFLOW" \
+            EVENT_REVISION="$EVENT_REVISION" EVENT_RUN="$EVENT_RUN" EVENT_ATTEMPT="$EVENT_ATTEMPT" \
+            SUBJECT_REVISION="$SUBJECT_REVISION" ASSET_SHA256="$ASSET_SHA256" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            TOOL_HEAD="$tool_sha" SUBJECT_HEAD="$subject_sha" ASSET_DIGEST="$digest" \
+            "$sdk/dotnet" vstest "$assembly" \
+              --TestCaseFilter:FullyQualifiedName=ForgeTrust.AppSurface.Aspire.Tests.EvidenceHostTrustedFixtureTests.CheckReleaseFixture
+          # VSTest can exit successfully when the filter matched no tests.
+          test -s artifacts/fixture-receipt.json
+      - name: Retain the protected fixture receipt
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trusted-fixture-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/fixture-receipt.json
+          if-no-files-found: error
+          retention-days: 7
