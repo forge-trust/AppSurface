@@ -9,7 +9,7 @@
   <ItemGroup>
     <PackageVersion Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <!-- Coverage history ZIP reader: https://github.com/adamhathcock/sharpcompress/security/advisories/GHSA-5rmx-wmjg-v3rg -->
-    <PackageVersion Include="SharpCompress" Version="[0.50.12]" />
+    <PackageVersion Include="SharpCompress" Version="[0.51.0]" />
     <PackageVersion Include="ZstdSharp.Port" Version="0.9.1" />
     <PackageVersion Include="Aspire.Hosting" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.AppHost" Version="13.6.5" />
@@ -79,7 +79,7 @@
          https://github.com/YamlDotNet/YamlDotNet/releases/tag/v18.1.2 -->
     <PackageVersion Include="YamlDotNet" Version="18.1.2" />
     <PackageVersion Include="xunit" Version="2.9.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
     <PackageVersion Include="Xunit.SkippableFact" Version="1.5.85" />
     <PackageVersion Include="Microsoft.AspNetCore.Mvc.Razor.Extensions" Version="6.0.36" />
     <PackageVersion Include="Microsoft.CodeAnalysis.Razor" Version="6.0.36" />

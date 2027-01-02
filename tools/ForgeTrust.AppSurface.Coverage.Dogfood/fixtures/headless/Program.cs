@@ -605,7 +605,7 @@ internal static class Program
                 <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
                 <PackageReference Include="coverlet.collector" Version="10.0.1" PrivateAssets="all" />
                 <PackageReference Include="xunit" Version="2.9.3" />
-                <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
+                <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" PrivateAssets="all" />
                 <PackageReference Include="JunitXml.TestLogger" Version="8.1.0" PrivateAssets="all" />
               </ItemGroup>
               <ItemGroup>
@@ -644,7 +644,7 @@ internal static class Program
                 <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
                 <PackageReference Include="coverlet.collector" Version="10.0.1" PrivateAssets="all" />
                 <PackageReference Include="xunit" Version="2.9.3" />
-                <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
+                <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" PrivateAssets="all" />
                 <PackageReference Include="JunitXml.TestLogger" Version="8.1.0" PrivateAssets="all" />
               </ItemGroup>
               <ItemGroup>

@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@fontsource-variable/ibm-plex-sans": "6.0.2",
+    "@fontsource-variable/ibm-plex-sans": "6.0.3",
     "esbuild": "0.28.2",
     "likec4": "1.62.0",
     "motion": "14.14.0",
