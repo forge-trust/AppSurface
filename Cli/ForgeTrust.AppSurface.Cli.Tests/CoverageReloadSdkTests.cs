@@ -7,7 +7,6 @@ using CliWrap.Buffered;
 using ForgeTrust.AppSurface.Cli;
 using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
-using Xunit.Sdk;
 using static ForgeTrust.AppSurface.Cli.Tests.CoverageRunSettingsFixture;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -30,7 +29,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     public async Task RunAsync_PreservesPerFrameworkSettingsAndChildEnvironment(
         string driverName, string preservedScenario, string replacement)
     {
-        _fixture.RequireAvailable();
         var driver = Enum.Parse<CoverageRunDriver>(driverName);
         var originalDotNet = Environment.GetEnvironmentVariable(SdkFixture.DotNetKey);
         var originalWeb = Environment.GetEnvironmentVariable(SdkFixture.WebKey);
@@ -104,7 +102,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     public async Task RunAsync_RefusesIncompatibleFrameworkSettingsBeforeLaunch(string driverName, string scenario, string reason)
     {
         // CoverageRunTests.Reload_RefusesBeforeOutputOrLaunch covers the full driver/reason matrix.
-        _fixture.RequireAvailable();
         var refusal = _fixture.CreateRun(Enum.Parse<CoverageRunDriver>(driverName), scenario);
         using var console = refusal.Console;
 
@@ -122,7 +119,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     [Fact]
     public async Task RunAsync_ResolvesSettingsPathsFromTheirSdkSource()
     {
-        _fixture.RequireAvailable();
         var originalDotNet = Environment.GetEnvironmentVariable(SdkFixture.DotNetKey);
         var originalWeb = Environment.GetEnvironmentVariable(SdkFixture.WebKey);
         (string Scenario, string[] Arguments, bool ProjectFile)[] cases =
@@ -137,11 +133,16 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             ("paths-parent", [], false),
             ("paths-alias", ["--settings", "Probe/probe.runsettings", "-p:VSTestSetting=probe.runsettings"], true)
         ];
-        foreach (var (scenario, arguments, projectFile) in cases)
+        var project = new CoverageRunProject("Probe/Probe.csproj", _fixture.Project, "probe", false)
         {
+            InvocationDirectory = _fixture.Root
+        };
+        for (var index = 0; index < cases.Length; index++)
+        {
+            var (scenario, arguments, projectFile) = cases[index];
             // Restore the single-target adapter imports with the first build. A multi-target restore
             // can report success with zero selected tests when reused by a single-target project.
-            var reuseBuild = scenario != "paths-file";
+            var reuseBuild = index > 0;
             var run = await _fixture.RunAsync(CoverageRunDriver.Msbuild, scenario, noRestore: reuseBuild,
                 noBuild: reuseBuild, settingsArguments: arguments);
             _fixture.AssertHost(run.ObservationDirectory, "first", projectFile ? "true" : "false", null,
@@ -154,10 +155,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                 _fixture.AssertBuildEnvironment(run.ObservationDirectory, expectRestore: true);
             else
                 Assert.Contains("--no-build", Assert.Single(run.Runner.Commands, command => command[0] == "test"));
-            var project = new CoverageRunProject("Probe/Probe.csproj", _fixture.Project, "probe", false)
-            {
-                InvocationDirectory = _fixture.Root
-            };
             var expected = projectFile
                 ? TestPathUtils.PathUnder(_fixture.Root, "Probe", "probe.runsettings")
                 : TestPathUtils.PathUnder(_fixture.Root, "probe.runsettings");
@@ -205,8 +202,8 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
     {
         internal const string DotNetKey = "DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE";
         internal const string WebKey = "ASPNETCORE_HOSTBUILDER__RELOADCONFIGONCHANGE";
+        private static readonly string[] Net9ReferencePacks = ["microsoft.netcore.app.ref", "microsoft.aspnetcore.app.ref"];
         private readonly TestDirectory _directory = TestDirectory.Create();
-        private string? _unavailable;
         internal string Root => _directory.Path;
         internal string Project => TestPathUtils.PathUnder(_directory.Path, "Probe", "Probe.csproj");
 
@@ -217,11 +214,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             if (string.IsNullOrWhiteSpace(source))
                 source = TestPathUtils.PathUnder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
             source = Path.GetFullPath(source);
-            if (!SdkTestPackageVersions.HasCoveragePackages(source))
-            {
-                _unavailable = "The offline VSTest and Coverlet packages are not in the local NuGet cache.";
-                return;
-            }
 
             _directory.WriteFile("global.json", """
                 { "sdk": { "version": "10.0.100", "rollForward": "latestFeature", "allowPrerelease": false },
@@ -232,36 +224,32 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                     new XElement("packageSources", new XElement("clear"),
                         new XElement("add", new XAttribute("key", "local"), new XAttribute("value", source))))).ToString());
 
-            var hasNine = Directory.Exists(TestPathUtils.PathUnder(source, "microsoft.netcore.app.ref"))
-                && Directory.EnumerateDirectories(TestPathUtils.PathUnder(source, "microsoft.netcore.app.ref"), "9.*").Any()
-                && Directory.Exists(TestPathUtils.PathUnder(source, "microsoft.aspnetcore.app.ref"))
-                && Directory.EnumerateDirectories(TestPathUtils.PathUnder(source, "microsoft.aspnetcore.app.ref"), "9.*").Any();
-            var second = hasNine ? "net9.0" : "net10.0-windows";
-            WriteProject(second);
-            WriteSubject();
-            WriteProbe();
+            var useNet9 = Net9ReferencePacks.All(pack =>
+            {
+                var directory = TestPathUtils.PathUnder(source, pack);
+                return Directory.Exists(directory) && Directory.EnumerateDirectories(directory, "9.*").Any();
+            });
+            WriteProjects(useNet9);
+            WriteSourcesAndSettings();
 
             var restore = await RestoreAsync();
-            if (restore.ExitCode != 0 && hasNine
-                && (restore.Output.Contains("Microsoft.NETCore.App.Ref", StringComparison.OrdinalIgnoreCase)
-                    || restore.Output.Contains("Microsoft.AspNetCore.App.Ref", StringComparison.OrdinalIgnoreCase)))
+            if (restore.ExitCode != 0 && useNet9
+                && Net9ReferencePacks.Any(pack => restore.Output.Contains(pack, StringComparison.OrdinalIgnoreCase)))
             {
                 // The installed SDK may require a different targeting-pack patch than the cached one.
-                WriteProject("net10.0-windows");
+                WriteProjects(useNet9: false);
                 restore = await RestoreAsync();
             }
             if (restore.ExitCode != 0)
-            {
-                if (restore.Output.Contains("NU1101", StringComparison.Ordinal)
-                    || restore.Output.Contains("NU1102", StringComparison.Ordinal))
-                {
-                    _unavailable = "A transitive VSTest or Coverlet package is missing from the offline cache.";
-                    return;
-                }
-                throw new InvalidOperationException("The disposable SDK project could not restore: " + restore.Output);
-            }
+                throw new InvalidOperationException("The offline SDK fixture could not restore: " + restore.Output);
 
             Assert.Equal(["dotnet=", "web="], File.ReadAllLines(TestPathUtils.PathUnder(Root, "setup-observations", "restore.txt")));
+
+            // A warm machine can hide a dependency on a targeting pack absent from the locked restore.
+            using var subject = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(Root, "Subject", "obj", "project.assets.json")));
+            using var probe = JsonDocument.Parse(File.ReadAllText(TestPathUtils.PathUnder(Root, "Probe", "obj", "project.assets.json")));
+            var framework = Assert.Single(subject.RootElement.GetProperty("targets").EnumerateObject()).Name;
+            Assert.Contains(probe.RootElement.GetProperty("targets").EnumerateObject(), target => target.Name == framework);
         }
 
         /// <summary>Deletes only the fixture's private directory and package cache.</summary>
@@ -269,11 +257,6 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
         {
             _directory.Dispose();
             return Task.CompletedTask;
-        }
-
-        internal void RequireAvailable()
-        {
-            if (_unavailable is not null) throw SkipException.ForSkip(_unavailable);
         }
 
         internal sealed record RunContext(
@@ -372,8 +355,10 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
             return (result.ExitCode, result.StandardOutput + result.StandardError);
         }
 
-        private void WriteProject(string second)
+        private void WriteProjects(bool useNet9)
         {
+            var second = useNet9 ? "net9.0" : "net10.0-windows";
+            var commonFramework = useNet9 ? "net9.0" : "net10.0";
             _directory.WriteFile("Probe/Probe.csproj", $$"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
@@ -417,32 +402,29 @@ public sealed class CoverageReloadSdkTests : IClassFixture<CoverageReloadSdkTest
                   </Target>
                 </Project>
                 """);
-        }
 
-        // Only the probe varies by framework. Each VSTest host instruments its own output
-        // copy of the same library, including when the second targeting pack is unavailable.
-        private void WriteSubject()
-        {
-            _directory.WriteFile("Subject/Subject.csproj", """
+            // Compile once against a pack the probe already needs. Each host instruments its own copy.
+            _directory.WriteFile("Subject/Subject.csproj", $$"""
                 <Project Sdk="Microsoft.NET.Sdk">
                   <PropertyGroup>
-                    <TargetFramework>netstandard2.1</TargetFramework>
+                    <TargetFramework>{{commonFramework}}</TargetFramework>
                     <RestorePackagesPath>$(MSBuildProjectDirectory)/../packages</RestorePackagesPath>
                     <RestoreNoCache>true</RestoreNoCache><NuGetAudit>false</NuGetAudit>
                     <UseSharedCompilation>false</UseSharedCompilation>
                   </PropertyGroup>
                 </Project>
                 """);
+        }
+
+        private void WriteSourcesAndSettings()
+        {
             _directory.WriteFile("Subject/Subject.cs", """
                 public static class Subject
                 {
                     public static int Calculate(int value) => value > 0 ? value + 1 : 0;
                 }
                 """);
-        }
 
-        private void WriteProbe()
-        {
             // The two files deliberately share a name and disagree on both the reload value and
             // a sibling variable, so a wrong base directory is visible at test-host startup.
             var probe = TestPathUtils.PathUnder(Root, "Probe");

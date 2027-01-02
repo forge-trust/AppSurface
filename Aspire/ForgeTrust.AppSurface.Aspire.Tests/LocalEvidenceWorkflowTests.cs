@@ -556,13 +556,9 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
-        var producerRuns = 0;
+        var producer = new CountingProofProducer();
         var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                producerRuns++;
-                return await BuildCompleteProofAsync(runOptions, token);
-            },
+            workflow: producer.RunAsync,
             probeCommand: (request, _) =>
             {
                 Assert.Equal(["--info"], request.Arguments);
@@ -572,7 +568,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
 
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, ReadManifest(LastOutput).ClaimKind);
     }
 
@@ -628,13 +624,9 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
         var policy = TestPathUtils.PathUnder(fixture.Root, ".github", "evidence.policy.json");
         var probes = 0;
-        var producerRuns = 0;
+        var producer = new CountingProofProducer();
         var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                producerRuns++;
-                return await BuildCompleteProofAsync(runOptions, token);
-            },
+            workflow: producer.RunAsync,
             probeCommand: async (request, token) =>
             {
                 Assert.Equal(["--info"], request.Arguments);
@@ -649,7 +641,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
 
         Assert.Contains("source or policy changed", failure.Message, StringComparison.Ordinal);
-        Assert.Equal(0, producerRuns);
+        Assert.Equal(0, producer.Runs);
         Assert.False(File.Exists(TestPathUtils.PathUnder(LastOutput, "proof", "evidence-manifest.json")));
     }
 
@@ -666,7 +658,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var runner = new EvidenceCommandRunner();
         var sdkReads = 0;
         var configReads = 0;
-        var producerRuns = 0;
+        var producer = new CountingProofProducer();
         async Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token)
         {
             if (request.Arguments.SequenceEqual(["--info"]))
@@ -686,18 +678,14 @@ public sealed class LocalEvidenceWorkflowTests(
             return await fixture.ProbeAsync(request, token);
         }
         var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                producerRuns++;
-                return await BuildCompleteProofAsync(runOptions, token);
-            },
+            workflow: producer.RunAsync,
             probeCommand: ProbeAsync);
         var options = Options(fixture, scope: "coverage") with { Dotnet = host };
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
 
         Assert.Contains("inputs changed", failure.Message, StringComparison.Ordinal);
-        Assert.Equal(0, producerRuns);
+        Assert.Equal(0, producer.Runs);
         Assert.Equal(2, sdkReads);
         Assert.Equal(2, configReads);
         Assert.False(File.Exists(TestPathUtils.PathUnder(LastOutput, "proof", "evidence-manifest.json")));
@@ -771,14 +759,10 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
 
         var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
         var receipt = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json");
@@ -800,12 +784,12 @@ public sealed class LocalEvidenceWorkflowTests(
         // The explicit run writes elsewhere, so the forced run still starts with the matching pass.
         var explicitOptions = Options(fixture, scope: "coverage");
         await AssertFreshRunAsync(workflow, explicitOptions);
-        Assert.Equal(2, runs);
+        Assert.Equal(2, producer.Runs);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, ReadManifest(explicitOptions.Output!).ClaimKind);
         await AssertManagedPassUnchangedAsync();
 
         await AssertFreshRunAsync(workflow, options with { Fresh = true }, "--fresh true was requested.");
-        Assert.Equal(3, runs);
+        Assert.Equal(3, producer.Runs);
 
         async Task AssertManagedPassUnchangedAsync()
         {
@@ -822,13 +806,9 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("true"));
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
+        var producer = new CountingProofProducer();
         var evaluations = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        }, (request, _) =>
+        var workflow = fixture.CreateWorkflow(producer.RunAsync, (request, _) =>
         {
             Interlocked.Increment(ref evaluations);
             Assert.Equal(fixture.Root, request.WorkingDirectory);
@@ -841,7 +821,7 @@ public sealed class LocalEvidenceWorkflowTests(
         });
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
         Assert.True(evaluations >= 3);
 
         // The verified replacement for the first flip is the starting pass for the reverse flip.
@@ -853,9 +833,9 @@ public sealed class LocalEvidenceWorkflowTests(
             var before = evaluations;
             await ChangeAsync(fixture, "Tests/policy.runsettings", Settings(value));
             await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-            Assert.Equal(expectedRuns, runs);
+            Assert.Equal(expectedRuns, producer.Runs);
             await AssertReusedRunAsync(workflow, options);
-            Assert.Equal(expectedRuns, runs);
+            Assert.Equal(expectedRuns, producer.Runs);
             Assert.True(evaluations >= before + 3);
         }
     }
@@ -870,13 +850,9 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "Tests/first.runsettings", Settings("true"));
         await ChangeAsync(fixture, "Tests/second.runsettings", Settings("false"));
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
+        var producer = new CountingProofProducer();
         var evaluations = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        }, (_, _) =>
+        var workflow = fixture.CreateWorkflow(producer.RunAsync, (_, _) =>
         {
             var lastStableRead = changesDuringAdmission ? 1 : 2;
             var name = Interlocked.Increment(ref evaluations) <= lastStableRead ? "first.runsettings" : "second.runsettings";
@@ -888,17 +864,17 @@ public sealed class LocalEvidenceWorkflowTests(
         {
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
             Assert.Contains("inputs changed", failure.Message, StringComparison.Ordinal);
-            Assert.Equal(0, runs);
+            Assert.Equal(0, producer.Runs);
         }
         else
         {
             Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
-            Assert.Equal(1, runs);
+            Assert.Equal(1, producer.Runs);
         }
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json")));
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(changesDuringAdmission ? 1 : 2, runs);
+        Assert.Equal(changesDuringAdmission ? 1 : 2, producer.Runs);
     }
 
     [Fact]
@@ -973,15 +949,11 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "docs/guide.md", "local docs change");
         var options = ManagedOptions(fixture);
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
-        {
-            producerRuns++;
-            return await BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var archive = TestPathUtils.PathUnder(retained, "latest.zip");
@@ -1015,7 +987,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.revoked")));
 
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
         var repairedPlanJson = ReadArchive(retained, "latest.zip", "plan/evidence-plan.json");
         var repairedManifestJson = ReadArchive(retained, "latest.zip", "proof/evidence-manifest.json");
         Assert.NotNull(repairedPlanJson);
@@ -1026,7 +998,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.True(EvidenceManifestBuilder.Verify(repairedPlan, repairedManifest));
 
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -1062,22 +1034,18 @@ public sealed class LocalEvidenceWorkflowTests(
 
         var options = ManagedOptions(fixture, scope: "coverage");
         options = options with { Dotnet = wrapper };
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        }, probeEverySdkRead: true);
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync, probeEverySdkRead: true);
 
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
         Assert.True(File.Exists(archive));
         await File.WriteAllTextAsync(counter, "0\n");
         await File.WriteAllTextAsync(armed, "armed\n");
 
         await AssertFreshRunAsync(workflow, options, "the retained proof or its receipt is unusable.");
 
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
         // Two reuse probes, fresh admission, pre-launch coverage settings and final verification.
         Assert.Equal("5", (await File.ReadAllTextAsync(counter)).Trim());
         var retained = Path.GetDirectoryName(archive)!;
@@ -1091,7 +1059,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.True(EvidenceManifestBuilder.Verify(plan, manifest));
 
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -1401,14 +1369,10 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "/local-scratch/\n");
         await ChangeAsync(fixture, "local-scratch/temporary-input.txt", "unsupported ignored input");
@@ -1419,7 +1383,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Contains("Local evidence reuse skipped: validation inputs could not be fingerprinted. Ignored directory 'local-scratch' is outside the supported input inventory.",
             result.Output, StringComparison.Ordinal);
         Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -1433,15 +1397,11 @@ public sealed class LocalEvidenceWorkflowTests(
         await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "/.gstack/\n");
         await ChangeAsync(fixture, ".gstack/notes.txt", "Regular ignored input.");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var fifoPath = TestPathUtils.PathUnder(fixture.Root, ".gstack", "local-output-pipe");
         var createFifo = await new EvidenceCommandRunner().RunAsync(
@@ -1456,13 +1416,13 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Contains("Could not read worktree input", result.Output, StringComparison.Ordinal);
         Assert.Contains(".gstack/local-output-pipe", result.Output, StringComparison.Ordinal);
         Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
 
         File.Delete(fifoPath);
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(3, producerRuns);
+        Assert.Equal(3, producer.Runs);
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(3, producerRuns);
+        Assert.Equal(3, producer.Runs);
     }
 
     [Fact]
@@ -1474,14 +1434,10 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var receipt = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json");
         var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
@@ -1506,12 +1462,12 @@ public sealed class LocalEvidenceWorkflowTests(
             Assert.Equal(0, result.ExitCode);
             Assert.Contains("Local evidence reuse skipped: the retained proof or its receipt is unusable.", result.Output, StringComparison.Ordinal);
             Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-            Assert.Equal(expectedRuns, producerRuns);
+            Assert.Equal(expectedRuns, producer.Runs);
             Assert.True(new FileInfo(receipt).Length > 0);
             Assert.NotNull(ReadArchive(Path.GetDirectoryName(archive)!, "latest.zip", "proof/evidence-manifest.json"));
 
             await AssertReusedRunAsync(workflow, options);
-            Assert.Equal(expectedRuns, producerRuns);
+            Assert.Equal(expectedRuns, producer.Runs);
         }
     }
 
@@ -1534,12 +1490,8 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(0, createFifo.ExitCode);
 
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         var (result, completedPromptly) = await CompleteFifoSensitiveRunAsync(
             CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None)), configPath);
 
@@ -1547,7 +1499,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("Local evidence reuse skipped: validation inputs could not be fingerprinted.", result.Output, StringComparison.Ordinal);
         Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
     }
 
     [Fact]
@@ -1565,24 +1517,20 @@ public sealed class LocalEvidenceWorkflowTests(
         File.SetUnixFileMode(executablePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var originalBytes = await File.ReadAllBytesAsync(executablePath);
         File.SetUnixFileMode(executablePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         Assert.Equal(originalBytes, await File.ReadAllBytesAsync(executablePath));
 
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -1615,17 +1563,13 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         // Change one input at a time. A hit on the preceding pass proves that the next miss
         // cannot be explained by an unusable receipt left behind by an earlier step.
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { int Updated; }");
         await VerifyReplacementAsync(2);
 
@@ -1635,14 +1579,14 @@ public sealed class LocalEvidenceWorkflowTests(
 
         await File.AppendAllTextAsync(options.Policy!, "\n");
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(4, runs);
+        Assert.Equal(4, producer.Runs);
 
         async Task VerifyReplacementAsync(int expectedRuns)
         {
             await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-            Assert.Equal(expectedRuns, runs);
+            Assert.Equal(expectedRuns, producer.Runs);
             await AssertReusedRunAsync(workflow, options);
-            Assert.Equal(expectedRuns, runs);
+            Assert.Equal(expectedRuns, producer.Runs);
         }
     }
 
@@ -1652,24 +1596,20 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
         var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
         await File.AppendAllTextAsync(archive, "unexpected archive bytes");
         await AssertFreshRunAsync(workflow, options, "the retained proof or its receipt is unusable.");
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, runs);
+        Assert.Equal(2, producer.Runs);
 
         File.Delete(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json"));
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(3, runs);
+        Assert.Equal(3, producer.Runs);
     }
 
     [Fact]
@@ -1679,20 +1619,16 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         await GitAsync(fixture.Root, "branch", "comparison");
         var options = ManagedOptions(fixture, scope: "coverage") with { Base = "comparison" };
-        var runs = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
 
         // Move the comparison without changing HEAD, source bytes or the merge base.
         await GitAsync(fixture.Root, "update-ref", "refs/heads/comparison", repositoryTemplate.ComparisonTip, fixture.Head);
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, runs);
+        Assert.Equal(2, producer.Runs);
 
         const string environmentName = "APPSURFACE_TEST_LOCAL_EVIDENCE_INPUT";
         var previous = Environment.GetEnvironmentVariable(environmentName);
@@ -1701,10 +1637,10 @@ public sealed class LocalEvidenceWorkflowTests(
             Environment.SetEnvironmentVariable(environmentName, previous + "-changed");
             await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
             await AssertReusedRunAsync(workflow, options);
-            Assert.Equal(3, runs);
+            Assert.Equal(3, producer.Runs);
 
             await AssertFreshRunAsync(workflow, options with { Scope = "all" }, "validation inputs changed.");
-            Assert.Equal(4, runs);
+            Assert.Equal(4, producer.Runs);
         }
         finally
         {
@@ -2993,6 +2929,21 @@ public sealed class LocalEvidenceWorkflowTests(
 
     private static EvidencePlan ReadPlan(string output) => EvidenceCanonicalJson.Deserialize<EvidencePlan>(File.ReadAllBytes(Path.Join(output, "plan", "evidence-plan.json")));
     private static EvidenceManifest ReadManifest(string output) => EvidenceCanonicalJson.Deserialize<EvidenceManifest>(File.ReadAllBytes(Path.Join(output, "proof", "evidence-manifest.json")));
+
+    /// <summary>Counts fresh proof requests for a single test, including attempts that fail during proof creation.</summary>
+    private sealed class CountingProofProducer
+    {
+        /// <summary>Number of producer invocations. Reusing a retained pass must leave this unchanged.</summary>
+        internal int Runs { get; private set; }
+
+        /// <summary>Records the invocation before building the same complete proof as an uncounted run.</summary>
+        internal Task<EvidenceManifest> RunAsync(RepositoryEvidenceRequest options,
+            CancellationToken cancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext execution)
+        {
+            Runs++;
+            return BuildCompleteFreshProofAsync(options, cancellationToken, execution);
+        }
+    }
 
     private static Task<EvidenceManifest> BuildCompleteFreshProofAsync(RepositoryEvidenceRequest options,
         CancellationToken cancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext _) =>

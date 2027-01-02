@@ -232,8 +232,10 @@ public sealed class RepositoryAppSurfaceEvaluatorDocsTests(RepositoryAppSurfaceE
 
         /// <summary>Lets lifecycle tests supply documents without harvesting the repository.</summary>
         /// <param name="readDocuments">Called once on the first request for the shared aggregator.</param>
-        internal EvaluatorFixture(Func<Task<IReadOnlyList<DocNode>>> readDocuments) =>
+        internal EvaluatorFixture(Func<Task<IReadOnlyList<DocNode>>> readDocuments)
+        {
             _aggregator = new(async () => CreateAggregator(await readDocuments()));
+        }
 
         /// <summary>Leaves the document source and caches untouched until a test requests the index.</summary>
         public Task InitializeAsync() => Task.CompletedTask;

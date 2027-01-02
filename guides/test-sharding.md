@@ -366,8 +366,12 @@ environment. Evaluate the project once in that process and let the producer run 
 and execution for each filter. The [coverage reload fixture](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageReloadSdkTests.cs)
 uses both frameworks for driver selection and conflicting settings. Exercise each refusal once
 with the SDK and keep both drivers in the [workflow tests](../Cli/ForgeTrust.AppSurface.Cli.Tests/CoverageRunReloadTests.cs).
-Compile the library under test for `netstandard2.1` once. Each framework gets its own copy to
-instrument in the probe's output directory. Verify a hit in that library for every published report.
+Compile the library under test once against a framework both probe targets can use. Pair
+`net10.0` and `net9.0` with a `net9.0` library when the offline cache has matching packs.
+Otherwise pair `net10.0` and `net10.0-windows` with a `net10.0` library. Keep the projects
+in sync on fallback. A warm cache can hide a dependency on `NETStandard.Library.Ref` that
+the locked restore does not supply. Each host instruments its own copy of the library.
+Verify a hit in that library for every published report.
 For each driver, restore and build both probe frameworks once before switching between mixed and
 unset settings. The collector exercises the automatic mixed build. The MSBuild driver exercises
 the explicit unset build. Launch the other settings with `--no-build` on the same assemblies.
@@ -459,8 +463,8 @@ In [Aspire compiler tests](../Aspire/ForgeTrust.AppSurface.Aspire.Tests/PathPoli
 consumers of the same source-built packages can share a compiler workspace. Verify each owner's
 assembly binding and keep its restore inputs separate from other versions. Opposite preprocessor
 conditions can share a graph when distinct source files identify each expected diagnostic.
-Use the SDK's built-in `netstandard2.1` reference pack when a test needs a second framework
-for discovery or ordering. Keep `netstandard2.0` where the package-backed restore is part of the proof.
+Use `netstandard2.1` for discovery or ordering when the fixture can restore its reference pack.
+Keep `netstandard2.0` where the package-backed restore is part of the proof.
 For reference overrides, give each caller a unique symbol in the shared library. Assert which
 call binds to the framework in Release so an assembly from another caller cannot pass.
 Exercise directory and project response files on separate owners alongside a pair of ordinary
