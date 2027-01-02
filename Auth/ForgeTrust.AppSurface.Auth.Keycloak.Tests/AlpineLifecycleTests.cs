@@ -41,7 +41,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("arm64")]
     public async Task ReopenAndRollbackKeepTheProtectedAutomaticFloor(string architecture)
     {
-        using var fixture = new Candidate(architecture);
+        using var fixture = new Candidate(repository, architecture);
         var first = Journal(fixture);
         using var original = await Preview(fixture, first);
         Assert.Equal(fixture.Seed.SourceImage, original.Recipe.SourceImage);
@@ -124,7 +124,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task HostDecisionsCannotBeInferredFromLocalArtifacts()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var first = Journal(fixture);
         Assert.Equal(KeycloakFailureCode.Conflict, Assert.Throws<KeycloakSecurityException>(() =>
             Journal(fixture, "invalid")).Code);
@@ -161,7 +161,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("cancel", KeycloakFailureCode.Cancelled)]
     public async Task PendingReplayRequiresAuthorityAndEveryRetainedByte(string mutation, KeycloakFailureCode code)
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var first = Journal(fixture);
         using var candidate = await Preview(fixture, first);
         var directory = fixture.Path("pending");
@@ -195,7 +195,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task AcceptanceIsExclusiveAndRequiresTheExactIndependentDecision()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var first = Journal(fixture);
         using var candidate = await Preview(fixture, first);
         var directory = fixture.Path("captured");
@@ -230,7 +230,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task ProtectedJournalRejectsCorruptionAndLoss()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var first = Journal(fixture);
         using var candidate = await Preview(fixture, first);
         var directory = fixture.Path("captured");
@@ -268,7 +268,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task ReceiptMustBePinnedClosedOriginalAndFresh()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var first = Journal(fixture);
         var bytes = Acquisition(fixture.State);
         Assert.Equal(KeycloakFailureCode.ProvenanceRejected, Assert.Throws<KeycloakSecurityException>(() =>
@@ -293,7 +293,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task AuthenticatedAcquisitionDerivesAllSixUrlsAndRechecksTheSelectedBytes()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         fixture.Replace("1.37.0-r35");
         var first = Journal(fixture);
         var fixedInputs = fixture.Inputs with
@@ -326,7 +326,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("amd64", Amd64ModuleBytes)]
     public async Task ReopenRevalidatesCorrettoBeforeGrantingTheModuleException(string architecture, long currentSize)
     {
-        using var fixture = new Candidate(architecture, ModuleLayer(currentSize + 5));
+        using var fixture = new Candidate(repository, architecture, ModuleLayer(currentSize + 5));
         var first = Journal(fixture);
         using var candidate = await Preview(fixture, first);
         var directory = fixture.Path("corretto");
@@ -351,7 +351,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("template")]
     public async Task RollingIdCannotAuthorizeFixedInputs(string role)
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         const string id = "apk-zlib";
         var original = fixture.Seed;
         var hash = original.MaterialReferences.Single(x => x.Id == id).Sha256;

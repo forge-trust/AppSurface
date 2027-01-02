@@ -114,9 +114,10 @@ internal static class LocalEvidenceInputFingerprint
 
         try
         {
-            ignoredBuildDirectories = inputs.IncludesPackageChecks || inputs.Dotnet is not null
-                ? await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(inputs.Repository, cancellationToken)
+            var ignored = inputs.IncludesPackageChecks || inputs.Dotnet is not null
+                ? await LocalEvidenceIgnoredPaths.ReadDirectoriesAsync(inputs.Repository, cancellationToken)
                 : null;
+            ignoredBuildDirectories = ignored?.BuildDirectories;
             // Keep disk inventory independent of reuse. A mixed profile containing a fresh-only
             // producer cannot use an outer archive and must never launch coverage identity probes.
             if (!EvidenceProducerCatalog.AllowsLocalArchiveReuse(inputs.Profile))
@@ -129,7 +130,8 @@ internal static class LocalEvidenceInputFingerprint
                     return Unavailable(packageProjects.Reason, packageProjects.DiagnosticPath);
             }
 
-            var comparison = await RepositoryGitChanges.ResolveLocalBaseAsync(inputs.Repository, inputs.ComparisonRevision, cancellationToken);
+            var comparison = await RepositoryGitChanges.ResolveLocalBaseAsync(
+                inputs.Repository, inputs.ComparisonRevision, cancellationToken, ignored);
             if (comparison != inputs.ComparisonCommit)
                 return Unavailable(UnavailableReason.ComparisonChanged);
 
@@ -138,7 +140,7 @@ internal static class LocalEvidenceInputFingerprint
             if (inputs.Dotnet is { } dotnet)
             {
                 await RequirePlainVisibleInputsAsync(inputs.Repository, cancellationToken);
-                await CaptureIgnoredFilesAsync(inputs.Repository, files, ignoredBuildDirectories, MaximumIgnoredInputBytes, cancellationToken);
+                await CaptureIgnoredFilesAsync(inputs.Repository, files, ignored!, MaximumIgnoredInputBytes, cancellationToken);
                 CaptureInheritedConfig(inputs.Repository, files, cancellationToken);
                 var run = settlement.Track(probeCommand ?? new EvidenceCommandRunner().RunAsync);
                 var sdkProbe = new EvidenceCommandRequest(dotnet, ["--info"], inputs.Repository, TimeSpan.FromSeconds(15))
@@ -226,7 +228,7 @@ internal static class LocalEvidenceInputFingerprint
     {
         try
         {
-            ignoredBuildDirectories ??= await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(repository, token);
+            ignoredBuildDirectories ??= await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(repository, token);
             var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
             await HashInputsAsync(EnumeratePackageProjects(repository, ignoredBuildDirectories, token), files, MaximumPackageProjectBytes,
                 includeExecutePermissions: false, token);
@@ -297,15 +299,15 @@ internal static class LocalEvidenceInputFingerprint
     /// <summary>Records every logical ignored path, charging each physical file once per snapshot.</summary>
     /// <param name="repository">Absolute worktree root to inventory.</param>
     /// <param name="files">Receives digests and alias destinations. Discard partial entries on failure.</param>
-    /// <param name="ignoredBuildDirectories">Git-ignored build directories excluded from content hashing.</param>
+    /// <param name="ignored">Current Git status. Only wholly ignored build directories are excluded from hashing.</param>
     /// <param name="maximumBytes">Byte budget for distinct files. Local validation supplies its fixed 128 MiB limit.</param>
     /// <param name="token">Cancels inventory and reads.</param>
     /// <exception cref="IOException">The inputs cannot be read within the budget.</exception>
     internal static async Task CaptureIgnoredFilesAsync(string repository, IDictionary<string, string> files,
-        IReadOnlySet<string>? ignoredBuildDirectories, long maximumBytes, CancellationToken token)
+        IgnoredDirectoryInventory ignored, long maximumBytes, CancellationToken token)
     {
-        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(repository, token);
-        var inputs = EnumerateIgnoredInputs(repository, paths, ignoredBuildDirectories, token);
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(repository, token, ignored);
+        var inputs = EnumerateIgnoredInputs(repository, paths, ignored.BuildDirectories, token);
         await HashInputsAsync(inputs, files, maximumBytes, includeExecutePermissions: true, token);
     }
 

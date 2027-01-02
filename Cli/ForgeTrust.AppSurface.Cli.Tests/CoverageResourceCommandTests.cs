@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Xml.Linq;
+using CliFx;
+using CliFx.Infrastructure;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Evidence.Contracts;
 using ForgeTrust.AppSurface.Testing;
@@ -57,7 +59,7 @@ public sealed class CoverageResourceCommandTests(CoverageResourceCommandFixture 
         string[] selection = filter
             ? ["--test-argument", "--filter", "--test-argument", "FullyQualifiedName~PlainFactHasNoResource"]
             : ["--no-test-hosts"];
-        var baseline = await fixture.RunAsync($"single-{filter}", selection: selection);
+        var baseline = await fixture.RunAsync($"single-{filter}", selection: selection, externalGate: true);
         var limited = await fixture.RunAsync($"single-capped-{filter}", ["postgres=1"], selection);
         AssertParity(baseline, limited);
         Assert.Equal(!filter, limited.PassedGate);
@@ -115,6 +117,8 @@ public sealed class CoverageResourceCommandTests(CoverageResourceCommandFixture 
 
 public sealed class CoverageResourceCommandFixture : IAsyncLifetime
 {
+    private static readonly TimeSpan CommandTimeout = TimeSpan.FromMinutes(4);
+    private readonly string _dotnet = TestDotnetHost.ResolveExisting();
     private readonly TestDirectory _workspace = TestDirectory.Create();
     private readonly EvidenceCommandRunner _runner = new();
     private string _project = null!;
@@ -170,7 +174,7 @@ public sealed class CoverageResourceCommandFixture : IAsyncLifetime
     }
 
     private EvidenceCommandRequest Request(IReadOnlyList<string> arguments) =>
-        new(TestDotnetHost.ResolveExisting(), arguments, _workspace.Path, TimeSpan.FromMinutes(4));
+        new(_dotnet, arguments, _workspace.Path, CommandTimeout);
 
     private static void AssertSucceeded(EvidenceCommandResult result)
     {
@@ -201,8 +205,15 @@ public sealed class CoverageResourceCommandFixture : IAsyncLifetime
         Assert.Null(await RunProducerAsync(command, expectSuccess: false));
     }
 
+    /// <summary>Runs a real scheduler and checks the selected cases, coverage points and gate result.</summary>
+    /// <param name="name">Unique output and synchronization directory name for this run.</param>
+    /// <param name="capacities">Optional resource limits in CLI syntax.</param>
+    /// <param name="selection">Optional test selection arguments, including any host fallback.</param>
+    /// <param name="overlap">Require the uncapped hosts to rendezvous.</param>
+    /// <param name="wrap">Launch through the bounded evidence producer.</param>
+    /// <param name="externalGate">Use a separate CLI process to check the gate's exit behavior.</param>
     internal async Task<CoverageResourceCommandTests.Observation> RunAsync(string name, string[]? capacities = null,
-        string[]? selection = null, bool overlap = false, bool wrap = false)
+        string[]? selection = null, bool overlap = false, bool wrap = false, bool externalGate = false)
     {
         var output = TestPathUtils.PathUnder(_workspace.Path, "results", name);
         Assert.False(Directory.Exists(output));
@@ -250,15 +261,45 @@ public sealed class CoverageResourceCommandFixture : IAsyncLifetime
         var branches = points.Where(p => p.Attribute("condition-coverage") is not null)
             .Select(p => $"{(int)p.Attribute("number")!}/{p.Attribute("condition-coverage")!.Value}").Order().ToArray();
 
-        var gateDirectory = TestPathUtils.PathUnder(_workspace.Path, "gates", name);
-        var gate = await _runner.RunAsync(Request([_cli, "coverage", "gate", "--coverage", report,
-            "--min-line", "100", "--min-branch", "100", "--tolerance", "0", "--output", gateDirectory,
-            "--no-github-summary"]), CancellationToken.None);
-        var gatePath = TestPathUtils.PathUnder(gateDirectory, "coverage-gate.json");
-        Assert.True(File.Exists(gatePath), $"{gate.StandardOutput}\n{gate.StandardError}");
-        var passed = JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(gatePath)).GetProperty("passed").GetBoolean();
-        Assert.Equal(passed, gate.ExitCode == 0);
+        var passed = await RunGateAsync(report, TestPathUtils.PathUnder(_workspace.Path, "gates", name), externalGate);
         return new(timings, cases, lines, branches, passed, warnings);
+    }
+
+    /// <summary>Checks the real gate command and its exit status for every fresh report.</summary>
+    /// <remarks>Exercise CLI startup and exit for the passing and failing fallback baselines. Use
+    /// the same arguments and a private console for the repeated comparisons. The resource scheduler
+    /// and wrapped producer always run as external commands.</remarks>
+    private async Task<bool> RunGateAsync(string report, string gateDirectory, bool external)
+    {
+        string[] arguments = ["coverage", "gate", "--coverage", report,
+            "--min-line", "100", "--min-branch", "100", "--tolerance", "0", "--output", gateDirectory,
+            "--no-github-summary"];
+        int exitCode;
+        string output, error;
+        if (external)
+        {
+            var result = await _runner.RunAsync(Request([_cli, .. arguments]), CancellationToken.None);
+            Assert.False(result.OutputTruncated);
+            (exitCode, output, error) = (result.ExitCode, result.StandardOutput, result.StandardError);
+        }
+        else
+        {
+            using var console = new FakeInMemoryConsole();
+            var gate = new CommandLineApplicationBuilder()
+                .AddCommand(CoverageGateCommand.Descriptor)
+                .UseConsole(console)
+                .Build();
+            console.RequestCancellation(CommandTimeout);
+            exitCode = await gate.RunAsync(arguments).AsTask().WaitAsync(CommandTimeout);
+            output = console.ReadOutputString();
+            error = console.ReadErrorString();
+        }
+        var gatePath = TestPathUtils.PathUnder(gateDirectory, "coverage-gate.json");
+        Assert.True(File.Exists(gatePath), $"{output}\n{error}");
+        var passed = JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(gatePath)).GetProperty("passed").GetBoolean();
+        Assert.Equal(passed, exitCode == 0);
+        if (!passed) Assert.Contains("ASCOV020", error, StringComparison.Ordinal);
+        return passed;
     }
 
     private static readonly string FixtureSource = """

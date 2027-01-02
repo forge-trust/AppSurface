@@ -44,8 +44,17 @@ public sealed class NativeCandidateFixture : IDisposable
     /// <summary>Copies the checkout's committed consumer to a fresh case path and returns its base commit.</summary>
     internal Task<string> CopyCheckoutConsumerAsync(string destination) => CopyAsync(_consumer, destination);
 
-    /// <summary>Copies the selected tamper consumer to a fresh case path and returns its original commit.</summary>
-    internal Task<string> CopyTamperConsumerAsync(string destination) => CopyAsync(_tamperConsumer, destination);
+    /// <summary>Returns the committed tamper source, optionally copied for a source mutation.</summary>
+    /// <param name="writableCopy">A fresh destination for tests that edit the original. Omit for read-only use.</param>
+    /// <returns>The selected source path and the baseline commit the producer must check out.</returns>
+    internal async Task<(string Path, string Commit)> TamperConsumerAsync(string? writableCopy = null)
+    {
+        if (writableCopy is not null)
+            return (writableCopy, await CopyAsync(_tamperConsumer, writableCopy));
+
+        var consumer = await _tamperConsumer.Value;
+        return (consumer.Path, consumer.Commit);
+    }
 
     private static async Task<string> CopyAsync(Lazy<Task<Consumer>> template, string destination)
     {
@@ -102,15 +111,21 @@ public sealed class NativeCandidateFixture : IDisposable
             File.Copy(file, target);
         }
         await GitAsync(destination, "init", "--quiet");
-        await GitAsync(destination, "config", "user.name", "Native evidence fixture");
-        await GitAsync(destination, "config", "user.email", "native-evidence@example.invalid");
         await GitAsync(destination, "add", ".");
-        await GitAsync(destination, "commit", "--quiet", "-m", "Consumer fixture");
-        return new Consumer(destination, await GitAsync(destination, "rev-parse", "HEAD"));
+        return new Consumer(destination, await CommitFixtureAsync(destination, "Consumer fixture"));
+    }
+
+    /// <summary>Commits tracked changes in a disposable consumer and returns the full commit ID.</summary>
+    /// <remarks>Supply the fixture author only to Git's commit process so a copied history needs no config writes.</remarks>
+    internal static async Task<string> CommitFixtureAsync(string directory, string message)
+    {
+        await GitAsync(directory, "-c", "user.name=Native evidence fixture", "-c", "user.email=native-evidence@example.invalid",
+            "commit", "--quiet", "-am", message);
+        return await GitAsync(directory, "rev-parse", "HEAD");
     }
 
     /// <summary>Runs a bounded Git command in a fixture repository and returns trimmed output.</summary>
-    internal static async Task<string> GitAsync(string directory, params string[] arguments)
+    private static async Task<string> GitAsync(string directory, params string[] arguments)
     {
         var result = await new EvidenceCommandRunner().RunAsync(new EvidenceCommandRequest(
             "git", arguments, directory, TimeSpan.FromSeconds(30)));

@@ -335,15 +335,45 @@ public sealed partial class CoverageRunTestHostWorkflowTests
         }, console, CancellationToken.None);
         Assert.True(result.Success);
         var output = TestPathUtils.PathUnder(fixture.Root, "redirected");
-        var evaluations = runner.Commands.Where(a => a[0] == "msbuild").ToArray();
-        Assert.NotEmpty(evaluations);
-        Assert.All(evaluations, command =>
-        {
-            Assert.Contains($"-property:OutputPath=\"{output}\"", command);
-            Assert.Contains("-property:_CommandLineDefinedOutputPath=true", command);
-        });
+        var evaluation = Assert.Single(runner.Commands, command => command[0] == "msbuild");
+        Assert.Contains($"-property:OutputPath=\"{output}\"", evaluation);
+        Assert.Contains("-property:_CommandLineDefinedOutputPath=true", evaluation);
         Assert.Contains("ASCOV149 Resource 'database'", console.ReadErrorString(), StringComparison.Ordinal);
         Assert.DoesNotContain(runner.Commands, a => a[0] == "build");
+    }
+
+    [Theory]
+    [InlineData("inline")]
+    [InlineData("framework")]
+    [InlineData("matching")]
+    public async Task ResourceQueue_ReusesOnlyMatchingCurrentCapabilityInputs(string mode)
+    {
+        using var fixture = Fixture.Create("");
+        using var console = new FakeInMemoryConsole();
+        var runner = fixture.ResourceRunner();
+        runner.ResourceItems = [new { Identity = "original" }];
+        runner.OnStarted = (_, _) =>
+        {
+            runner.ResourceItems = [new { Identity = "rebuilt" }];
+            return Task.CompletedTask;
+        };
+        var result = await fixture.Workflow(runner).RunAsync(fixture.Request() with
+        {
+            NoBuild = mode != "inline",
+            TestArguments = mode == "framework" ? ["--framework", "net10.0"] : ["-p:Flavor=One", "-e", "MODE=test"],
+        }, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var queries = runner.Commands.Where(command => command[0] == "msbuild").ToArray();
+        Assert.Equal(mode == "matching" ? 1 : 2, queries.Length);
+        if (mode == "framework")
+        {
+            // Reload selects the inner framework separately. Resource discovery also sets the outer property.
+            Assert.DoesNotContain("-property:TargetFramework=net10.0", queries[0]);
+            Assert.Contains("-property:TargetFramework=net10.0", queries[1]);
+        }
+        var expected = mode == "inline" ? "rebuilt" : "original";
+        Assert.Contains($"ASCOV149 Resource '{expected}'", console.ReadErrorString(), StringComparison.Ordinal);
     }
 
     [Fact]

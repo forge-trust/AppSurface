@@ -1,5 +1,4 @@
 using System.Collections;
-using System.Diagnostics;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -9,6 +8,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Configuration.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Primitives;
 
 namespace AuthReloadConsumer;
 
@@ -119,17 +119,19 @@ public static class ReloadProbe
             ?? throw new InvalidOperationException("Missing settings file.");
         var stagingFile = Environment.GetEnvironmentVariable("ISSUE998_AUTH_STAGING_FILE")
             ?? throw new InvalidOperationException("Missing staging file.");
+        // Subscribe before the move. An unrelated provider notification cannot satisfy the edit.
+        var reloaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = expectedReload ? ChangeToken.OnChange(configuration.GetReloadToken, () =>
+        {
+            if (configuration["Issue998:Value"] == "changed")
+                reloaded.TrySetResult();
+        }) : null;
         await File.WriteAllTextAsync(stagingFile, """{"Issue998":{"Value":"changed"}}""");
         File.Move(stagingFile, settingsFile, overwrite: true);
 
         if (expectedReload)
         {
-            var wait = Stopwatch.StartNew();
-            while (await client.GetStringAsync("/value") != "changed" && wait.Elapsed < TimeSpan.FromSeconds(15))
-            {
-                await Task.Delay(100);
-            }
-
+            await reloaded.Task.WaitAsync(TimeSpan.FromSeconds(15));
             if (!token.HasChanged || configuration["Issue998:Value"] != "changed"
                 || await client.GetStringAsync("/value") != "changed")
             {

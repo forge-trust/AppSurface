@@ -420,6 +420,15 @@ public sealed class DurableTemplateNativeSmokeCommandTests
 
     private sealed class FakeRuntime : INativePostgreSqlRuntime
     {
+        internal ManualTimeProvider Clock { get; } = new();
+        public TimeProvider CleanupClock => Clock;
+
+        public Task WaitForCleanupProbeAsync(TimeSpan delay)
+        {
+            Clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
         private static readonly NativePostgreSqlProcessIdentity ProcessIdentity = new(12345, 1_800_000_000);
 
         internal string? BootstrapPassword { get; set; }

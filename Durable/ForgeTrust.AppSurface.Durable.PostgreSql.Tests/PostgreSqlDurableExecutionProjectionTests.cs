@@ -15,14 +15,12 @@ public sealed class PostgreSqlDurableExecutionProjectionTests
         await using var lab = await Lab.CreateAsync();
         var workName = PostgreSqlTestWorkContracts.DeleteProviderAccessName(DurableProviderSafety.Idempotent);
         var registration = lab.Registry.GetRequired(workName, "v1");
-        var schema = new PostgreSqlDurableRuntimeSchemaManager(lab.Database.DataSource);
-        var status = await schema.GetStatusAsync();
         var services = new ServiceCollection();
         services.AddSingleton<DurableWorkRegistration>(registration);
         services.AddAppSurfaceDurablePostgreSql(
             lab.Database.DataSource,
             lab.Database.CreateDataSource(),
-            new PostgreSqlDurableWorkOptions(lab.Epoch, status.StoreId),
+            new PostgreSqlDurableWorkOptions(lab.Epoch, lab.StoreId),
             new PostgreSqlDurableScheduleOptions("appsurface"),
             options =>
             {
@@ -104,22 +102,30 @@ public sealed class PostgreSqlDurableExecutionProjectionTests
         await using var lab = await Lab.CreateAsync();
         var workName = PostgreSqlTestWorkContracts.DeleteProviderAccessName(DurableProviderSafety.Idempotent);
         var scope = new DurableScopeId("execution-tests");
-        for (var index = 0; index < 501; index++)
+        // Commit all 501 real writes for this policy before opening
+        // the instrumented data source and release the seed connection before the first read.
+        await using (var connection = await lab.Database.DataSource.OpenConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
         {
-            var request = policyKind switch
+            var codec = new PostgreSqlOpaqueTestCodec("tests.delete-provider-access", "v1");
+            for (var index = 0; index < 501; index++)
             {
-                0 => new DurableWorkRequest(scope, new DurableCommandId($"page-{index}"), $"page-key-{index}",
-                    workName, "v1", new PostgreSqlOpaqueTestCodec("tests.delete-provider-access", "v1").Encode("legacy"u8.ToArray()),
-                    DurableProviderSafety.Idempotent),
-                1 => Request($"page-{index}", deadline: Anchor.AddMinutes(30), circuitMinutes: 240, offsets: [0, 5]),
-                _ => DurableWorkRequest.CreateWithExecutionPolicy(scope, new DurableCommandId($"page-{index}"),
-                    $"page-key-{index}", workName, "v1",
-                    new PostgreSqlOpaqueTestCodec("tests.delete-provider-access", "v1").Encode("deadline-only"u8.ToArray()),
-                    DurableProviderSafety.Idempotent, DurableWorkExecutionPolicy.FromRetryPolicy(DurableWorkRetryPolicy.Default),
-                    new DurableExecutionDeadline(Anchor.AddMinutes(30))),
-            };
-            var accepted = await lab.Client.EnqueueAsync(request);
-            Assert.True(accepted.IsSuccess, accepted.Problem?.Problem);
+                var request = policyKind switch
+                {
+                    0 => new DurableWorkRequest(scope, new DurableCommandId($"page-{index}"), $"page-key-{index}",
+                        workName, "v1", codec.Encode("legacy"u8.ToArray()),
+                        DurableProviderSafety.Idempotent),
+                    1 => Request($"page-{index}", deadline: Anchor.AddMinutes(30), circuitMinutes: 240, offsets: [0, 5]),
+                    _ => DurableWorkRequest.CreateWithExecutionPolicy(scope, new DurableCommandId($"page-{index}"),
+                        $"page-key-{index}", workName, "v1",
+                        codec.Encode("deadline-only"u8.ToArray()),
+                        DurableProviderSafety.Idempotent, DurableWorkExecutionPolicy.FromRetryPolicy(DurableWorkRetryPolicy.Default),
+                        new DurableExecutionDeadline(Anchor.AddMinutes(30))),
+                };
+                var accepted = await lab.Writer.EnqueueAsync(transaction, request);
+                Assert.True(accepted.IsSuccess, accepted.Problem?.Problem);
+            }
+            await transaction.CommitAsync();
         }
 
         using var commands = new CommandCounter();
@@ -127,12 +133,10 @@ public sealed class PostgreSqlDurableExecutionProjectionTests
         var runtimeBuilder = new NpgsqlDataSourceBuilder(lab.Database.ConnectionString);
         runtimeBuilder.UseLoggerFactory(logging);
         await using var runtime = runtimeBuilder.Build();
-        var schema = new PostgreSqlDurableRuntimeSchemaManager(lab.Database.DataSource);
-        var status = await schema.GetStatusAsync();
         var services = new ServiceCollection();
         services.AddSingleton<DurableWorkRegistration>(lab.Registry.GetRequired(workName, "v1"));
         services.AddAppSurfaceDurablePostgreSql(lab.Database.DataSource, runtime,
-            new PostgreSqlDurableWorkOptions(lab.Epoch, status.StoreId), new PostgreSqlDurableScheduleOptions("appsurface"),
+            new PostgreSqlDurableWorkOptions(lab.Epoch, lab.StoreId), new PostgreSqlDurableScheduleOptions("appsurface"),
             options => { options.WorkerId = "list-command-count"; options.SendWakeNotifications = false; });
         await using var provider = services.BuildServiceProvider();
         var control = provider.GetRequiredService<IDurableWorkControlClient>();
@@ -181,11 +185,10 @@ public sealed class PostgreSqlDurableExecutionProjectionTests
     {
         await using var lab = await Lab.CreateAsync();
         var workName = PostgreSqlTestWorkContracts.DeleteProviderAccessName(DurableProviderSafety.Idempotent);
-        var status = await new PostgreSqlDurableRuntimeSchemaManager(lab.Database.DataSource).GetStatusAsync();
         var services = new ServiceCollection();
         services.AddSingleton<DurableWorkRegistration>(lab.Registry.GetRequired(workName, "v1"));
         services.AddAppSurfaceDurablePostgreSql(lab.Database.DataSource, lab.Database.CreateDataSource(),
-            new PostgreSqlDurableWorkOptions(lab.Epoch, status.StoreId), new PostgreSqlDurableScheduleOptions("appsurface"),
+            new PostgreSqlDurableWorkOptions(lab.Epoch, lab.StoreId), new PostgreSqlDurableScheduleOptions("appsurface"),
             options => { options.WorkerId = "nonblocking-inspection"; options.SendWakeNotifications = false; });
         await using var provider = services.BuildServiceProvider();
         var accepted = await lab.Client.EnqueueAsync(Request("nonblocking-inspection", offsets: [0, 5]));

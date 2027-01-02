@@ -92,7 +92,7 @@ internal sealed class PathPolicyFixtureFeed
         var feed = Directory.CreateDirectory(PathUtils.PathUnder(root, "feed")).FullName;
         // Preserve project-local SDK arguments and report missing projects in manifest order.
         var groups = PackageProjectBatch.Group(snapshotRoot, GetDocsPackagesToPack(snapshotRoot),
-            item => item.ProjectPath != RazorWireProject && File.Exists(PathUtils.PathUnder(snapshotRoot, item.ProjectPath))
+            item => File.Exists(PathUtils.PathUnder(snapshotRoot, item.ProjectPath))
                 ? item.ProjectPath : null, PackageProjectBatch.PackLimit);
         foreach (var group in groups)
         {
@@ -103,7 +103,8 @@ internal sealed class PathPolicyFixtureFeed
             {
                 project = PathUtils.PathUnder(root, stage + ".proj");
                 await File.WriteAllTextAsync(project, PackageProjectBatch.PackDriver(snapshotRoot,
-                    group.Select(item => item.ProjectPath), includeRestore: true), cancellationToken).ConfigureAwait(false);
+                    group.Select(item => item.ProjectPath), includeRestore: true, projectProperties: CompilerPackProperties),
+                    cancellationToken).ConfigureAwait(false);
             }
 
             var start = PackedProofProcess.CreateStartInfo(dotnet,
@@ -113,9 +114,8 @@ internal sealed class PathPolicyFixtureFeed
             // Ignore response files above the generated driver. Group members have none of their own.
             if (group.Count > 1)
                 start.ArgumentList.Add("-noAutoResponse");
-            // The isolated compiler feed uses the Git snapshot's assets. Release packs verify freshness separately.
-            if (relativeProject == RazorWireProject)
-                start.ArgumentList.Add("-p:VerifyRazorWireGeneratedAssetsBeforePack=false");
+            else if (CompilerPackProperties(relativeProject) is { } properties)
+                start.ArgumentList.Add("-p:" + properties);
 
             var result = await PackedProofProcess.RunAsync("pack-" + stage, start, PathUtils.PathUnder(root, stage + ".log"),
                 cancellationToken, TimeSpan.FromMinutes(3)).ConfigureAwait(false);
@@ -138,6 +138,11 @@ internal sealed class PathPolicyFixtureFeed
         PathPolicyRestoreConfig.WriteSourceBuilt(PathUtils.PathUnder(root, "NuGet.Config"), feed);
         return new(root);
     }
+
+    // Only the isolated RazorWire compiler package uses the snapshot's assets. Keep its existing
+    // property scoped to that entry even when the SDK also packs other projects in the same process.
+    private static string? CompilerPackProperties(string project) =>
+        project == RazorWireProject ? "VerifyRazorWireGeneratedAssetsBeforePack=false" : null;
 
     /// <summary>Prepares restore arguments for this fixture feed and creates the project's private lock directory.</summary>
     /// <param name="project">The normalized, repository-relative compiler entry project path.</param>

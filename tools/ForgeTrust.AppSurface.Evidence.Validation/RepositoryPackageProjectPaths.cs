@@ -21,15 +21,23 @@ internal static class RepositoryPackageProjectPaths
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     /// <summary>Lists build directories Git ignores as a whole, leaving tracked and re-included inputs visible.</summary>
-    internal static string[] GitIgnoredBuildDirectoriesArguments() =>
-        ["-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal", "--no-renames", "-z", "--",
+    /// <param name="includeHead">Request porcelain v2 with the current commit for a local fingerprint.
+    /// Package-only callers use the original porcelain v1 records.</param>
+    internal static string[] GitIgnoredBuildDirectoriesArguments(bool includeHead = false) =>
+        ["-c", "core.fsmonitor=false", "status",
+            .. includeHead ? new[] { "--porcelain=v2", "--branch", "--no-ahead-behind" } : ["--porcelain=v1"],
+            "--ignored=matching", "--untracked-files=normal", "--no-renames", "-z", "--",
             ":(glob,icase)**/bin", ":(glob,icase)**/obj"];
 
-    /// <summary>Collects the exact worktree-relative names of build directories Git reports as ignored.</summary>
+    /// <summary>Collects the exact worktree-relative names of ignored build directories from porcelain v1.</summary>
     internal static IReadOnlySet<string> ParseIgnoredBuildDirectories(string status) =>
-        status.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+        SelectBuildDirectories(status.Split('\0', StringSplitOptions.RemoveEmptyEntries)
             .Where(entry => entry.StartsWith("!! ", StringComparison.Ordinal) && entry.EndsWith('/'))
-            .Select(entry => entry[3..^1])
+            .Select(entry => entry[3..]));
+
+    /// <summary>Restricts Git's confirmed directory names to generated roots, removing the trailing slash.</summary>
+    internal static IReadOnlySet<string> SelectBuildDirectories(IEnumerable<string> ignoredDirectories) =>
+        ignoredDirectories.Select(directory => directory[..^1])
             .Where(path => Path.GetFileName(path).Equals("bin", StringComparison.OrdinalIgnoreCase)
                 || Path.GetFileName(path).Equals("obj", StringComparison.OrdinalIgnoreCase))
             .ToHashSet(StringComparer.Ordinal);

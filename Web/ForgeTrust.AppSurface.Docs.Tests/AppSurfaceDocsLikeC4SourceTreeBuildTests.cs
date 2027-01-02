@@ -103,22 +103,18 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                 </Project>
                 """);
 
-            var layoutArguments = new List<string> { $"-p:DirectoryBuildPropsPath={props}" };
+            var layoutProperties = new List<string> { $"DirectoryBuildPropsPath={props}" };
             if (layout != "bin")
             {
                 var artifacts = TestPathUtils.PathUnder(root, "artifacts");
-                layoutArguments.Add($"-p:ArtifactsPath={artifacts}");
+                layoutProperties.Add($"ArtifactsPath={artifacts}");
                 if (layout == "shared-artifacts")
                 {
-                    layoutArguments.Add("-p:IncludeProjectNameInArtifactsPaths=false");
+                    layoutProperties.Add("IncludeProjectNameInArtifactsPaths=false");
                     // Keep each project's restore assets separate when the SDK shares the output directory.
-                    layoutArguments.Add("-p:UseArtifactsIntermediateOutput=false");
+                    layoutProperties.Add("UseArtifactsIntermediateOutput=false");
                 }
             }
-
-            await RunDotNetAsync(
-                ["restore", hostProject, "--no-dependencies", "-p:NuGetAudit=false",
-                 "-nologo", "-verbosity:quiet", "-nodeReuse:false", "-maxCpuCount:1", .. layoutArguments]);
 
             var evaluationArguments = new List<string> { "-getProperty:PackageVersion" };
             if (scenario is VersionScenario.GlobalProperty or VersionScenario.ProjectReference)
@@ -151,8 +147,21 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
                     throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null);
             }
 
-            var arguments = new List<string> { "-target:BuildAppSurfaceDocsLikeC4" };
-            arguments.AddRange(layoutArguments);
+            // MSBuild reevaluates the host after restore in the same process. Scope the
+            // host-only restore properties to that phase and keep the version oracle independent.
+            var arguments = new List<string>
+            {
+                "-restore", "-restoreProperty:RestoreRecursive=false", "-restoreProperty:NuGetAudit=false",
+                "-maxCpuCount:1", "-target:BuildAppSurfaceDocsLikeC4"
+            };
+            // An explicit restore property set replaces all build properties during restore.
+            // Both evaluations must write to the same isolated project extensions directory.
+            foreach (var property in layoutProperties)
+            {
+                arguments.Add($"-restoreProperty:{property}");
+                arguments.Add($"-property:{property}");
+            }
+
             if (scenario != VersionScenario.IntegrationProject)
             {
                 arguments.Add($"-property:PackageVersion={cliVersion}");
@@ -230,18 +239,12 @@ public sealed class AppSurfaceDocsLikeC4SourceTreeBuildTests
         }
     }
 
-    private static async Task<string> RunMsBuildAsync(string project, params string[] arguments)
-    {
-        return await RunDotNetAsync(
-            ["msbuild", project, "-nologo", "-verbosity:quiet", "-nodeReuse:false", .. arguments]);
-    }
-
-    private static Task<string> RunDotNetAsync(params string[] arguments)
+    private static Task<string> RunMsBuildAsync(string project, params string[] arguments)
     {
         return AppSurfaceDocsLikeC4BuildFixture.RunAsync(
             TestPathUtils.FindRepoRoot(AppContext.BaseDirectory),
             "The LikeC4 source-tree MSBuild test timed out.",
             "MSBuild",
-            arguments);
+            ["msbuild", project, "-nologo", "-verbosity:quiet", "-nodeReuse:false", .. arguments]);
     }
 }

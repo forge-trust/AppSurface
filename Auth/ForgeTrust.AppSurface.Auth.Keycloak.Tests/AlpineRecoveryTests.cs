@@ -14,7 +14,7 @@ public sealed partial class AlpineResolutionTests
     {
         var configured = Environment.GetEnvironmentVariable("APPSURFACE_RECOVERY_FIXTURES");
         var root = configured is null ? null : TestPathUtils.PathUnder(configured, architecture);
-        using var owner = new RecoveryFixture(architecture, root);
+        using var owner = new RecoveryFixture(repository, architecture, root);
         var first = await owner.CreateAsync();
         var pending = await Recovery.RunAsync(first);
         Assert.Equal("Pending", pending.Status);
@@ -121,7 +121,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task RecoveryPreservesOriginalUtcReceiptBytes()
     {
-        using var owner = new RecoveryFixture();
+        using var owner = new RecoveryFixture(repository);
         var job = await owner.CreateAsync();
         var file = TestPathUtils.PathUnder(job.Source, "acquisition.json");
         var original = File.ReadAllText(file);

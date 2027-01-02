@@ -25,20 +25,29 @@ import os
 from pathlib import Path
 import sys
 import zipfile
+from xml.etree import ElementTree
 
 args = sys.argv[1:]
 command = args[0]
+if "STUB_SDK_TRACE" in os.environ:
+    with open(os.environ["STUB_SDK_TRACE"], "a") as trace:
+        trace.write(json.dumps(args) + "\n")
 if command == "restore":
     sys.exit(0)
 if command == "pack":
     project = Path(args[1])
     rows = [line.split("\t") for line in Path(os.environ["STUB_INVENTORY"]).read_text().splitlines()]
-    package_id = next(row[0] for row in rows if project.as_posix().endswith("/" + row[1]))
+    projects = [project]
+    if project.suffix == ".proj":
+        entries = ElementTree.parse(project).findall("./ItemGroup/_ConfigProject")
+        projects = [project.parent / entry.attrib["Include"] for entry in entries]
     version = next(arg.split("=", 1)[1] for arg in args if arg.startswith("-p:Version="))
     output = Path(args[args.index("--output") + 1])
     output.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output / f"{package_id}.{version}.nupkg", "w") as package:
-        package.writestr(f"lib/net10.0/{package_id}.dll", package_id)
+    for entry in projects:
+        package_id = next(row[0] for row in rows if entry.as_posix().endswith("/" + row[1]))
+        with zipfile.ZipFile(output / f"{package_id}.{version}.nupkg", "w") as package:
+            package.writestr(f"lib/net10.0/{package_id}.dll", package_id)
     sys.exit(0)
 if command == "build":
     project = Path(args[1])
@@ -84,9 +93,21 @@ sys.exit(93)
 '''
 
 GIT_STUB = r'''
+import os
 import sys
+import tarfile
 
 args = sys.argv[1:]
+if args[:2] == ["--no-replace-objects", "-C"]:
+    if args[3:5] == ["cat-file", "-t"]:
+        print("commit")
+    elif args[3] == "archive":
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+            if args[4] == "b" * 40 and "STUB_RESPONSE" in os.environ:
+                archive.addfile(tarfile.TarInfo(os.environ["STUB_RESPONSE"]))
+    else:
+        sys.exit(91)
+    sys.exit(0)
 if len(args) < 3 or args[0] != "-C":
     sys.exit(90)
 if args[2] == "rev-parse" and args[3:] == ["HEAD"]:
@@ -128,27 +149,92 @@ class ConfigCompatibilityTests(unittest.TestCase):
                     [(project_path.parent / reference.attrib["Include"]).resolve() for reference in source_references],
                 )
 
+    @staticmethod
+    def _stub_runner(root):
+        runner = root / "runner"
+        (runner / VERIFIER.parent).mkdir(parents=True)
+        (runner / FIXTURES / "old-build").mkdir(parents=True)
+        shutil.copyfile(REPOSITORY / VERIFIER, runner / VERIFIER)
+        shutil.copyfile(
+            REPOSITORY / FIXTURES / "old-build/Directory.Build.targets",
+            runner / FIXTURES / "old-build/Directory.Build.targets",
+        )
+        (runner / FIXTURES / "baseline-commit.txt").write_text("a" * 40 + "\n", encoding="utf-8")
+        inventory = runner / FIXTURES / "package-family.tsv"
+        package_ids = ["Example.Config", "Example.Core", "Example.Config.Extra"]
+        inventory.write_text(
+            "".join(
+                f"{package_id}\tpackages/{package_id}.csproj\tVersion{index}\n"
+                for index, package_id in enumerate(package_ids)
+            ),
+            encoding="utf-8",
+        )
+        command_bin = root / "bin"
+        command_bin.mkdir()
+        for name, source in (("dotnet", DOTNET_STUB), ("git", GIT_STUB)):
+            executable = command_bin / name
+            executable.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+            executable.chmod(0o755)
+
+        env = dict(
+            os.environ,
+            DOTNET_HOST_PATH=str(command_bin / "dotnet"),
+            PATH=str(command_bin) + os.pathsep + os.environ["PATH"],
+            STUB_INVENTORY=str(inventory),
+            NUGET_HTTP_CACHE_PATH=str(root / "http-cache"),
+        )
+        return runner, package_ids, env
+
+    def test_compiler_packages_share_invocations_only_within_compatible_archives(self):
+        with tempfile.TemporaryDirectory(prefix="config pack ") as temporary:
+            root = Path(temporary).resolve()
+            runner, package_ids, environment = self._stub_runner(root)
+            for index, response in enumerate((None, "packages/MSBuild.rsp", "Directory.Build.rsp")):
+                with self.subTest(response=response):
+                    output = root / f"inputs-{index}"
+                    trace = root / f"trace-{index}.jsonl"
+                    env = dict(environment, STUB_SDK_TRACE=str(trace))
+                    if response:
+                        env["STUB_RESPONSE"] = response
+                    result = subprocess.run(
+                        ["bash", str(runner / VERIFIER), "--prepare-path-policy", str(output), "--snapshot", "b" * 40],
+                        cwd=runner, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    calls = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+                    projects = ["previous-source.proj"]
+                    if response:
+                        projects.extend(f"candidate-source/packages/{package_id}.csproj" for package_id in package_ids)
+                    else:
+                        projects.append("candidate-source.proj")
+                    self.assertEqual(
+                        [(call[0], Path(call[1]).relative_to(output).as_posix()) for call in calls],
+                        [(action, project) for project in projects for action in ("restore", "pack")],
+                    )
+                    for project, restore, pack in zip(projects, calls[::2], calls[1::2]):
+                        self.assertIn("--force-evaluate" if project.startswith("previous") else "--locked-mode", restore)
+                        self.assertIn("--no-restore", pack)
+                        for call in (restore, pack):
+                            self.assertIn("-m:1", call)
+                            self.assertIn("--disable-build-servers", call)
+                            self.assertEqual("-noAutoResponse" in call, project.endswith(".proj"))
+                        if project.endswith(".proj"):
+                            driver = ElementTree.parse(output / project)
+                            self.assertEqual([entry.get("Include") for entry in driver.findall("./ItemGroup/_ConfigProject")],
+                                             [f"{Path(project).stem}/packages/{name}.csproj" for name in package_ids])
+                            for action in ("Restore", "Pack"):
+                                task = driver.find(f"./Target[@Name='{action}']/MSBuild")
+                                self.assertEqual(task.attrib, dict(Projects="@(_ConfigProject)", Targets=action,
+                                                                   BuildInParallel="false", StopOnFirstFailure="true"))
+                    rows = (output / "packages.tsv").read_text(encoding="utf-8").splitlines()[1:]
+                    self.assertEqual([row.split("\t")[:2] for row in rows],
+                                     [[family, name] for family in ("previous", "candidate") for name in package_ids])
+
     def test_mixed_probes_use_each_historical_package_in_inventory_order(self):
         with tempfile.TemporaryDirectory(prefix="appsurface-config-probes-") as temporary:
             root = Path(temporary).resolve()
-            runner = root / "runner"
-            (runner / VERIFIER.parent).mkdir(parents=True)
-            (runner / FIXTURES / "old-build").mkdir(parents=True)
-            shutil.copyfile(REPOSITORY / VERIFIER, runner / VERIFIER)
-            shutil.copyfile(
-                REPOSITORY / FIXTURES / "old-build/Directory.Build.targets",
-                runner / FIXTURES / "old-build/Directory.Build.targets",
-            )
-            (runner / FIXTURES / "baseline-commit.txt").write_text("a" * 40 + "\n", encoding="utf-8")
-            inventory = runner / FIXTURES / "package-family.tsv"
-            package_ids = ["Example.Config", "Example.Core", "Example.Config.Extra"]
-            inventory.write_text(
-                "".join(
-                    f"{package_id}\tpackages/{package_id}.csproj\tVersion{index}\n"
-                    for index, package_id in enumerate(package_ids)
-                ),
-                encoding="utf-8",
-            )
+            runner, package_ids, environment = self._stub_runner(root)
             archive = root / "archive"
             (archive / ".git").mkdir(parents=True)
             candidate = root / "candidate"
@@ -157,25 +243,11 @@ class ConfigCompatibilityTests(unittest.TestCase):
                 with zipfile.ZipFile(candidate / f"{package_id}.9.0.0-test.nupkg", "w") as package:
                     package.writestr(f"lib/net10.0/{package_id}.dll", f"candidate {package_id}")
 
-            command_bin = root / "bin"
-            command_bin.mkdir()
-            for name, source in (("dotnet", DOTNET_STUB), ("git", GIT_STUB)):
-                executable = command_bin / name
-                executable.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
-                executable.chmod(0o755)
-
             for fault in (None, "exit", "diagnostic"):
                 with self.subTest(fault=fault):
                     fixture_root = root / f"fixtures-{fault}"
                     trace = root / f"trace-{fault}.jsonl"
-                    env = dict(
-                        os.environ,
-                        DOTNET_HOST_PATH=str(command_bin / "dotnet"),
-                        PATH=str(command_bin) + os.pathsep + os.environ["PATH"],
-                        STUB_INVENTORY=str(inventory),
-                        STUB_TRACE=str(trace),
-                        NUGET_HTTP_CACHE_PATH=str(root / "http-cache"),
-                    )
+                    env = dict(environment, STUB_TRACE=str(trace))
                     if fault:
                         env.update(STUB_FAULT_ID=package_ids[1], STUB_FAULT_KIND=fault)
                     result = subprocess.run(

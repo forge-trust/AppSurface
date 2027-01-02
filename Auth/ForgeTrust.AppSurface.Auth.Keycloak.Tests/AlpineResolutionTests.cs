@@ -10,15 +10,36 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 /// Exercise real signatures, captured OCI graphs and offline contexts with ephemeral keys and synthetic packages.
 /// The scripted Docker transport cannot qualify a host, executable APKs, a server launch or release acceptance.
 /// </summary>
-public sealed partial class AlpineResolutionTests
+public sealed partial class AlpineResolutionTests(AlpineFixture repository, AlpineResolutionTests.InspectionBaseline inspection)
+    : IClassFixture<AlpineFixture>, IClassFixture<AlpineResolutionTests.InspectionBaseline>
 {
+    /// <summary>Repeated candidates share the signed content without sharing any writable buffers.</summary>
+    [Fact]
+    public void BaselineCopiesIsolatePackageBytesAndKeepArchitecturesDistinct()
+    {
+        var first = repository.CopyBaseline("x86_64");
+        var second = repository.CopyBaseline("x86_64");
+        Assert.NotSame(repository.Key, repository.Key);
+        Assert.NotSame(first.Index, second.Index);
+        Assert.Equal(first.Index, second.Index);
+        Assert.NotSame(first.Records, second.Records);
+        Assert.Equal(first.Records, second.Records);
+        Assert.NotSame(first.Packages, second.Packages);
+        foreach (var (name, bytes) in first.Packages)
+        {
+            Assert.NotSame(bytes, second.Packages[name]);
+            Assert.Equal(bytes, second.Packages[name]);
+        }
+        Assert.NotEqual(first.Records, repository.CopyBaseline("aarch64").Records);
+    }
+
     /// <summary>All BusyBox siblings must roll without new owner approval. The old capture must survive removal of its sources.</summary>
     [Theory]
     [InlineData("amd64")]
     [InlineData("arm64")]
     public async Task SignedReplacementRetainsOriginalOfflineContextAndBindsImageEvidence(string architecture)
     {
-        using var fixture = new Candidate(architecture);
+        using var fixture = new Candidate(repository, architecture);
         var original = await fixture.Resolve();
         Assert.Equal(original.Write(), (await fixture.Resolve()).Write());
         using var plan = await KeycloakSecurity.CaptureAsync(original, fixture.Trust, fixture.Path("snapshot"));
@@ -94,20 +115,49 @@ public sealed partial class AlpineResolutionTests
     [InlineData("gid")]
     [InlineData("metadata-mode")]
     [InlineData("prefix")]
-    public async Task InspectionRejectsDrift(string mutation)
+    public Task InspectionRejectsDrift(string mutation) => inspection.AssertRejectedAsync(repository, mutation);
+
+    /// <summary>Owns the read-only amd64 plan used by the final-image drift cases in this test class.</summary>
+    /// <remarks>Only these sequential theory rows use this plan. Cases that change the base image,
+    /// replace packages or edit captured inputs must construct a private candidate.</remarks>
+    public sealed class InspectionBaseline : IDisposable
     {
-        using var fixture = new Candidate();
-        var candidate = await fixture.Resolve();
-        using var plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("snapshot"));
-        using var image = FinalImage(candidate, "amd64", mutation, fixture.RuntimeLayers);
-        await AssertRejectedBeforeProbe(plan, image);
+        private Candidate? _fixture;
+        private CapturedKeycloakPlan? _plan;
+        private Task<(RuntimePackageResolution Candidate, CapturedKeycloakPlan Plan)>? _verified;
+
+        /// <summary>Verifies the unmodified image once, then inspects a separate image for each mutation.</summary>
+        internal async Task AssertRejectedAsync(AlpineFixture signer, string mutation)
+        {
+            var fixture = _fixture ??= new Candidate(signer);
+            var (candidate, plan) = await (_verified ??= VerifyBaselineAsync(fixture));
+            using var image = FinalImage(candidate, "amd64", mutation, fixture.RuntimeLayers);
+            await AssertRejectedBeforeProbe(plan, image);
+        }
+
+        private async Task<(RuntimePackageResolution, CapturedKeycloakPlan)> VerifyBaselineAsync(Candidate fixture)
+        {
+            var candidate = await fixture.Resolve();
+            _plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("snapshot"));
+            using var healthy = FinalImage(candidate, "amd64", "", fixture.RuntimeLayers);
+            var evidence = await KeycloakSecurity.InspectCoreAsync(_plan, healthy.InspectionImage, default, Command(healthy));
+            Assert.Equal(_plan.Digest, evidence.PlanDigest);
+            return (candidate, _plan);
+        }
+
+        /// <summary>Closes the captured plan before removing its private snapshot and base image.</summary>
+        public void Dispose()
+        {
+            _plan?.Dispose();
+            _fixture?.Dispose();
+        }
     }
 
     /// <summary>An unchanged package count cannot conceal replacement of a required package name.</summary>
     [Fact]
     public async Task InspectionRejectsRenamedPackageBeforeReadingPayloads()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var candidate = await fixture.Resolve();
         using var image = FinalImage(candidate, "amd64", "", fixture.RuntimeLayers, files =>
             ReplaceText(files, RuntimeUpdatePolicy.Installed, "P:busybox\n", "P:other\n"));
@@ -135,7 +185,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task PreviewChecksArchiveBytesAndCurrentWithdrawalBeforeCapture()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var candidate = await fixture.Resolve();
         var withdrawn = fixture.Trust with { WithdrawnKeys = [fixture.Update.SigningFingerprint] };
         var failure = await Assert.ThrowsAsync<KeycloakSecurityException>(async () =>
@@ -156,7 +206,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("arm64", "aarch64")]
     public async Task PreviewRejectsNoarchIndexBeforeOpeningAnyApk(string architecture, string target)
     {
-        using var fixture = new Candidate(architecture);
+        using var fixture = new Candidate(repository, architecture);
         var candidate = await fixture.Resolve();
         var runtime = candidate.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
         Assert.Equal(target, runtime.RequiredPackages.Single(p => p.Name == "busybox-binsh").Architecture);
@@ -175,7 +225,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("arm64", "aarch64")]
     public async Task ZlibOnlyUpgradeRetainsPortableBinsh(string architecture, string target)
     {
-        using var fixture = new Candidate(architecture, retainedBinshControl: "noarch");
+        using var fixture = new Candidate(repository, architecture, retainedBinshControl: "noarch");
         var candidate = await fixture.Resolve();
         var profile = candidate.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
         Assert.Equal(target, profile.RequiredPackages.Single(p => p.Name == "busybox-binsh").Architecture);
@@ -196,7 +246,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("arm64", "aarch64")]
     public async Task RetainedPortableBinshRequiresPortableSignedControl(string architecture, string target)
     {
-        using var fixture = new Candidate(architecture, retainedBinshControl: target);
+        using var fixture = new Candidate(repository, architecture, retainedBinshControl: target);
         var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve());
         Assert.Equal(KeycloakFailureCode.Conflict, error.Code);
         Assert.Equal(KeycloakSafePhase.Acquisition, error.Phase);
@@ -207,7 +257,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void AlpineComponentsRequireInitializedMain()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var seed = fixture.Seed;
         KeycloakRecipeValidation.Validate(seed);
         var profile = seed.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single().Profile;
@@ -225,7 +275,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void AlpineRequiresMatchingSourceAndClosedPackageSet()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var seed = fixture.Seed;
         var runtime = Assert.IsType<KeycloakOperation.RuntimeProfileOperation>(Assert.Single(seed.Operations)).Profile;
         var archive = seed with { Operations = [.. seed.Operations, TestRecipes.Archive()] };
@@ -255,7 +305,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task AlpinePreviewRejectsLegacySeed()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var image = fixture.Image;
         var update = fixture.Update with { SeedRecipeSha256 = image.Bindings.ReviewedRecipeId };
         var failure = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
@@ -271,7 +321,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("remote")]
     public async Task AlpinePreviewRequiresLocalMaterialOutsideReservedIdentities(string id)
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var local = id != "remote";
         var material = new KeycloakMaterialReference(id, local ? "" : fixture.Update.Repository + "extra",
             fixture.State.SnapshotDigest, 1048576)
@@ -299,7 +349,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("fixed")]
     public async Task CurrentHostDenialIsAlwaysAProvenanceFailure(string field)
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var candidate = await fixture.Resolve();
         var trust = field switch
         {
@@ -332,7 +382,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("prior")]
     public async Task RejectsUntrustedPreview(string mutation)
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var update = fixture.Update;
         var state = fixture.State;
         var trust = fixture.Trust;
@@ -360,7 +410,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task CaptureRequiresResolutionAndRechecksSignedBytes()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var candidate = await fixture.Resolve();
         var path = fixture.Path("snapshot");
         var ex = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
@@ -389,7 +439,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task BadSignatureMissingPackageAndCancellationAreDistinct()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var stopped = await Assert.ThrowsAsync<KeycloakSecurityException>(() => fixture.Resolve(token: new CancellationToken(true)));
         AssertCancelled(stopped, KeycloakSafePhase.Acquisition);
         File.Delete(fixture.Path("apk-zlib"));
@@ -409,7 +459,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task CancelledCandidateCaptureLeavesNoSnapshot()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var candidate = await fixture.Resolve();
         var destination = fixture.Path("cancelled-snapshot");
         var stopped = await Assert.ThrowsAsync<KeycloakSecurityException>(() =>
@@ -433,7 +483,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task SameUpstreamOnlyAndHighWaterAreEnforced()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var first = await fixture.Resolve();
         using var plan = await KeycloakSecurity.CaptureAsync(first, fixture.Trust, fixture.Path("snapshot"));
         var history = fixture.AcceptedState(first, plan);
@@ -455,7 +505,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void PolicyRoundTripsWithoutWeakeningExact()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var bytes = fixture.Update.Write();
         using var policy = JsonDocument.Parse(bytes);
         Assert.Equal(new[]
@@ -478,7 +528,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void ApprovalRequiresOneCompleteStableProfile()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var good = fixture.Update;
         RuntimeUpdatePolicy[] invalid =
         [
@@ -503,7 +553,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void PackageControlRequiresExactMembership()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var key = fixture.PublicKey;
         var limits = fixture.Seed.ResourceLimits;
         var index = File.ReadAllBytes(fixture.Path("apk-index"));
@@ -532,8 +582,9 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void IndexRequiresApprovedKeyAndAlgorithm()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         using var other = new AlpineFixture();
+        Assert.NotEqual(fixture.PublicKey, other.Key);
         var index = File.ReadAllBytes(fixture.Path("apk-index"));
         var update = fixture.Update;
         Reject(other.Key, update);
@@ -555,7 +606,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task RejectsUnapprovedExactBytesAndPartialHistory()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var changed = fixture.Update with
         {
             Packages = [.. fixture.Update.Packages.Select(p => p.Name == "zlib" ? p with { Sha256 = new string('a', 64) } : p)]
@@ -582,7 +633,7 @@ public sealed partial class AlpineResolutionTests
 
     private sealed class Candidate : IDisposable
     {
-        private readonly AlpineFixture signer = new();
+        private readonly AlpineFixture signer;
         private readonly string arch;
         internal byte[] PublicKey => signer.Key;
         internal TinyImageFixture Image { get; }
@@ -595,12 +646,16 @@ public sealed partial class AlpineResolutionTests
 
         internal IReadOnlyList<TinyImageFixture.Layer> RuntimeLayers { get; } = [];
 
-        internal Candidate(string architecture = "amd64", TinyImageFixture.Layer? modules = null,
+        /// <summary>Creates a private image and input tree using the class-owned repository signer.</summary>
+        internal Candidate(AlpineFixture signer, string architecture = "amd64", TinyImageFixture.Layer? modules = null,
             string reference = "docker.io/library/amazoncorretto", Action<Dictionary<string, byte[]>>? configureBase = null,
             string? retainedBinshControl = null)
         {
+            this.signer = signer;
             arch = RuntimeUpdatePolicy.Architecture("linux/" + architecture);
-            var snapshot = signer.Snapshot(arch, binshControlArchitecture: retainedBinshControl ?? "noarch");
+            var snapshot = retainedBinshControl is null
+                ? signer.CopyBaseline(arch)
+                : signer.Snapshot(arch, binshControlArchitecture: retainedBinshControl);
             var initial = RuntimeFiles(arch, signer.Key, retainedBinshControl is null ? null : snapshot.Records);
             configureBase?.Invoke(initial);
             Image = TinyImageFixture.Create(runtimeFiles: initial, architecture: architecture, runtimeDirectories: true);
@@ -708,10 +763,6 @@ public sealed partial class AlpineResolutionTests
             KeycloakSecurity.ResolveRuntimePackagesAsync(Seed, trust ?? Trust, Inputs, update ?? Update, state ?? State, token);
 
         private string Digest(string id) => KeycloakSecurity.Hash(File.ReadAllBytes(Path(id)));
-        public void Dispose()
-        {
-            Image.Dispose();
-            signer.Dispose();
-        }
+        public void Dispose() => Image.Dispose();
     }
 }

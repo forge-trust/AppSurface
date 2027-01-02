@@ -139,6 +139,92 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     [Fact]
+    public void Scan_RequestsOperationsOnlyForCandidateCallsEvenInsideUnrelatedInvocations()
+    {
+        var tree = CSharpSyntaxTree.ParseText("""
+            using P = System.IO.Path;
+            using static System.IO.File;
+            static class Source
+            {
+                static string Combine(string first, string second) => first + second;
+                static bool Plain(string s) => Combine(s.Trim(), s).Contains(P.GetFileName(s));
+                static bool Nested(string s) => Exists(P.@Combine(s.Trim(), "child"));
+                static bool Sink(string root) => Exists(root + "/file");
+            }
+            """, path: "src/Operations.cs");
+        var compilation = CSharpCompilation.Create("OperationFixture", [tree], References,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        Assert.DoesNotContain(compilation.GetDiagnostics(), item => item.Severity == DiagnosticSeverity.Error);
+        var requests = new List<string>();
+
+        var findings = PathPolicyRules.Scan(compilation.GetSemanticModel(tree), CancellationToken.None,
+            operationRequested: syntax => requests.Add(syntax.Expression.ToString()));
+
+        Assert.Equal(["Exists", "P.@Combine", "Exists"], requests);
+        Assert.Equal(["Path.Combine", "HandBuiltPath.Concatenation"], findings.Select(item => item.Rule));
+    }
+
+    [Fact]
+    public void Scan_BuildsGraphsOnlyForPossiblePathFlowsAndRelativeProofs()
+    {
+        var graphs = new List<SyntaxNode>();
+        var findings = Scan("""
+            using System.IO;
+            using static System.IO.Path;
+            static class Source
+            {
+                static void Plain(string input)
+                {
+                    File.Exists(input);
+                    Directory.Exists(Combine(input, "child"));
+                }
+                static void Relative(string root)
+                {
+                    var name = "leaf";
+                    GetFullPath(basePath: root, path: name);
+                }
+                static void Append(string root)
+                {
+                    var path = root;
+                    path += "/file";
+                    File.Exists(path);
+                }
+                static void Nested(string root)
+                {
+                    bool Check() => Directory.Exists($"{root}/nested");
+                    Check();
+                }
+            }
+            """, graphCreated: graphs.Add);
+
+        Assert.Equal(["Relative", "Append", "Nested"], graphs.Select(node =>
+            Assert.IsType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>(node).Identifier.ValueText));
+        Assert.Equal(["Path.Combine", "Path.GetFullPath", "HandBuiltPath.Concatenation", "HandBuiltPath.Interpolation"],
+            findings.Select(item => item.Rule));
+    }
+
+    [Fact]
+    public void Scan_PreservesArgumentOrderAndClearsAnOverwrittenOrigin()
+    {
+        var findings = Scan("""
+            using System.IO;
+            static class Source
+            {
+                static void Copy(string root, string replacement)
+                {
+                    var path = root + "/first";
+                    File.Copy(destFileName: path, sourceFileName: path = replacement);
+                    File.Exists(path);
+                }
+            }
+            """);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("HandBuiltPath.Concatenation", finding.Rule);
+        Assert.Contains("destFileName[1]", finding.Binding, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Scan_IncludesOuterGraphsForNestedAndTopLevelFilesystemUses()
     {
         var findings = Scan("""
@@ -1287,14 +1373,19 @@ public sealed class PathPolicySemanticRuleTests
         Assert.Contains("path[0]", findings[2].Binding, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void Scan_FailsWhenAKnownFrameworkCandidateCannotBeBound()
+    [Theory]
+    [InlineData("using static System.IO.Path;", "Combine(1, 2)")]
+    [InlineData("using F = System.IO.File;", "F.Missing()")]
+    [InlineData("using D = System.IO.Directory;", "D.Exists(1)")]
+    [InlineData("using System.IO;", "Directory.Missing()")]
+    [InlineData("using System.IO;", "global::System.IO.File.Missing()")]
+    public void Scan_FailsWhenAKnownFrameworkCandidateCannotBeBound(string import, string expression)
     {
-        var tree = CSharpSyntaxTree.ParseText("""
-            using static System.IO.Path;
+        var tree = CSharpSyntaxTree.ParseText($$"""
+            {{import}}
             static class Source
             {
-                internal static string Build() => Combine(1, 2);
+                internal static object Build() => {{expression}};
             }
             """, path: "src/Unbound.cs");
         var model = CSharpCompilation.Create("UnboundFixture", [tree], References).GetSemanticModel(tree);
@@ -1302,6 +1393,31 @@ public sealed class PathPolicySemanticRuleTests
         var error = Assert.Throws<InvalidOperationException>(() => PathPolicyRules.Scan(model, CancellationToken.None));
 
         Assert.Equal("Could not bind a filesystem path candidate at line 4.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("global using Files = System.IO.File;", "")]
+    [InlineData("", "using Files = System.IO.Directory;")]
+    public void Scan_PreservesMissingMemberDiagnosticsAcrossAliasScopes(string globalImport, string localImport)
+    {
+        var imports = CSharpSyntaxTree.ParseText(globalImport, path: "src/Imports.cs");
+        var tree = CSharpSyntaxTree.ParseText($$"""
+            namespace First
+            {
+                static class A { public static string M() => string.Empty.Trim(); }
+                static class B { public static string M() => A.M(); }
+            }
+            namespace Second
+            {
+                {{localImport}}
+                static class C { public static object M() => Files.Missing(); }
+            }
+            """, path: "src/Unbound.cs");
+        var model = CSharpCompilation.Create("AliasFixture", [imports, tree], References).GetSemanticModel(tree);
+
+        var error = Assert.Throws<InvalidOperationException>(() => PathPolicyRules.Scan(model, CancellationToken.None));
+
+        Assert.Equal("Could not bind a filesystem path candidate at line 9.", error.Message);
     }
 
     [Fact]
@@ -1756,13 +1872,13 @@ public sealed class PathPolicySemanticRuleTests
     }
 
     private static IReadOnlyList<PathPolicyFinding> Scan(string source,
-        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary)
+        OutputKind outputKind = OutputKind.DynamicallyLinkedLibrary, Action<SyntaxNode>? graphCreated = null)
     {
         var tree = CSharpSyntaxTree.ParseText(source, path: "src/Sample.cs");
         var compilation = CSharpCompilation.Create("PathPolicyRuleFixtures", [tree], References,
             new CSharpCompilationOptions(outputKind));
         Assert.DoesNotContain(compilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
-        return PathPolicyRules.Scan(compilation.GetSemanticModel(tree), CancellationToken.None);
+        return PathPolicyRules.Scan(compilation.GetSemanticModel(tree), CancellationToken.None, graphCreated);
     }
 
     private static MetadataReference[] GetFrameworkReferences()

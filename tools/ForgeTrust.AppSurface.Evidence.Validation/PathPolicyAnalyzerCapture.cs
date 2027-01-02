@@ -60,6 +60,8 @@ internal static partial class PathPolicyCompilation
         private async Task<Dictionary<ProjectCaptureKey, ProjectCaptureKey>> WriteTargetsAsync(
             PathPolicyProjectGraph graph, IReadOnlySet<ProjectCaptureKey> selected, CancellationToken cancellationToken)
         {
+            const string baselineOwner = "_AppSurfacePathPolicyBaselineOwner";
+            const string noErrorLog = "'$(ErrorLog)' == ''";
             var targets = new XElement("Project");
             var owners = new Dictionary<ProjectCaptureKey, ProjectCaptureKey>();
             foreach (var project in graph.Projects.Values.Where(CanUseSolutionBuild))
@@ -75,18 +77,22 @@ internal static partial class PathPolicyCompilation
                     owners.Add(buildKey, key);
                     var match = $"'$(MSBuildProjectFullPath)' == '{PathPolicyMsBuild.EscapePath(buildKey.ProjectPath)}' " +
                         $"and '$(TargetFramework)' == '{PathPolicyMsBuild.EscapePath(key.TargetFramework)}'";
-                    if (build.IsShared)
-                        targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match),
-                            new XElement(CaptureFields.Generated, PathPolicyMsBuild.EscapePath(GeneratorOutput(buildKey)))));
+                    // Match the owner once per evaluation. A baseline dependency still builds,
+                    // but only selected owners need a response, even when they have no request.
+                    var properties = new XElement("PropertyGroup", new XAttribute("Condition", match),
+                        build.IsShared
+                            ? new XElement(CaptureFields.Generated, PathPolicyMsBuild.EscapePath(GeneratorOutput(buildKey)))
+                            : new XElement(baselineOwner, "true"));
+                    targets.Add(properties);
 
                     var paths = context.CompilePaths.Where(requested.ContainsKey).Select(path => requested[path]).ToArray();
                     if (paths.Length == 0)
                         continue;
                     var inputs = new PathPolicyAnalyzerInputs(new(build.Root, owner, _directory), paths);
                     var encoded = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(inputs, PathPolicyVerifier.ReportOptions));
-                    targets.Add(new XElement("PropertyGroup", new XAttribute("Condition", match + " and '$(ErrorLog)' == ''"),
-                        new XElement(PathPolicyAnalyzer.RequestProperty, encoded),
-                        new XElement("ErrorLog", PathPolicyMsBuild.EscapePath(AnalysisLog(_directory, buildKey)) + ",version=2.1")));
+                    properties.Add(new XElement(PathPolicyAnalyzer.RequestProperty, new XAttribute("Condition", noErrorLog), encoded),
+                        new XElement("ErrorLog", new XAttribute("Condition", noErrorLog),
+                            PathPolicyMsBuild.EscapePath(AnalysisLog(_directory, buildKey)) + ",version=2.1"));
                 }
             }
 
@@ -98,8 +104,9 @@ internal static partial class PathPolicyCompilation
             // Always get a new response, including for projects already built to bootstrap the validator.
             targets.Add(new XElement("ItemGroup",
                 new XElement("CustomAdditionalCompileInputs", new XAttribute("Include", PathPolicyMsBuild.EscapePath(Import)))));
-            AddCaptureTarget(targets, _directory, new XAttribute("AfterTargets", "CoreCompile"),
-                new XAttribute("Condition", "'$(MSBuildProjectExtension)' == '.csproj'"));
+            const string csharp = "'$(MSBuildProjectExtension)' == '.csproj'";
+            AddCaptureTarget(targets, _directory, build.IsShared, new XAttribute("AfterTargets", "CoreCompile"),
+                new XAttribute("Condition", build.IsShared ? csharp : $"{csharp} and '$({baselineOwner})' == 'true'"));
             await File.WriteAllTextAsync(Import, targets.ToString(), cancellationToken);
             return owners;
         }

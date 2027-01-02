@@ -121,8 +121,25 @@ reap_child() {
   return 0
 }
 
+# Return as soon as the direct child disappears. Split the first second on
+# hosts with fractional sleep and retain the full five seconds for a live PID.
+wait_for_child_exit() {
+  local first=1 delay
+  if ! signal_child -0 "$app_pid" 2>/dev/null; then
+    return 0
+  fi
+  if LC_ALL=C sleep 0.05 2>/dev/null; then
+    first=0.95
+  fi
+  for delay in "$first" 1 1 1 1; do
+    if ! signal_child -0 "$app_pid" 2>/dev/null; then
+      return 0
+    fi
+    LC_ALL=C sleep "$delay"
+  done
+}
+
 cleanup_child() {
-  local waited=0
   local term_delivered=1
 
   if [[ "$cleanup_state" -eq 2 ]]; then
@@ -153,10 +170,9 @@ cleanup_child() {
     term_delivered=0
     echo "[stage=CLEANUP reason=TERM_DELIVERY_FAILED_ESCALATED_TO_KILL] SIGTERM delivery failed; sending SIGKILL pid=$app_pid." >&2
   fi
-  while [[ "$term_delivered" -eq 1 ]] && signal_child -0 "$app_pid" 2>/dev/null && [[ "$waited" -lt 5 ]]; do
-    sleep 1
-    waited=$((waited + 1))
-  done
+  if [[ "$term_delivered" -eq 1 ]]; then
+    wait_for_child_exit
+  fi
 
   if signal_child -0 "$app_pid" 2>/dev/null; then
     echo "[stage=CLEANUP reason=TERM_ESCALATED_TO_KILL] Child ignored SIGTERM; sending SIGKILL pid=$app_pid." >&2
@@ -165,11 +181,7 @@ cleanup_child() {
       return 6
     fi
 
-    waited=0
-    while signal_child -0 "$app_pid" 2>/dev/null && [[ "$waited" -lt 5 ]]; do
-      sleep 1
-      waited=$((waited + 1))
-    done
+    wait_for_child_exit
     if signal_child -0 "$app_pid" 2>/dev/null; then
       cleanup_state=0
       return 6

@@ -290,6 +290,11 @@ internal sealed class CoverageReloadArguments
         return framework;
     }
 
+    /// <summary>Formats the exact selector used by reload, identity and resource queries.</summary>
+    /// <param name="framework">The validated target framework, preserving its original spelling.</param>
+    /// <returns>One MSBuild property argument. Inner queries append it after caller properties.</returns>
+    internal static string FrameworkProperty(string framework) => $"-property:TargetFramework={framework}";
+
     /// <summary>Projects an SDK output switch identically for reload and resource evaluation.</summary>
     /// <param name="project">Label for redacted diagnostics.</param>
     /// <param name="artifacts">True for --artifacts-path. Only --output and -o set the output marker.</param>

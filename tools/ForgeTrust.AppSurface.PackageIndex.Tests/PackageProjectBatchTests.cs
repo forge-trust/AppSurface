@@ -100,6 +100,35 @@ public sealed class PackageProjectBatchTests : IDisposable
     }
 
     [Fact]
+    public void NoBuildPacksKeepResponseFilesOnTheirEntryProjectsAndBatchAdjacentOutputs()
+    {
+        var scratch = Directory.CreateDirectory(TestPathUtils.PathUnder(_root.FullName, "scratch")).FullName;
+        Write("custom/MSBuild.rsp", "-p:Scope=entry");
+        Write("inherited/Directory.Build.rsp", "-p:Scope=subtree");
+        string[] projects = ["a.csproj", "b.csproj", "custom/c.csproj", "inherited/deep/d.csproj", "e.csproj", "f.csproj"];
+
+        var commands = PackageProjectBatch.PrepareNoBuildPacks(_root.FullName, scratch, projects).ToArray();
+
+        Assert.Equal(4, commands.Length);
+        Assert.NotEqual(commands[0][1], commands[3][1]);
+        AssertDriver(commands[0], projects[..2]);
+        Assert.Equal(["pack", TestPathUtils.PathUnder(_root.FullName, projects[2]), "--no-build", "--no-restore"], commands[1]);
+        Assert.Equal(["pack", TestPathUtils.PathUnder(_root.FullName, projects[3]), "--no-build", "--no-restore"], commands[2]);
+        AssertDriver(commands[3], projects[4..]);
+
+        void AssertDriver(string[] command, string[] entries)
+        {
+            var project = command[1];
+            Assert.Equal(scratch, Path.GetDirectoryName(project));
+            Assert.Equal(["pack", project, "--no-build", "--no-restore", "-noAutoResponse"], command);
+            var driver = XElement.Load(project);
+            Assert.Equal("Pack", (string?)Assert.Single(driver.Elements("Target")).Attribute("Name"));
+            Assert.Equal(entries.Select(entry => TestPathUtils.PathUnder(_root.FullName, entry)),
+                driver.Descendants("_PackProject").Select(item => Uri.UnescapeDataString(item.Attribute("Include")!.Value)));
+        }
+    }
+
+    [Fact]
     public void PackDriverPreservesLiteralItemPaths()
     {
         string[] projects = ["A & B/%20;$(Name),@('x')/A.csproj", "B.csproj"];
@@ -115,7 +144,7 @@ public sealed class PackageProjectBatchTests : IDisposable
             <Project>
               <Target Name="Pack">
                 <WriteLinesToFile File="observed.txt"
-                                  Lines="$(MSBuildProjectName)|$(Configuration)|$(PackageVersion)|$(NoBuild)" />
+                                  Lines="$(MSBuildProjectName)|$(Configuration)|$(PackageVersion)|$(NoBuild)|$(FixtureMode)" />
                 <Error Condition="'$(MSBuildProjectName)' == 'bad'" Text="expected pack failure" />
               </Target>
             </Project>
@@ -126,7 +155,8 @@ public sealed class PackageProjectBatchTests : IDisposable
             Write(project, target);
         }
 
-        Write("driver.proj", PackageProjectBatch.PackDriver(_root.FullName, projects));
+        Write("driver.proj", PackageProjectBatch.PackDriver(_root.FullName, projects,
+            projectProperties: project => project == "one & two.proj" ? "FixtureMode=isolated" : null));
         var request = new CommandRunRequest("dotnet",
             ["pack", "driver.proj", "--configuration", "Release", "--no-build", "--no-restore", "/p:PackageVersion=1.2.3"],
             _root.FullName, "dotnet pack", "fixture", "pack", "packing", 30_000, IncludeStandardOutputOnFailure: true);
@@ -134,7 +164,7 @@ public sealed class PackageProjectBatchTests : IDisposable
         var error = await Assert.ThrowsAsync<PackageIndexException>(() =>
             new ProcessCommandRunner().RunAsync(request, CancellationToken.None));
         Assert.Contains("expected pack failure", error.Message, StringComparison.Ordinal);
-        Assert.Equal(["one & two|Release|1.2.3|true", "bad|Release|1.2.3|true"],
+        Assert.Equal(["one & two|Release|1.2.3|true|isolated", "bad|Release|1.2.3|true|"],
             await File.ReadAllLinesAsync(TestPathUtils.PathUnder(_root.FullName, "observed.txt")));
     }
 

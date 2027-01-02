@@ -15,7 +15,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task SignedBusyboxUpgradeRequiresMatchingAccountAndScriptSequence()
     {
-        using var fixture = new Candidate("arm64");
+        using var fixture = new Candidate(repository, "arm64");
         fixture.Replace("1.37.0-r35", busyboxUpgrade: true);
         var candidate = await fixture.Resolve();
         using var plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("snapshot"));
@@ -111,7 +111,7 @@ public sealed partial class AlpineResolutionTests
     public async Task InspectionRejectsUnsupportedBase(string mutation, string expected)
     {
         const string database = RuntimeUpdatePolicy.Installed;
-        using var fixture = new Candidate(configureBase: files =>
+        using var fixture = new Candidate(repository, configureBase: files =>
         {
             switch (mutation)
             {
@@ -148,7 +148,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task InspectionBindsPlatformAndRequiresRetainedDatabase()
     {
-        using var fixture = new Candidate(configureBase: files =>
+        using var fixture = new Candidate(repository, configureBase: files =>
         {
             var checksum = Convert.ToBase64String(System.Security.Cryptography.SHA1.HashData(files["usr/share/fixture/busybox"]));
             Assert.True(files.Remove("usr/share/fixture/busybox"));

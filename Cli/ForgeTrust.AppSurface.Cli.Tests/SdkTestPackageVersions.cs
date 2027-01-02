@@ -18,20 +18,8 @@ internal static class SdkTestPackageVersions
     /// <summary>Includes both coverage drivers with their independently pinned versions from the repository restore.</summary>
     internal static IEnumerable<XElement> CoverageReferences() => CoveragePackages.Select(Reference);
 
-    /// <summary>Checks the same package inventory used to generate the offline coverage project.</summary>
-    /// <param name="root">The local NuGet package cache used as the probe's only source.</param>
-    internal static bool HasCoveragePackages(string root) =>
-        CoveragePackages.All(id => File.Exists(CachePath(root, id, ReadVersion(id))));
-
     private static XElement Reference(string id) =>
         new("PackageReference", new XAttribute("Include", id), new XAttribute("Version", ReadVersion(id)));
-
-    private static string CachePath(string root, string packageId, string version)
-    {
-        var id = packageId.ToLowerInvariant();
-        var normalizedVersion = version.ToLowerInvariant();
-        return TestPathUtils.PathUnder(root, id, normalizedVersion, $"{id}.{normalizedVersion}.nupkg");
-    }
 
     // These test-tool entries are direct, unconditional versions in Directory.Packages.props.
     private static string ReadVersion(string packageId)

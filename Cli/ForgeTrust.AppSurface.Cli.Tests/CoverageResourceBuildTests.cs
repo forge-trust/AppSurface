@@ -26,7 +26,8 @@ public sealed class CoverageResourceBuildTests
         Assert.Contains("-property:_CommandLineDefinedRuntimeIdentifier=true", inputs.EvaluationArguments);
         Assert.Contains("-property:Custom=one", inputs.EvaluationArguments);
         Assert.Contains($"-property:OutputPath=\"{TestPathUtils.PathUnder(Environment.CurrentDirectory, "artifacts")}\"", inputs.EvaluationArguments);
-        Assert.Contains("-property:_CommandLineDefinedOutputPath=true", inputs.EvaluationArguments);
+        Assert.Single(inputs.EvaluationArguments, property => property == "-property:_CommandLineDefinedOutputPath=true");
+        Assert.Single(inputs.RestoreArguments, property => property == "-property:_CommandLineDefinedOutputPath=true");
         Assert.Equal("secret", inputs.EnvironmentOverrides["TOKEN"]);
         Assert.Equal("net10.0", inputs.TargetFramework);
         Assert.Equal("linux-x64", inputs.RuntimeIdentifier);
@@ -102,6 +103,37 @@ public sealed class CoverageResourceBuildTests
         Assert.Equal("linux-arm64", inputs.RuntimeIdentifier);
         Assert.Equal("test", inputs.EnvironmentOverrides["MODE"]);
         Assert.Contains($"-property:OutputPath=\"{TestPathUtils.PathUnder(Environment.CurrentDirectory, "out=custom")}\"", inputs.EvaluationArguments);
+    }
+
+    [Fact]
+    public void TryMatchEvaluation_RequiresTheSameSelectorPropertiesAndEnvironment()
+    {
+        string[] properties = ["-p:First=1", "-p:Second=2"];
+        string[] environment = ["-e", "MODE=test", "-e", "OTHER=two"];
+        var inputs = CoverageResourceBuildInputs.Create([.. properties, .. environment], "Release");
+
+        Assert.True(Matches([.. properties, "-e", "OTHER=two", "-e", "MODE=test"]));
+        Assert.False(Matches([.. properties, .. environment, "-f", "net10.0"]));
+        Assert.False(Matches([properties[1], properties[0], .. environment]));
+        Assert.False(Matches(properties));
+        Assert.False(Matches([.. properties, "-e", "MODE=test"]));
+        Assert.False(Matches([.. properties, "-e", "MODE=test", "-e", "OTHER=different"]));
+        Assert.False(Matches([.. properties, "-e", "MODE=test", "-e", "DIFFERENT=two"]));
+
+        var selected = new CoverageReloadArguments("run", [.. properties, .. environment, "-f", "net10.0"]);
+        var inner = CoverageResourceBuildInputs.Create([.. properties, .. environment, "-f", "net10.0"], "Release");
+        Assert.True(inner.TryMatchEvaluation(selected, out var framework));
+        Assert.Equal("net10.0", framework);
+        Assert.False(inner.TryMatchEvaluation(new CoverageReloadArguments("run", [.. properties, "-f", "net10.0"]), out _));
+        var reordered = CoverageResourceBuildInputs.Create(["-f", "net10.0", .. properties, .. environment], "Release");
+        Assert.False(reordered.TryMatchEvaluation(selected, out _));
+
+        bool Matches(string[] arguments)
+        {
+            var matches = inputs.TryMatchEvaluation(new CoverageReloadArguments("run", arguments), out var selectedFramework);
+            Assert.Null(selectedFramework);
+            return matches;
+        }
     }
 
     [Fact]
@@ -184,7 +216,30 @@ public sealed class CoverageResourceBuildTests
         Assert.Equal("second", state.FindTargetEvaluation("net10.0"));
         Assert.Null(state.FindTargetEvaluation("net9.0"));
 
+        var selected = CoverageResourceBuildInputs.Create(["-f", "net10.0"], "Release");
+        var all = CoverageResourceBuildInputs.Create([], "Release");
+        var preflight = state.GetPassiveEvaluationLookup(all, afterInlineBuild: false);
+        Assert.NotNull(preflight);
+        Assert.Equal("project", preflight(null));
+        Assert.Equal("first", preflight("net8.0"));
+        Assert.Null(state.GetPassiveEvaluationLookup(all, afterInlineBuild: true));
+        Assert.Null(state.GetPassiveEvaluationLookup(selected, afterInlineBuild: false));
+
+        var inputs = new CoverageReloadArguments("coverage run", ["-f", "net10.0"]);
+        state.ReplaceTargetEvaluationsAfterBuild(inputs, [(null, "rebuilt"), ("net10.0", "updated")]);
+        var refreshed = state.GetPassiveEvaluationLookup(selected, afterInlineBuild: true);
+        Assert.NotNull(refreshed);
+        Assert.Equal("updated", refreshed(null));
+        Assert.Equal("updated", refreshed("net10.0"));
+        Assert.Null(refreshed("net8.0"));
+        Assert.Equal(["updated"], state.ResourceEvaluations);
+        Assert.Equal("rebuilt", state.FindTargetEvaluation(null));
+        Assert.Null(state.FindTargetEvaluation("net8.0"));
+
+        state.ReplaceTargetEvaluationsAfterBuild(inputs, [(null, "single-target")]);
+        Assert.Null(state.GetPassiveEvaluationLookup(selected, afterInlineBuild: true));
         state.ClearTargetEvaluations();
+        Assert.Null(state.GetPassiveEvaluationLookup(selected, afterInlineBuild: true));
         Assert.Empty(state.ResourceEvaluations);
         Assert.Null(state.FindTargetEvaluation(null));
         Assert.Null(state.FindTargetEvaluation("net8.0"));

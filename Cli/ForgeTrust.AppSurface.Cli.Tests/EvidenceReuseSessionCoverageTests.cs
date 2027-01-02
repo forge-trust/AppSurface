@@ -9,16 +9,47 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 // Reuse sessions enroll real children under the same pipe deadlines as the protocol tests.
 [Collection(EvidenceChildProtocolTransportCollection.Name)]
-public sealed class EvidenceReuseSessionCoverageTests
+public sealed class EvidenceReuseSessionCoverageTests(EvidenceReuseSessionCoverageTests.TrackedInputTemplate template)
+    : IClassFixture<EvidenceReuseSessionCoverageTests.TrackedInputTemplate>
 {
+    /// <summary>Seeds a real tracked input once. Mutations, receipts and leases stay in each copy.</summary>
+    public sealed class TrackedInputTemplate : EvidenceRepositoryTemplate
+    {
+        /// <summary>Commits the stable input before the first admission or cleanup test.</summary>
+        internal override async Task SeedAsync(EvidenceTestRepository repository)
+        {
+            await repository.WriteAsync("src/input.txt", "stable input");
+            await repository.CommitAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SessionCopiesKeepTrackedInputsAndIndexesPrivate()
+    {
+        using var original = template.Copy();
+        var index = TestPathUtils.PathUnder(original.Root, ".git", "index");
+        var initialIndex = await File.ReadAllBytesAsync(index);
+        using (var changed = template.Copy())
+        {
+            await changed.WriteAsync("src/input.txt", "changed in one session");
+            await changed.CommitAsync();
+            Assert.NotEqual(initialIndex, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(changed.Root, ".git", "index")));
+        }
+
+        using var later = template.Copy();
+        foreach (var copy in new[] { original, later })
+        {
+            Assert.Equal("stable input", await File.ReadAllTextAsync(TestPathUtils.PathUnder(copy.Root, "src", "input.txt")));
+            Assert.Equal(initialIndex, await File.ReadAllBytesAsync(TestPathUtils.PathUnder(copy.Root, ".git", "index")));
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MissingCapturedPatchCannotBecomeAnExplicitEmptySnapshotDuringPreparation(bool provideEmptySnapshot)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "patch-bound producer input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("missing-patch-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion") with
         {
@@ -108,9 +139,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task PreparationCancellationAndCoordinationExceptionsFailClosedWithoutLeakingMessages()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "preparation failure input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("prepare-failure-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -165,9 +194,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task UnexpectedRegistrationLookupFailureFailsClosedWithoutStartingWork()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "registration lookup failure input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         const string secret = "registration-map-private-marker";
         var producer = new ProbeProducer("registration-lookup-failure-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
@@ -199,9 +226,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [InlineData("app-domain-unloaded")]
     public async Task FatalPreparationExceptionsAreRethrownAfterSessionCleanup(string kind)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "fatal registration lookup input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("fatal-registration-lookup-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -229,9 +254,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task DisabledPreparationIsFreshOnlyAndMissingRegistrationFailsStrictly()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "disabled input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("disabled-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -267,9 +290,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task AuthorityWriteFailureOnSecondProducerRollsBackWholeAdmission()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "rollback input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var first = new ProbeProducer("rollback-first", "assertion-first");
         var second = new ProbeProducer("rollback-second", "assertion-second");
         var declarations = new[] { ProbeDeclaration(first.Id, "assertion-first"), ProbeDeclaration(second.Id, "assertion-second") };
@@ -313,9 +334,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [InlineData("null")]
     public async Task MalformedPersistedAuditAssertionsFailClosedDuringPreparation(string malformedAssertions)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "audit fallback input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("audit-fallback-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -348,9 +367,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task InputMutationDuringAdmissionPreventsAnyProducerOrResourceExecution()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "input before admission");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new MutatingMaterialProducer(TestPathUtils.PathUnder(repository.Root, "src", "input.txt"));
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -376,9 +393,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [InlineData(true, "reuse.payload-quota-full")]
     public async Task PublicationRefusalSuppressesReceiptAndSettlesAuthority(bool quotaFull, string expectedReason)
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "publication failure input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -435,9 +450,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task InputChangedAfterCleanupRevalidationSuppressesFinalPublication()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "input before final revalidation");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("final-revalidation-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -470,9 +483,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task InputChangeSettlementFailureKeepsPublicationFailureAttribution()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "input before failed settlement");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("failed-input-settlement-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -522,9 +533,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task RepeatedKeyMaterialChangesExhaustSingleReprepareAndReleaseEveryLease()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "unstable material input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ChangingMaterialProducer();
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -578,9 +587,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task FalseCleanupSettlementRetainsAuthorityUntilLaterActualSettlement()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "deferred cleanup input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("deferred-cleanup-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -611,9 +618,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task MissingRequiredResourceIdentityIsIneligibleAndDoesNotAdmitExecution()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "missing resource identity input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("missing-resource-identity-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion") with { RequiredResources = ["database"] };
         var initialPlan = CreatePlan(declaration);
@@ -648,9 +653,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task CancellationDuringCompleteIdentityRecheckSuppressesPublicationAndSettlesAuthority()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "cancel complete identity input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("cancel-complete-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -682,9 +685,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task CancellationAfterPublicationRequestPreparationSuppressesOnlyReceiptPublication()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "publication-stage cancellation input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -722,9 +723,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task SessionJoinRethrowsChildAcknowledgementFaultAfterJoiningAndPreservesUnknownAuthority()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "child acknowledgement failure input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = CooperativeChildDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -790,9 +789,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task CancelledUnsettledMaterialCallbackBlocksCleanupUntilActualCallbackJoins()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "late material callback input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new BlockingMaterialProducer();
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -842,9 +839,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task LateFatalMaterialFaultPropagatesOnlyAfterOwnedCallbackJoins()
     {
-        var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "late fatal material callback input");
-        await repository.CommitAsync();
+        var repository = template.Copy();
         var producer = new BlockingFatalMaterialProducer();
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -930,6 +925,7 @@ public sealed class EvidenceReuseSessionCoverageTests
                     catch (TimeoutException) { }
                 }
             }
+            // A timed-out join can leave the callback using this checkout after the test returns.
             if (preparationSettled && producer.CallbackSettled && callbackJoined && sessionCleanupSettled)
                 repository.Dispose();
         }
@@ -938,9 +934,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task SettledKeyMaterialFailureFallsBackToFreshProducerExecutionWithoutReceiptWork()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "settled material failure input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new FailedMaterialProducer();
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -971,9 +965,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task AuditPublicationFailureKeepsIntentAndFailsFinalizationWithoutLeakingArtifactData()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "audit publication input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1030,9 +1022,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task SessionChildSettlementTimeoutPreservesExecutionAuthorityUntilActualJoin()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "child settlement timeout input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = CooperativeChildDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1087,9 +1077,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task UndeclaredInputsRemainFreshOnlyAndCannotAdmitReceiptWork()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "stable input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PreparationProbeProducer();
         var declaration = new EvidenceProducerDeclaration(producer.Id, "check", "1", [], ["assertion"], [], 10);
         var plan = CreatePlan(declaration);
@@ -1115,9 +1103,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task ValidIdentityWithoutReceiptProducesFreshMissWithStableKey()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "valid declared input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PreparationProbeProducer();
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -1147,9 +1133,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     public async Task NonprivateReceiptPayloadBlocksSessionAdmissionWithoutExecutingOrInvalidatingOrigin(string relativePath)
     {
         if (OperatingSystem.IsWindows()) return;
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "private receipt input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1191,9 +1175,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task FreshPublicationRestoresAValidatedArtifactOnTheNextPreparation()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "receipt input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1249,9 +1231,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task CorruptPublishedArtifactIsRejectedBeforeRestore()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "receipt input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1317,9 +1297,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task ReadOnlyPreparationMissDoesNotCreateReceiptStoreOrArtifacts()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "readonly input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1344,9 +1322,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task ReadOnlyValidReceiptIsOnlyACandidateAndLeavesStoreBytesUnchanged()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "readonly hit input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1374,9 +1350,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task ReadOnlyPreparationPreservesInFlightAuthorityAsUnavailable()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "in-flight input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1411,9 +1385,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task FailedSecondArtifactRestoreRemovesOnlyFilesOwnedByThisAttempt()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "partial restore input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new MultiArtifactProbeProducer();
         var declaration = new EvidenceProducerDeclaration(producer.Id, "check", "1", [], ["assertion"],
             [new EvidenceArtifactSlot("a-first", "reports/a", "text/plain", true, 1024),
@@ -1466,9 +1438,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task ChildChannelStartFailureIsUnavailableAndDoesNotExposeExceptionMessage()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "channel failure input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         const string secretMarker = "private-channel-start-marker";
         var producer = new PublishingProbeProducer();
         var declaration = CooperativeChildDeclaration(producer.Id);
@@ -1703,9 +1673,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task CancellationBeforeCleanupRevalidationSuppressesReceiptButPreservesFreshPass()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "cancel before cleanup input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("cancel-before-cleanup-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -1741,9 +1709,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task InputMutationBeforeCleanupRevalidationNamesInputAndSuppressesReceipt()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "input before cleanup mutation");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new ProbeProducer("before-cleanup-mutation-probe", "assertion");
         var declaration = ProbeDeclaration(producer.Id, "assertion");
         var plan = CreatePlan(declaration);
@@ -1778,9 +1744,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task BeginExecutionCanAdmitOnlyOnceAndFirstRunStillPublishes()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "single admission input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);
@@ -1814,9 +1778,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task ChangedPlannedPatchProducesFreshDiffChangedMissAndPreservesOldReceipt()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "stable patch identity input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id) with
         {
@@ -1853,9 +1815,7 @@ public sealed class EvidenceReuseSessionCoverageTests
     [Fact]
     public async Task AuditMismatchPreservesForeignDurableIntentWhenQuarantineWriteIsRejected()
     {
-        using var repository = await EvidenceTestRepository.CreateAsync();
-        await repository.WriteAsync("src/input.txt", "audit intent custody input");
-        await repository.CommitAsync();
+        using var repository = template.Copy();
         var producer = new PublishingProbeProducer();
         var declaration = ArtifactDeclaration(producer.Id);
         var plan = CreatePlan(declaration);

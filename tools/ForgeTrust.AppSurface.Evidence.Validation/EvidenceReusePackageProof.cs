@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -290,8 +291,9 @@ internal static class EvidenceReusePackageProof
     {
         NegativeAdmissionCase[] cases =
         [
-            new("tool-graph-version", ToolId, ToolId + ".deps.json", ToolBundleVersionContract, SkewToolSupportVersion),
-            new("host-private-edge", AspireId, ".nuspec", PrivateDependencyContract,
+            new("tool-graph-version", ToolId, entry => entry.FullName.StartsWith("tools/", StringComparison.Ordinal)
+                && entry.Name == ToolId + ".deps.json", ToolBundleVersionContract, SkewToolSupportVersion),
+            new("host-private-edge", AspireId, entry => entry.FullName.EndsWith(".nuspec", StringComparison.Ordinal), PrivateDependencyContract,
                 value => value.Replace($"[{version}]", "[0.0.0-mismatch]", StringComparison.Ordinal)),
         ];
         var results = new List<object>();
@@ -321,28 +323,27 @@ internal static class EvidenceReusePackageProof
         return results;
     }
 
+    /// <summary>Changes just the selected metadata in a new, private copy of the admitted package.</summary>
+    /// <remarks>Keep the original compressed payloads. Opening every entry for update would also
+    /// inflate the bundled tool and its dependencies. The source feed may be read-only.</remarks>
     private static async Task RewriteNegativeArchiveAsync(string archive, string destination,
         NegativeAdmissionCase scenario, CancellationToken token)
     {
-        using var source = ZipFile.OpenRead(archive);
-        using var target = ZipFile.Open(destination, ZipArchiveMode.Create);
-        foreach (var entry in source.Entries)
-        {
-            var created = target.CreateEntry(entry.FullName);
-            using var input = entry.Open();
-            using var written = created.Open();
-            if (!entry.FullName.EndsWith(scenario.EntrySuffix, StringComparison.Ordinal))
-            {
-                await input.CopyToAsync(written, token).ConfigureAwait(false);
-                continue;
-            }
+        await using var copy = new FileStream(destination, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            bufferSize: 81920, useAsync: true);
+        await using (var source = File.OpenRead(archive))
+            await source.CopyToAsync(copy, token).ConfigureAwait(false);
 
-            using var text = new StreamReader(input);
-            var original = await text.ReadToEndAsync(token).ConfigureAwait(false);
-            var mutated = scenario.Mutate(original);
-            Require(mutated != original, "negative-archive-mutation-applied");
-            await written.WriteAsync(Encoding.UTF8.GetBytes(mutated), token).ConfigureAwait(false);
-        }
+        copy.Position = 0;
+        using var target = new ZipArchive(copy, ZipArchiveMode.Update, leaveOpen: true);
+        using var contents = target.Entries.Single(scenario.Matches).Open();
+        using var text = new StreamReader(contents, leaveOpen: true);
+        var original = await text.ReadToEndAsync(token).ConfigureAwait(false);
+        var mutated = scenario.Mutate(original);
+        Require(mutated != original, "negative-archive-mutation-applied");
+        contents.Position = 0;
+        contents.SetLength(0);
+        await contents.WriteAsync(Encoding.UTF8.GetBytes(mutated), token).ConfigureAwait(false);
     }
 
     private static string SkewToolSupportVersion(string value)
@@ -378,16 +379,15 @@ internal static class EvidenceReusePackageProof
         await File.WriteAllTextAsync(project, projectTemplate.Replace("CANDIDATE_VERSION", version, StringComparison.Ordinal), token).ConfigureAwait(false);
         File.Copy(PathUtils.PathUnder(fixture, "Program.cs"), PathUtils.PathUnder(app, "Program.cs"));
         File.Copy(PathUtils.PathUnder(fixture, "PackedHostProof.cs"), PathUtils.PathUnder(app, "PackedHostProof.cs"));
-        await runner.RunAsync("host-restore", runner.Dotnet, ["restore", project, "--configfile", Path.Join(output, "NuGet.Config"), "--use-lock-file"], output, token).ConfigureAwait(false);
-        await VerifyAssetsAsync(Path.Join(app, "obj", "project.assets.json"), packages, runner.Packages, token).ConfigureAwait(false);
-        await runner.RunAsync("host-build", runner.Dotnet, ["build", project, "--no-restore", "-c", "Release", "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false", "-warnaserror"], output, token).ConfigureAwait(false);
-        var buildRoot = Path.Join(app, "bin", "Release", "net10.0");
-        var built = await RunHostVariantAsync(buildRoot, "host-built", "host-run").ConfigureAwait(false);
-        // The fixture already builds framework-dependent, untrimmed Release output. Publish those
-        // same binaries and still execute and verify the published layout independently.
+        await runner.RunAsync("host-restore", runner.Dotnet, ["restore", project, "--configfile", PathUtils.PathUnder(output, "NuGet.Config"), "--use-lock-file"], output, token).ConfigureAwait(false);
+        await VerifyAssetsAsync(PathUtils.PathUnder(app, "obj", "project.assets.json"), packages, runner.Packages, token).ConfigureAwait(false);
+        // Publish builds the framework-dependent host in bin/Release and then lays out a separate
+        // publish directory. Both executions still need their own repositories, receipts and proofs.
+        var buildRoot = PathUtils.PathUnder(app, "bin", "Release", "net10.0");
         var published = PathUtils.PathUnder(output, "host-published");
-        await runner.RunAsync("host-publish", runner.Dotnet, ["publish", project, "--no-build", "--no-restore", "-c", "Release", "-o", published,
+        await runner.RunAsync("host-publish", runner.Dotnet, ["publish", project, "--no-restore", "-c", "Release", "-o", published,
             "--self-contained", "false", "-p:PublishTrimmed=false", "-p:PublishSingleFile=false", "--disable-build-servers", "-p:UseSharedCompilation=false", "-nodeReuse:false", "-warnaserror"], output, token).ConfigureAwait(false);
+        var built = await RunHostVariantAsync(buildRoot, "host-built", "host-run").ConfigureAwait(false);
         var publish = await RunHostVariantAsync(published, "host-published", "host-published-run").ConfigureAwait(false);
         return new { built, publish };
 
@@ -847,14 +847,19 @@ internal static class EvidenceReusePackageProof
         }
     }
 
+    /// <summary>Walks the authored fixture inputs, including hidden files, without entering build or Git trees.</summary>
+    /// <remarks>Re-enumerate for each integrity check so added or deleted inputs are visible.</remarks>
     private static IEnumerable<(string File, string RelativePath)> EnumerateFixtureFiles(string root)
     {
-        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        var files = new FileSystemEnumerable<string>(root, static (ref FileSystemEntry file) => file.ToFullPath(),
+            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = false })
         {
-            var relative = Path.GetRelativePath(root, file);
-            if (relative.Split(Path.DirectorySeparatorChar).Any(part => part is "bin" or "obj" or ".git")) continue;
-            yield return (file, relative);
-        }
+            ShouldRecursePredicate = static (ref FileSystemEntry entry) => entry.FileName is not ("bin" or "obj" or ".git"),
+            ShouldIncludePredicate = static (ref FileSystemEntry entry) => !entry.IsDirectory
+                && entry.FileName is not ("bin" or "obj" or ".git")
+        };
+        foreach (var file in files)
+            yield return (file, Path.GetRelativePath(root, file));
     }
 
     private static void WriteNuGetConfig(string path, string feed) => new XDocument(new XElement("configuration",
@@ -880,7 +885,7 @@ internal static class EvidenceReusePackageProof
     /// <summary>Carries the verified candidate and exclusive output claim into the consumer proof.</summary>
     private sealed record AdmittedProof(AdmittedFeed Feed, string Repository,
         string Output, string Dotnet, FileStream OutputClaim);
-    private sealed record NegativeAdmissionCase(string Kind, string PackageId, string EntrySuffix, string ExpectedContract,
+    private sealed record NegativeAdmissionCase(string Kind, string PackageId, Func<ZipArchiveEntry, bool> Matches, string ExpectedContract,
         Func<string, string> Mutate);
     private sealed record AssemblyProof(string Name, string Path, string Sha256);
     private sealed record StageResult(string Stage, int ExitCode, long ElapsedMilliseconds, bool SyntheticLocal,

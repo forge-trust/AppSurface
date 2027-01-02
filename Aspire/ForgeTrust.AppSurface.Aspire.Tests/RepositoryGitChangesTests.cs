@@ -19,7 +19,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         using var stream = new MemoryStream(new byte[32 * 1024]);
         var overflowCount = 0;
 
-        var output = await RepositoryGitChanges.ReadBoundedAsync(stream, 8, () => overflowCount++, CancellationToken.None);
+        var output = await RepositoryGitReader.ReadBoundedAsync(stream, 8, () => overflowCount++, CancellationToken.None);
 
         Assert.Null(output);
         Assert.Equal(stream.Length, stream.Position);
@@ -32,7 +32,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         var expected = Enumerable.Range(0, 8).Select(value => (byte)value).ToArray();
         using var stream = new MemoryStream(expected);
 
-        var output = await RepositoryGitChanges.ReadBoundedAsync(
+        var output = await RepositoryGitReader.ReadBoundedAsync(
             stream, expected.Length, () => Assert.Fail("The exact limit is allowed."), CancellationToken.None);
 
         Assert.Equal(expected, output);
@@ -42,7 +42,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
     public async Task ReadBoundedAsync_TypesReaderFailureAsUnconfirmedGitCapture()
     {
         using var stream = new FailingReadStream();
-        var reader = RepositoryGitChanges.ReadBoundedAsync(
+        var reader = RepositoryGitReader.ReadBoundedAsync(
             stream, 8, () => Assert.Fail("A read failure is not an overflow."), CancellationToken.None);
 
         await Assert.ThrowsAsync<IOException>(() => reader);
@@ -129,6 +129,49 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
     }
 
     [Fact]
+    public void TrackedStatus_RequiresTheCompleteMatchingBranchHeaderAndNoChangeRecords()
+    {
+        var head = new string('a', 40);
+        var header = $"# branch.oid {head}\0# branch.head (detached)\0";
+        bool Clean(string value) => RepositoryGitChanges.MatchesCleanTrackedHead(Encoding.UTF8.GetBytes(value), head);
+
+        Assert.True(Clean(header));
+        Assert.True(Clean(header + "# branch.upstream origin/main\0# branch.ab +? -?\0"));
+        Assert.False(Clean(""));
+        Assert.False(Clean(header.TrimEnd('\0')));
+        Assert.False(Clean($"# branch.oid {head}\0# branch.head \0"));
+        Assert.False(Clean(header + "# branch.oid " + head + "\0"));
+        Assert.False(Clean(header + "# branch.upstream origin/main\0" + "1 .M N... file.txt\0"));
+        Assert.False(Clean(header.Replace(head, new string('b', 40), StringComparison.Ordinal)));
+        Assert.False(Clean(header + "1 .M N... file.txt\0"));
+        Assert.False(Clean(header + "1 M. N... file.txt\0"));
+        Assert.False(Clean(header + "u UU N... conflict.txt\0"));
+        Assert.False(Clean(header + "1 .M S..U dependency\0"));
+        Assert.False(RepositoryGitChanges.MatchesCleanTrackedHead([], "HEAD"));
+        Assert.False(RepositoryGitChanges.MatchesCleanTrackedHead([], new string('x', 40)));
+        var longHead = new string('b', 64);
+        Assert.True(RepositoryGitChanges.MatchesCleanTrackedHead(
+            Encoding.UTF8.GetBytes($"# branch.oid {longHead}\0# branch.head main\0"), longHead));
+    }
+
+    [Fact]
+    public async Task LocalSourceRechecks_FallBackToFullDiffWhenTrackedStatusExceedsTheLimit()
+    {
+        Initialize();
+        Write("sample.txt", "baseline");
+        var head = CommitAll("baseline");
+        // Even SHA-1 porcelain records carry two 40-byte object IDs per added path.
+        for (var i = 0; i < 100; i++) Write($"added-{i}.txt", $"line {i}");
+        Git("add", ".");
+
+        var recheck = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, head);
+
+        Assert.Null(recheck.CleanTrackedHead);
+        Assert.Equal(100, recheck.Paths.Count);
+        Assert.Equal((await _collector.CollectLocalAsync(_root, head, CancellationToken.None, cleanTrackedHead: null)).SourceDigest, recheck.SourceDigest);
+    }
+
+    [Fact]
     public async Task LocalSourceRechecks_BindOneUntrackedInventoryAndResolveMovingComparisonRefs()
     {
         Initialize();
@@ -137,24 +180,54 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Git("branch", "comparison");
         Write("new.txt", "untracked");
         var pinned = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
-        var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        Assert.Equal(head, pinned.CleanTrackedHead);
+        var full = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, cleanTrackedHead: null);
+        Assert.Equal(full.SourceDigest, pinned.SourceDigest);
+        var named = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(head, named.ComparisonCommit);
         Assert.Equal(head, pinned.BaseCommit);
         Assert.Equal(pinned.SourceDigest, named.SourceDigest);
         Assert.Equal("new.txt", Assert.Single(pinned.Paths).Path);
 
         Write("other.txt", "untracked");
-        var added = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var added = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, pinned.CleanTrackedHead);
         Assert.NotEqual(pinned.SourceDigest, added.SourceDigest);
         Assert.Equal(["new.txt", "other.txt"], added.Paths.Select(path => path.Path));
 
         Git("checkout", "-q", "comparison");
         var ahead = CommitAll("next");
+        var inventory = await LocalEvidenceIgnoredPaths.ReadDirectoriesAsync(_root, CancellationToken.None);
+        Assert.Equal(ahead, inventory.HeadCommit);
+        Assert.Equal(ahead, await RepositoryGitChanges.ResolveLocalBaseAsync(_root, ahead, CancellationToken.None, inventory));
+        Assert.Equal(head, await RepositoryGitChanges.ResolveLocalBaseAsync(_root, head, CancellationToken.None, inventory));
+        Assert.Equal(head, await RepositoryGitChanges.ResolveLocalBaseAsync(_root, "HEAD^", CancellationToken.None, inventory));
+        var advanced = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, pinned.CleanTrackedHead);
+        Assert.Equal(ahead, advanced.HeadCommit);
+        var initial = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        Assert.Equal(advanced.SourceDigest, initial.SourceDigest);
+        Assert.Equal(["new.txt", "other.txt"], advanced.Paths.Select(path => path.Path));
         Git("checkout", "-q", "--detach", head);
-        var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None);
+        var moved = await _collector.CollectLocalAsync(_root, "comparison", CancellationToken.None, pinned.CleanTrackedHead);
         Assert.Equal(ahead, moved.ComparisonCommit);
         Assert.Equal(head, moved.BaseCommit);
         Assert.Empty(moved.Paths);
+    }
+
+    [Fact]
+    public void IgnoredDirectoryStatus_SeparatesBranchMetadataFromIgnoredPaths()
+    {
+        var head = new string('a', 64);
+        byte[] status = [.. Encoding.UTF8.GetBytes($"# branch.oid {head}\0# branch.head "), 0xff, 0,
+            .. "! folder/Bin/\0? untracked/obj/\0! ignored/\0! folder/obj/log\0"u8];
+        var inventory = LocalEvidenceIgnoredPaths.ParseDirectoryStatus(status);
+
+        Assert.Equal(head, inventory.HeadCommit);
+        Assert.Equal(["folder/Bin/", "ignored/"], inventory.Confirmed.Order(StringComparer.Ordinal));
+        Assert.Equal("folder/Bin", Assert.Single(inventory.BuildDirectories));
+        Assert.Null(LocalEvidenceIgnoredPaths.ParseDirectoryStatus("# branch.oid (initial)\0"u8).HeadCommit);
+        Assert.Null(LocalEvidenceIgnoredPaths.ParseDirectoryStatus("! folder/obj/\0"u8).HeadCommit);
+        Assert.Throws<FormatException>(() => LocalEvidenceIgnoredPaths.ParseDirectoryStatus("# branch.oid bad"u8));
+        Assert.Throws<FormatException>(() => LocalEvidenceIgnoredPaths.ParseDirectoryStatus("! folder/obj/"u8));
     }
 
     [Fact]
@@ -164,7 +237,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Write(".gitignore", "ignored-dir/\n");
         Write("ignored-dir/file.txt", "ignored\n");
 
-        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None);
 
         Assert.Contains("ignored-dir/", paths);
     }
@@ -176,10 +249,31 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Write(".gitignore", "nested/*.tmp\n");
         Write("nested/ignored.tmp", "ignored\n");
 
-        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None);
 
         Assert.DoesNotContain("nested/", paths);
         Assert.Contains("nested/ignored.tmp", paths);
+    }
+
+    [Fact]
+    public async Task ListIgnoredPathsAsync_ChecksUnconfirmedParentsAlongsideKnownBuildDirectories()
+    {
+        Initialize();
+        Write(".gitignore", "nested/*.tmp\nbin/\nother/*\n");
+        Write("nested/ignored.tmp", "ignored\n");
+        Write("bin/output.dll", "generated");
+        Write("other/ignored.tmp", "ignored");
+        var inventory = await LocalEvidenceIgnoredPaths.ReadDirectoriesAsync(_root, CancellationToken.None);
+
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None, inventory);
+
+        Assert.Contains("bin/", inventory.Confirmed);
+        Assert.DoesNotContain("nested/", paths);
+        Assert.Contains("nested/ignored.tmp", paths);
+        Assert.Contains("bin/", paths);
+        Assert.Contains("other/ignored.tmp", paths);
+        var independent = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None);
+        Assert.Equal(independent, paths);
     }
 
     [Fact]
@@ -192,7 +286,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         Write("ignored/inside.txt", "ignored\n");
         Write("other/ignored.tmp", "ignored\n");
 
-        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None);
 
         Assert.Equal(["TestResults/custom/ignored.tmp", "ignored/", "other/ignored.tmp"],
             paths.Order(StringComparer.Ordinal));
@@ -216,14 +310,34 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         foreach (var archive in retainedArchives)
             Write($"{localEvidence}/{archive}", "archive\n");
         Write($"{localEvidence}/.scratch/generated.csproj", "scratch\n");
+        Assert.Empty(await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None));
+
         Write($"{localEvidence}/custom/generated.csproj", "custom\n");
 
-        var paths = await RepositoryGitChanges.ListIgnoredPathsAsync(_root, CancellationToken.None);
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None);
 
         Assert.DoesNotContain(paths, path => path.StartsWith($"{localEvidence}/.scratch/", StringComparison.Ordinal));
         foreach (var archive in retainedArchives)
             Assert.DoesNotContain($"{localEvidence}/{archive}", paths);
         Assert.Contains($"{localEvidence}/custom/generated.csproj", paths);
+    }
+
+    [Theory]
+    [InlineData("TestResults/.inputs")]
+    [InlineData("TestResults/repository-evidence/.inputs")]
+    [InlineData("TestResults/repository-evidence/local/.inputs")]
+    [InlineData("TestResults/repository-evidence/local/latest.zip/project.csproj")]
+    [InlineData("TestResults/repository-evidence/local/.scratch-copy/project.csproj")]
+    public async Task ListIgnoredPathsAsync_KeepsInputsOutsideTheExactManagedLayout(string input)
+    {
+        Initialize();
+        Write(".gitignore", "TestResults/\n");
+        Write("TestResults/repository-evidence/local/latest-plan.zip", "archive\n");
+        Write(input, "input\n");
+
+        var paths = await LocalEvidenceIgnoredPaths.ListAsync(_root, CancellationToken.None);
+
+        Assert.Equal([input], paths);
     }
 
     [Fact]
@@ -269,7 +383,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         var indexState = Git("ls-files", "-v", "--", "tracked.cs");
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _collector.CollectLocalAsync(_root, baseline, CancellationToken.None));
+            _collector.CollectLocalAsync(_root, baseline, CancellationToken.None, baseline));
 
         Assert.Contains("assume-unchanged or skip-worktree", exception.Message);
         Assert.Equal(indexState, Git("ls-files", "-v", "--", "tracked.cs"));
@@ -332,7 +446,7 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
 
         File.SetUnixFileMode(path, initialMode ^ UnixFileMode.UserExecute);
         Assert.Empty(Git("diff", "--name-only", "--", relativePath));
-        var after = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None);
+        var after = await _collector.CollectLocalAsync(_root, baseline, CancellationToken.None, before.CleanTrackedHead);
         var change = Assert.Single(after.Paths);
         Assert.Equal(relativePath, change.Path);
         Assert.Equal("modified", change.Kind);
@@ -552,14 +666,16 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
         var clean = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
 
         Write("file.txt", "changed");
-        var unstaged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var unstaged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, clean.CleanTrackedHead);
         Git("add", "file.txt");
-        var staged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var staged = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, clean.CleanTrackedHead);
 
+        Assert.Null(unstaged.CleanTrackedHead);
+        Assert.Null(staged.CleanTrackedHead);
         Assert.Equal(unstaged.Paths, staged.Paths);
         Assert.NotEqual(unstaged.SourceDigest, staged.SourceDigest);
         Git("restore", "--source=HEAD", "--staged", "--worktree", "--", "file.txt");
-        var restored = await _collector.CollectLocalAsync(_root, head, CancellationToken.None);
+        var restored = await _collector.CollectLocalAsync(_root, head, CancellationToken.None, clean.CleanTrackedHead);
         Assert.Empty(restored.Paths);
         Assert.Equal(clean.SourceDigest, restored.SourceDigest);
     }
@@ -687,19 +803,19 @@ public sealed class RepositoryGitChangesTests(RepositoryGitChangesTests.Reposito
     /// from the first Git command onward. Parser-only cases do not start Git.</remarks>
     public sealed class RepositoryTemplate : IDisposable
     {
-        private readonly Lazy<string> _source;
+        private readonly Lazy<Action<string>> _copy;
 
         /// <summary>Allocates class-owned scratch without invoking Git.</summary>
         public RepositoryTemplate()
         {
-            _source = new(CreateSource);
+            _copy = new(() => TestGitCommandRunner.PrepareFixtureCopy(CreateSource()));
         }
 
         /// <summary>Parent of the immutable source and its private sibling copies.</summary>
         internal string Workspace { get; } = Directory.CreateTempSubdirectory("repository-git-changes-").FullName;
 
         /// <summary>Copies the configured repository into an unused case directory.</summary>
-        internal void CopyTo(string destination) => TestGitCommandRunner.CopyFixtureRepository(_source.Value, destination);
+        internal void CopyTo(string destination) => _copy.Value(destination);
 
         private string CreateSource()
         {

@@ -3421,6 +3421,97 @@ public sealed partial class CoverageRunTests
     }
 
     [Fact]
+    public async Task RunAsync_LongestFirst_RanksCommandTimeWithoutQueueDelaysOrOverlappingHostTime()
+    {
+        using var repo = TempDirectory.Create("appsurface-coverage-run-");
+        string[] projects = ["Index.Tests.csproj", "Auth.Tests.csproj", "Split.Tests.csproj", "Legacy.Tests.csproj"];
+        foreach (var project in projects) repo.WriteFile(project, "<Project />");
+        // The last unsplit command can spend most of its reported seconds waiting for a process slot.
+        // The split project has 3.5s of listing and 40.5s of testing. Its host order differs from launch order.
+        var history = repo.WriteFile("prior-timings.json", """
+            {
+              "projects": [
+                { "project": "Index.Tests.csproj", "seconds": 1253, "startMs": 1551057, "finishMs": 1585274,
+                  "resourceWaitMs": 0, "hosts": null, "listings": [] },
+                { "project": "Auth.Tests.csproj", "seconds": 1221, "startMs": 1473808, "finishMs": 1552578 },
+                { "project": "Split.Tests.csproj", "seconds": 600, "startMs": 100000, "finishMs": 260500,
+                  "listings": [ { "startMs": 0, "finishMs": 1500 }, { "startMs": 1000, "finishMs": 3500 },
+                                { "startMs": 1100, "finishMs": 1300 }, { "startMs": 1300, "finishMs": 1400 } ],
+                  "hosts": [ { "startMs": 250000, "finishMs": 260500 }, { "startMs": 100000, "finishMs": 120000 },
+                             { "startMs": 110000, "finishMs": 130000 } ] },
+                { "project": "Legacy.Tests.csproj", "seconds": 45 }
+              ]
+            }
+            """);
+        using var current = PushCurrentDirectory(repo.Path);
+        var runner = new RecordingCoverageRunProcessRunner();
+        var workflow = CreateWorkflow(runner, new RecordingReportGenerator());
+        using var console = new FakeInMemoryConsole();
+        var request = CreateRequest(TestProjects: projects, ScheduleMode: CoverageRunScheduleMode.LongestFirst,
+            ScheduleTimingsPath: history, NoDiscoverExclusive: true);
+
+        var result = await workflow.RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var tests = runner.Commands.Where(command => command.Arguments[0] == "test");
+        Assert.Equal([projects[1], projects[3], projects[2], projects[0]],
+            tests.Select(command => Path.GetFileName(command.Arguments[1])));
+        using var timings = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(result.OutputDirectory, "timings.json")));
+        var estimates = timings.RootElement.GetProperty("projects").EnumerateArray()
+            .OrderBy(row => row.GetProperty("executionIndex").GetInt32())
+            .Select(row => row.GetProperty("scheduledSeconds").GetInt64());
+        Assert.Equal([78L, 45L, 44L, 34L], estimates);
+    }
+
+    [Fact]
+    public async Task RunAsync_LongestFirst_FallsBackPerProjectWhenOptionalIntervalsAreUnusable()
+    {
+        using var repo = TempDirectory.Create("appsurface-coverage-run-");
+        var rows = new[]
+        {
+            """{ "startMs": -1, "finishMs": 1 }""",
+            """{ "startMs": 1000, "finishMs": 999 }""",
+            """{ "startMs": 0, "finishMs": null }""",
+            """{ "startMs": "late", "finishMs": 1 }""",
+            """{ "startMs": 0, "finishMs": 0.5 }""",
+            """{ "startMs": 0, "finishMs": 1, "hosts": [] }""",
+            """{ "startMs": 0, "finishMs": 1, "hosts": false }""",
+            """{ "startMs": 0, "finishMs": 1, "listings": [{}] }""",
+            """{ "startMs": 0, "finishMs": 1, "listings": false }""",
+            """{ "hosts": [{}], "listings": [] }""",
+            """{ "hosts": [{}], "listings": [null, {}] }""",
+            """{ "hosts": [{}], "listings": [{"startMs":0,"finishMs":1},{"startMs":1,"finishMs":2}] }""",
+            """{ "startMs": 0, "finishMs": 9223372036854775807 }""",
+        };
+        var projects = new List<string>();
+        var history = new List<Dictionary<string, object>>();
+        foreach (var row in rows)
+        {
+            var name = $"Project{projects.Count}.Tests.csproj";
+            repo.WriteFile(name, "<Project />");
+            projects.Add(name);
+            var fields = JsonSerializer.Deserialize<Dictionary<string, object>>(row)!;
+            fields.Add("project", name);
+            fields.Add("seconds", 42);
+            history.Add(fields);
+        }
+
+        var path = repo.WriteFile("prior-timings.json", JsonSerializer.Serialize(new { projects = history }));
+        using var current = PushCurrentDirectory(repo.Path);
+        var workflow = CreateWorkflow(new RecordingCoverageRunProcessRunner(), new RecordingReportGenerator());
+        using var console = new FakeInMemoryConsole();
+        var request = CreateRequest(TestProjects: projects, ScheduleMode: CoverageRunScheduleMode.LongestFirst,
+            ScheduleTimingsPath: path, NoDiscoverExclusive: true, DryRun: true);
+
+        var result = await workflow.RunAsync(request, console, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var schedule = console.ReadOutputString();
+        foreach (var name in projects)
+            Assert.Contains($"{name} (prior-timing scheduled 42s)", schedule, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task RunAsync_LongestFirst_ShouldUseSharedCoverageScheduleFixture()
     {
         using var repo = TempDirectory.Create("appsurface-coverage-run-");

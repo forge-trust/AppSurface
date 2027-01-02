@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -141,6 +142,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
     [PinnedSdkFact]
     public async Task ActualPackedConsumersRestoreTheOriginalReportsAndSkipWarmHostStartup()
     {
+        var started = Stopwatch.GetTimestamp();
         var repository = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
         // Assembly.Location uses the physical path on macOS; pin scratch to the same spelling
         // before the proof compares the independently loaded consumer assemblies to their root.
@@ -159,6 +161,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             Assert.True(source.ExitCode == 0, $"Source lookup failed. Retained logs: {scratch}");
             var commit = source.StandardOutput.Trim();
             var feed = Environment.GetEnvironmentVariable(FeedVariable);
+            var feedSource = feed is null ? "local" : "prepared";
             var version = Environment.GetEnvironmentVariable(VersionVariable);
             var builtCommit = Environment.GetEnvironmentVariable("APPSURFACE_PACKED_JOURNEY_BUILT_COMMIT");
             if (builtCommit is not null && (feed is not null || version is not null))
@@ -177,28 +180,36 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             else if (feed is null || !Path.IsPathFullyQualified(feed) || string.IsNullOrWhiteSpace(version))
                 throw new InvalidOperationException($"Set {FeedVariable} to an absolute feed path and {VersionVariable} to its version.");
 
+            var proofStarted = Stopwatch.GetTimestamp();
             progress?.Record("consumer-proof", "started");
             var result = await ValidationProgram.RunAsync(
                 ["reuse-package-proof", "--feed", feed, "--version", version,
                     "--output", proofRoot, "--dotnet", dotnet, "--source-commit", commit], deadline.Token);
+            var validationStarted = Stopwatch.GetTimestamp();
             progress?.Record("consumer-proof", "completed", result);
             var reportPath = TestPathUtils.PathUnder(proofRoot, "proof.json");
             progress?.Record("test-proof-validation", "started");
             var report = await ReadJourneyReportAsync(result, reportPath, scratch, deadline.Token);
             AssertJourneyProof(report, proofRoot, commit);
             progress?.Record("test-proof-validation", "completed");
+            output.WriteLine($"Packed journey ({feedSource} feed) " +
+                $"setup {Stopwatch.GetElapsedTime(started, proofStarted).TotalMilliseconds:F0} ms, " +
+                $"consumer proof {Stopwatch.GetElapsedTime(proofStarted, validationStarted).TotalMilliseconds:F0} ms, " +
+                $"report checks {Stopwatch.GetElapsedTime(validationStarted).TotalMilliseconds:F0} ms.");
             passed = true;
         }
         finally
         {
             if (passed)
             {
+                var cleanupStarted = Stopwatch.GetTimestamp();
                 // Keep the marker outside the payload being removed so a watchdog can retain it.
                 progress?.Record("fixture-cleanup", "started");
                 NativeEvidenceTestDirectory.Delete(work);
                 progress?.Record("fixture-cleanup", "completed");
                 progress?.Dispose();
                 NativeEvidenceTestDirectory.Delete(scratch);
+                output.WriteLine($"Packed journey cleanup {Stopwatch.GetElapsedTime(cleanupStarted).TotalMilliseconds:F0} ms.");
             }
             else output.WriteLine("Retained packed consumer diagnostics: " + scratch);
         }
@@ -236,7 +247,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         throw new Xunit.Sdk.XunitException(failure);
     }
 
-    private static void AssertJourneyProof(string report, string proofRoot, string expectedCommit)
+    private void AssertJourneyProof(string report, string proofRoot, string expectedCommit)
     {
         using var document = JsonDocument.Parse(report);
         var proof = document.RootElement;
@@ -249,10 +260,17 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         var installedCore = Assert.Single(proof.GetProperty("installedTool").GetProperty("assemblies").EnumerateArray(),
             assembly => assembly.GetProperty("Name").GetString() == PackedCandidatePackages.CoreId);
         Assert.Equal(core.GetProperty("AssemblySha256").GetString(), installedCore.GetProperty("Sha256").GetString());
+        var stages = proof.GetProperty("stages").EnumerateArray().ToArray();
+        // The native acceptance workflow has its own proof. Keep this test's process
+        // durations in its JUnit result after the successful scratch tree is removed.
+        output.WriteLine("Packed journey subprocess times (ms) " + string.Join(", ", stages.Select(stage =>
+            $"{stage.GetProperty("Stage").GetString()}={stage.GetProperty("ElapsedMilliseconds").GetInt64()}")));
+        Assert.Equal(["host-restore", "host-publish", "host-run", "host-published-run"],
+            stages.Select(stage => stage.GetProperty("Stage").GetString())
+                .Where(name => name is "host-restore" or "host-build" or "host-publish" or "host-run" or "host-published-run"));
         Assert.Equal(["host-run", "host-published-run", "cli-fresh", "cli-warm", "restored-coverage-reader", "cli-audit",
                 "cli-reload-enabled", "cli-reload-disabled", "cli-test-default", "cli-test-reload-enabled"],
-            proof.GetProperty("stages").EnumerateArray()
-                .Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())
+            stages.Where(stage => stage.GetProperty("SyntheticLocal").GetBoolean())
                 .Select(stage => stage.GetProperty("Stage").GetString()));
         var negatives = proof.GetProperty("negatives").EnumerateArray().ToArray();
         Assert.Equal(["tool-graph-version", "host-private-edge"],
@@ -279,7 +297,12 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
             Assert.Equal("Reused", host.GetProperty("secondOutcome").GetString());
         }
 
-        AssertCliRuns(proof.GetProperty("cli").GetProperty("runs"));
+        var cli = proof.GetProperty("cli");
+        var inputs = cli.GetProperty("inputs").EnumerateObject().Select(entry => entry.Name).ToArray();
+        Assert.Contains(".gitignore", inputs);
+        Assert.Contains("Consumer.Alpha.Tests/packages.lock.json", inputs);
+        Assert.DoesNotContain(inputs, path => path.Split('/').Any(part => part is "bin" or "obj" or ".git"));
+        AssertCliRuns(cli.GetProperty("runs"));
     }
 
     private static void AssertCliRuns(JsonElement runs)
@@ -344,6 +367,7 @@ public sealed class EvidencePackedReuseJourneyTests(ITestOutputHelper output)
         Assert.Equal(enabled, reload.GetProperty("sourceReloadOnChange").GetBoolean());
         Assert.Equal("before", reload.GetProperty("initialValue").GetString());
         Assert.Equal("after", reload.GetProperty("fileValue").GetString());
+        Assert.Equal("after", reload.GetProperty("observedEdit").GetString());
         Assert.Equal(enabled ? "after" : "before", reload.GetProperty("finalValue").GetString());
     }
 

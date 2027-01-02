@@ -55,11 +55,17 @@ explicit command and cleanup deadlines, and returns the exit code and untrimmed 
 system and global configuration isolation for fixtures that must ignore machine or user Git settings.
 The fixture owns its repository-local configuration and decides whether to trim command output.
 
-Use [`TestGitCommandRunner.CopyFixtureRepository`](TestGitCommandRunner.cs) for small synthetic
-repositories created once by a class fixture. The [Git inventory tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryGitChangesTests.cs)
+Use [`TestGitCommandRunner.PrepareFixtureCopy`](TestGitCommandRunner.cs) after seeding a small synthetic
+repository in a class fixture. It enumerates the tree once, including empty directories, and returns
+a copier that reads the files from the original tree for each destination. Keep the source alive
+and unchanged until the last copy. Use `CopyFixtureRepository` for a single copy or to inventory the
+source again after a change. The [Git inventory tests](../../Aspire/ForgeTrust.AppSurface.Aspire.Tests/RepositoryGitChangesTests.cs)
 copy an empty configured repository so each case creates its own history. For an existing history,
 the copy includes the index and objects. Give each test an unused destination. The source must be immutable,
 self-contained and free of links or build outputs. Use Git itself for clone and checkout behavior.
+For templates seeded by commits, pass `-c maintenance.auto=false -c gc.auto=0` to the fixture's
+Git commands. A detached maintenance process can remove its temporary lock after inventory.
+These command options leave user and repository configuration unchanged.
 
 ## Resolve dotnet for test subprocesses
 

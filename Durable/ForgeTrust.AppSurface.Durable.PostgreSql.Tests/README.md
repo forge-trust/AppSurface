@@ -8,6 +8,21 @@ It records the role and function OIDs before commit. Each [handoff case](Postgre
 uses the store ID returned when its own epoch was initialized. Reread the database when checking
 state after a mutation.
 
+The [execution policy tests](PostgreSqlDurableWorkExecutionPolicyTests.cs) send the transaction-local
+scope and each scalar read in one batch. Each observation still opens a separate transaction.
+The [projection tests](PostgreSqlDurableExecutionProjectionTests.cs) seed each 501-item page fixture
+through the transaction writer and commit it before opening the instrumented runtime connection.
+Measure the public list calls after warmup. The [control client tests](PostgreSqlDurableWorkStoreTests.cs)
+can share the options read during setup between clients on the same data source and epoch. Keep
+the runtime role's own metadata read when testing permissions.
+
+Each [process-loss case](PostgreSqlDurableWorkExecutionProcessTests.cs) reads the work, admission
+markers and provider ledger in one scoped snapshot after the child exits and another after recovery.
+Keep those reads separate so a stale result cannot hide a duplicate effect. The
+[health scale test](PostgreSqlScaleIntegrationTests.cs) configures one plan capture session for
+each distribution. Clear the notices before every surface mask and release the session before
+measuring latency.
+
 ## Select and discover the cohorts
 
 Run from the repository root with the SDK pinned by [global.json](../../global.json). Discovery needs no database.

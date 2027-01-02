@@ -2401,10 +2401,63 @@ internal sealed partial class CoverageRunWorkflow
                 throw new InvalidDataException($"Duplicate project timing '{projectPath.GetString()}' in {path}.");
             }
 
-            timings[key] = seconds;
+            timings[key] = EstimateScheduledSeconds(project, seconds);
         }
 
         return timings;
+    }
+
+    /// <summary>Estimates active wall time for longest-first ordering without feeding queue delays into the next run.</summary>
+    /// <param name="project">One prior project row, including optional dispatcher offsets in milliseconds.</param>
+    /// <param name="seconds">Reported end-to-end duration, retained for older or incomplete timing data.</param>
+    /// <returns>Whole seconds spent listing or testing, counting overlapping commands once and excluding idle gaps.</returns>
+    private static long EstimateScheduledSeconds(JsonElement project, long seconds)
+    {
+        project.TryGetProperty("hosts", out var hosts);
+        project.TryGetProperty("listings", out var listings);
+        if (hosts.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            if (listings.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+                && (listings.ValueKind != JsonValueKind.Array || listings.GetArrayLength() != 0))
+                return seconds;
+            return TryInterval(project, out var command)
+                ? Math.Min(seconds, (command.Finish - command.Start) / 1000)
+                : seconds;
+        }
+
+        // Split rows span from first launch to last finish, including gaps. Require the full
+        // partition (one unfiltered listing plus one listing per host) before using its detail.
+        if (hosts.ValueKind != JsonValueKind.Array || hosts.GetArrayLength() == 0
+            || listings.ValueKind != JsonValueKind.Array || listings.GetArrayLength() != hosts.GetArrayLength() + 1)
+            return seconds;
+
+        var intervals = new List<(long Start, long Finish)>();
+        foreach (var row in listings.EnumerateArray().Concat(hosts.EnumerateArray()))
+        {
+            if (!TryInterval(row, out var interval)) return seconds;
+            intervals.Add(interval);
+        }
+
+        intervals.Sort();
+        long active = 0;
+        long end = 0;
+        foreach (var (start, finish) in intervals)
+        {
+            if (finish <= end) continue;
+            active += finish - Math.Max(start, end);
+            end = finish;
+        }
+        return Math.Min(seconds, active / 1000);
+
+        static bool TryInterval(JsonElement row, out (long Start, long Finish) interval)
+        {
+            interval = default;
+            return row.ValueKind == JsonValueKind.Object
+                && row.TryGetProperty("startMs", out var start) && start.ValueKind == JsonValueKind.Number
+                && start.TryGetInt64(out interval.Start) && interval.Start >= 0
+                && row.TryGetProperty("finishMs", out var finish) && finish.ValueKind == JsonValueKind.Number
+                && finish.TryGetInt64(out interval.Finish) && interval.Finish >= interval.Start;
+        }
     }
 
     private static bool ShouldBuild(CoverageRunRequest request, CoverageProjectResolution resolution) =>
@@ -2692,9 +2745,14 @@ internal sealed partial class CoverageRunWorkflow
         var reload = state.Reload;
         if (build is not null)
         {
+            var evaluations = new List<(string? Framework, string Json)>();
             var current = await RevalidateReloadAsync(
-                request, context.Resolution with { Projects = [project] }, context.Supervisor, cancellationToken);
+                request, context.Resolution with { Projects = [project] }, context.Supervisor, cancellationToken,
+                (_, framework, json) => evaluations.Add((framework, json)));
             reload = current[project.FullPath];
+            // The only remaining child is a --no-build test. Publish the complete recheck
+            // together so resource discovery never mixes evaluations from either side of Build.
+            state.ReplaceTargetEvaluationsAfterBuild(reload.Inputs, evaluations);
         }
 
         var (hangPlan, driverInvocation) = BeginTestInvocation(context, projectOutputDirectory);
@@ -4106,6 +4164,7 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
     /// <summary>Gets the fixed reload policy for the project, including the optional build projection.</summary>
     public CoverageReloadPlan Reload { get; } = reload;
 
+    private CoverageReloadArguments? _postBuildInputs;
     private string? _projectEvaluation;
     private readonly List<(string Framework, string Json)> _frameworkEvaluations = [];
 
@@ -4142,9 +4201,41 @@ internal sealed class CoverageRunProjectExecutionState(CoverageRunScheduleEntry 
         else _frameworkEvaluations.Add((framework, json));
     }
 
+    /// <summary>Finds reusable responses for passive resource discovery in the current build phase.</summary>
+    /// <param name="inputs">SDK inputs projected from the caller's test arguments.</param>
+    /// <param name="afterInlineBuild">Use only the successful separate-build recheck during final discovery.
+    /// A build inside dotnet test has no such recheck.</param>
+    /// <returns>A lookup for the matching outer and inner queries, or null to query MSBuild afresh.
+    /// A missing framework also falls back to a live query.</returns>
+    internal Func<string?, string?>? GetPassiveEvaluationLookup(CoverageResourceBuildInputs inputs, bool afterInlineBuild)
+    {
+        var current = afterInlineBuild ? _postBuildInputs : Reload.Inputs;
+        if (current is null || !inputs.TryMatchEvaluation(current, out var selected))
+            return null;
+        if (selected is null)
+            return FindTargetEvaluation;
+        if (FindTargetEvaluation(selected) is not { } response)
+            return null;
+
+        return framework => framework is null || framework == selected ? response : null;
+    }
+
+    /// <summary>Replaces discovery data only after successful revalidation and before a no-build launch.</summary>
+    /// <param name="inputs">The framework selection, properties and environment used for the new responses.</param>
+    /// <param name="evaluations">Complete outer and selected inner responses for this project after its build.</param>
+    internal void ReplaceTargetEvaluationsAfterBuild(CoverageReloadArguments inputs,
+        IReadOnlyList<(string? Framework, string Json)> evaluations)
+    {
+        ClearTargetEvaluations();
+        foreach (var (framework, json) in evaluations)
+            RecordTargetEvaluation(framework, json);
+        _postBuildInputs = inputs;
+    }
+
     /// <summary>Releases the retained MSBuild responses after the final resource discovery pass.</summary>
     internal void ClearTargetEvaluations()
     {
+        _postBuildInputs = null;
         _projectEvaluation = null;
         _frameworkEvaluations.Clear();
     }

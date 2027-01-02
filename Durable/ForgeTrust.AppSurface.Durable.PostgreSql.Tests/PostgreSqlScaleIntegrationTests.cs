@@ -33,22 +33,27 @@ public sealed class PostgreSqlScaleIntegrationTests
         var epoch = Guid.NewGuid();
         await SeedPendingWorkAsync(database.DataSource, epoch, workCount: 100_000, scopeCount: 100);
 
-        var plan = await ReadNestedPlanAsync(
-            database.DataSource,
-            """
-            SELECT *
-            FROM appsurface_durable.discover_work_dispatch(
-                @work_names,
-                @work_versions,
-                @maximum_candidates);
-            """,
-            command =>
-            {
-                command.Parameters.AddWithValue("work_names", new[] { "scale-work" });
-                command.Parameters.AddWithValue("work_versions", new[] { "1" });
-                command.Parameters.AddWithValue("maximum_candidates", 1_000);
-            },
-            "discover_work_dispatch");
+        string plan;
+        await using (var planConnection = await database.DataSource.OpenConnectionAsync())
+        {
+            plan = await ReadNestedPlanAsync(
+                planConnection,
+                await ConfigurePlanCaptureAsync(planConnection),
+                """
+                SELECT *
+                FROM appsurface_durable.discover_work_dispatch(
+                    @work_names,
+                    @work_versions,
+                    @maximum_candidates);
+                """,
+                command =>
+                {
+                    command.Parameters.AddWithValue("work_names", new[] { "scale-work" });
+                    command.Parameters.AddWithValue("work_versions", new[] { "1" });
+                    command.Parameters.AddWithValue("maximum_candidates", 1_000);
+                },
+                "discover_work_dispatch");
+        }
 
         Assert.Contains("ix_work_contract_dispatch_lookup", plan, StringComparison.Ordinal);
         Assert.DoesNotContain("\"Node Type\": \"Seq Scan\"", plan, StringComparison.Ordinal);
@@ -167,21 +172,23 @@ public sealed class PostgreSqlScaleIntegrationTests
             sparseDueRowsPerSurface * 3L);
         WriteRunnerProfile();
 
-        foreach (var (surfaces, expectedIndexes) in new[]
-                 {
-                     (1, new[] { "ix_dispatch_due" }),
-                     (2, new[] { "ix_flow_dispatch_due" }),
-                     (4, new[] { "ix_schedule_dispatch_due", "ix_schedule_dispatch_lease_expiry_due" }),
-                     (7, new[]
-                     {
-                         "ix_dispatch_due",
-                         "ix_flow_dispatch_due",
-                         "ix_schedule_dispatch_due",
-                         "ix_schedule_dispatch_lease_expiry_due",
-                     }),
-                 })
+        var sparseIndexes = new Dictionary<int, string[]>
         {
-            var plan = await ReadRuntimeHealthNestedPlanAsync(database.DataSource, surfaces);
+            [1] = ["ix_dispatch_due"],
+            [2] = ["ix_flow_dispatch_due"],
+            [4] = ["ix_schedule_dispatch_due", "ix_schedule_dispatch_lease_expiry_due"],
+            [7] =
+            [
+                "ix_dispatch_due",
+                "ix_flow_dispatch_due",
+                "ix_schedule_dispatch_due",
+                "ix_schedule_dispatch_lease_expiry_due",
+            ],
+        };
+        var sparsePlans = await ReadRuntimeHealthPlansAsync(database.DataSource, sparseIndexes.Keys);
+        foreach (var (surfaces, expectedIndexes) in sparseIndexes)
+        {
+            var plan = sparsePlans[surfaces];
             foreach (var expectedIndex in expectedIndexes)
             {
                 Assert.True(
@@ -207,9 +214,9 @@ public sealed class PostgreSqlScaleIntegrationTests
         AssertWarmBatches("sparse", sparseEvidence);
 
         await MakeRuntimeHealthBacklogDenseAsync(database.DataSource, rowsPerSurface);
-        foreach (var surfaces in new[] { 1, 2, 4, 7 })
+        var densePlans = await ReadRuntimeHealthPlansAsync(database.DataSource, sparseIndexes.Keys);
+        foreach (var (surfaces, densePlan) in densePlans)
         {
-            var densePlan = await ReadRuntimeHealthNestedPlanAsync(database.DataSource, surfaces);
             Assert.Contains(
                 "\"Shared Hit Blocks\"",
                 densePlan,
@@ -967,25 +974,29 @@ public sealed class PostgreSqlScaleIntegrationTests
         Assert.DoesNotContain("clock_timestamp()", definition, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static ValueTask<string> ReadRuntimeHealthNestedPlanAsync(
+    // Configure auto_explain once per distribution and release the session before sampling.
+    private static async Task<IReadOnlyDictionary<int, string>> ReadRuntimeHealthPlansAsync(
         NpgsqlDataSource dataSource,
-        int surfaces) =>
-        ReadNestedPlanAsync(
-            dataSource,
-            """
-            SELECT *
-            FROM appsurface_durable.runtime_due_dispatch_health(@surfaces);
-            """,
-            command => command.Parameters.AddWithValue("surfaces", surfaces),
-            "runtime_due_dispatch_health");
-
-    private static async ValueTask<string> ReadNestedPlanAsync(
-        NpgsqlDataSource dataSource,
-        string commandText,
-        Action<NpgsqlCommand> configureCommand,
-        string expectedFunctionName)
+        IEnumerable<int> surfaceMasks)
     {
         await using var connection = await dataSource.OpenConnectionAsync();
+        var notices = await ConfigurePlanCaptureAsync(connection);
+        var plans = new Dictionary<int, string>();
+        foreach (var surfaces in surfaceMasks)
+        {
+            plans.Add(surfaces, await ReadNestedPlanAsync(
+                connection,
+                notices,
+                "SELECT * FROM appsurface_durable.runtime_due_dispatch_health(@surfaces);",
+                command => command.Parameters.AddWithValue("surfaces", surfaces),
+                "runtime_due_dispatch_health"));
+        }
+
+        return plans;
+    }
+
+    private static async Task<List<string>> ConfigurePlanCaptureAsync(NpgsqlConnection connection)
+    {
         var notices = new List<string>();
         connection.Notice += (_, args) => notices.Add(args.Notice.MessageText);
 
@@ -1006,6 +1017,18 @@ public sealed class PostgreSqlScaleIntegrationTests
             await configure.ExecuteNonQueryAsync();
         }
 
+        return notices;
+    }
+
+    private static async ValueTask<string> ReadNestedPlanAsync(
+        NpgsqlConnection connection,
+        List<string> notices,
+        string commandText,
+        Action<NpgsqlCommand> configureCommand,
+        string expectedFunctionName)
+    {
+        // A previous mask must never supply this command's plan or buffer evidence.
+        notices.Clear();
         await using (var command = connection.CreateCommand())
         {
             command.CommandText = commandText;
@@ -1296,33 +1319,30 @@ public sealed class PostgreSqlScaleIntegrationTests
         await using var command = dataSource.CreateCommand(
             """
             UPDATE appsurface_durable.dispatch
-            SET due_at = timestamp with time zone '2000-01-01 00:00:00+00';
+            SET due_at = timestamp with time zone '2000-01-01 00:00:00+00'
+            WHERE due_at IS DISTINCT FROM timestamp with time zone '2000-01-01 00:00:00+00';
 
             UPDATE appsurface_durable.flow_dispatch
-            SET due_at = timestamp with time zone '2001-01-01 00:00:00+00';
+            SET due_at = timestamp with time zone '2001-01-01 00:00:00+00'
+            WHERE due_at IS DISTINCT FROM timestamp with time zone '2001-01-01 00:00:00+00';
 
+            -- Make the first half available and the second half expired in a single pass.
             UPDATE appsurface_durable.schedule_dispatch
-            SET due_at = timestamp with time zone '2002-01-01 00:00:00+00',
-                state = 'available',
-                lease_owner = NULL,
-                lease_generation = 0,
-                lease_expires_at = NULL
-            WHERE dispatch_revision <= @rows_per_surface / 2;
-
-            UPDATE appsurface_durable.schedule_dispatch
-            SET due_at = timestamp with time zone '2100-01-01 00:00:00+00',
-                state = 'leased',
-                lease_owner = 'health-scale-worker',
-                lease_generation = 1,
-                lease_expires_at = timestamp with time zone '2002-01-02 00:00:00+00'
-            WHERE dispatch_revision > @rows_per_surface / 2;
+            SET due_at = CASE WHEN dispatch_revision <= @half
+                              THEN timestamp with time zone '2002-01-01 00:00:00+00'
+                              ELSE timestamp with time zone '2100-01-01 00:00:00+00' END,
+                state = CASE WHEN dispatch_revision <= @half THEN 'available' ELSE 'leased' END,
+                lease_owner = CASE WHEN dispatch_revision > @half THEN 'health-scale-worker' END,
+                lease_generation = CASE WHEN dispatch_revision <= @half THEN 0 ELSE 1 END,
+                lease_expires_at = CASE WHEN dispatch_revision > @half
+                                        THEN timestamp with time zone '2002-01-02 00:00:00+00' END;
 
             ANALYZE appsurface_durable.dispatch;
             ANALYZE appsurface_durable.flow_dispatch;
             ANALYZE appsurface_durable.schedule_dispatch;
             """);
         command.CommandTimeout = 120;
-        command.Parameters.AddWithValue("rows_per_surface", rowsPerSurface);
+        command.Parameters.AddWithValue("half", rowsPerSurface / 2);
         await command.ExecuteNonQueryAsync();
     }
 

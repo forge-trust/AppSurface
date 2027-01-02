@@ -474,11 +474,15 @@ jobs:
         shell: pwsh
         env:
           APPSURFACE_PACKED_JOURNEY_FEED: ${{ steps.native-coverage-paths.outputs.reuse-feed }}
+          TailwindEnabled: 'false'
         run: |
+          # The CLI and validator build all eight libraries. Leave test builds to the collector.
+          dotnet build Cli/ForgeTrust.AppSurface.Cli/ForgeTrust.AppSurface.Cli.csproj --configuration Release --no-restore -m:2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project tools/ForgeTrust.AppSurface.Evidence.Validation --configuration Release --no-restore -- `
             pack-candidate-feed --mode reuse --repository $env:GITHUB_WORKSPACE --output $env:APPSURFACE_PACKED_JOURNEY_FEED `
             --version $env:COVERAGE_CLI_CANDIDATE_VERSION --source-commit $env:COVERAGE_SOURCE_COMMIT `
-            --dotnet (Get-Command dotnet).Source --no-restore true
+            --dotnet (Get-Command dotnet).Source --no-restore true --built-release-commit $env:COVERAGE_SOURCE_COMMIT
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_FEED=$env:APPSURFACE_PACKED_JOURNEY_FEED"
           Add-Content -Path $env:GITHUB_ENV -Value "APPSURFACE_PACKED_JOURNEY_VERSION=$env:COVERAGE_CLI_CANDIDATE_VERSION"

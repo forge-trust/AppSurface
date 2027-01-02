@@ -130,6 +130,36 @@ internal sealed record CoverageResourceBuildInputs
     /// <summary>True when the caller supplied <c>--no-restore</c> or <c>--no-build</c>.</summary>
     internal bool NoRestore { get; }
 
+    /// <summary>Matches a passive resource query to the current project or selected inner evaluation.</summary>
+    /// <param name="reload">Arguments used for capability discovery in this pass.</param>
+    /// <param name="selectedFramework">On success, null for the original project and its inner queries,
+    /// or the one inner framework that supplies both resource responses. Ignore on failure.</param>
+    /// <returns>True only for an identical selector, ordered properties and child environment.</returns>
+    internal bool TryMatchEvaluation(CoverageReloadArguments reload, out string? selectedFramework)
+    {
+        selectedFramework = null;
+        if (TargetFramework != reload.Framework)
+            return false;
+
+        var environment = reload.EnvironmentOverrides;
+        if (EnvironmentOverrides.Count != (environment?.Count ?? 0)
+            || environment is not null && EnvironmentOverrides.Any(pair =>
+                !environment.TryGetValue(pair.Key, out var value) || value != pair.Value))
+            return false;
+
+        if (EvaluationArguments.SequenceEqual(reload.Properties))
+            return true;
+
+        // Resource discovery may put the selector on the outer query too. Only a final
+        // selector preserves the property precedence of the corresponding inner query.
+        if (TargetFramework is null || !EvaluationArguments.SequenceEqual(
+            reload.Properties.Add(CoverageReloadArguments.FrameworkProperty(TargetFramework))))
+            return false;
+
+        selectedFramework = TargetFramework;
+        return true;
+    }
+
     /// <summary>Creates matching build, listing, and evaluation inputs from literal test tokens.</summary>
     /// <param name="testArguments">Original additional <c>dotnet test</c> tokens.</param>
     /// <param name="configuration">Configuration selected by the coverage-run request.</param>
@@ -332,7 +362,7 @@ internal sealed record CoverageResourceBuildInputs
         {
             AddBuildAndListingOption("TargetFramework", argument, value);
             _framework = value;
-            _evaluation.Add($"-property:TargetFramework={value}");
+            _evaluation.Add(CoverageReloadArguments.FrameworkProperty(value));
         }
 
         public void ProjectRuntime(string argument, string value)
@@ -362,7 +392,6 @@ internal sealed record CoverageResourceBuildInputs
             foreach (var property in CoverageReloadArguments.OutputProperties(
                 "coverage run", propertyName == "ArtifactsPath", value, _workingDirectory))
                 AddSharedProperty(property);
-            if (propertyName == "OutputPath") AddSharedProperty("-property:_CommandLineDefinedOutputPath=true");
         }
 
         public void ProjectEnvironment(string argument, string value)
@@ -863,7 +892,7 @@ internal static class CoverageRunDriverPreflight
     /// <param name="supervisor">Run-scoped supervisor for evaluation operations and cancellation.</param>
     /// <param name="inputs">The same build identity projection used for build and test listings.</param>
     /// <param name="cancellationToken">Cancellation token for evaluation.</param>
-    /// <param name="currentEvaluation">Optional capability lookup from the same post-build inputs. A miss queries MSBuild.</param>
+    /// <param name="currentEvaluation">Optional capability lookup from this evaluation pass with matching inputs. A miss queries MSBuild.</param>
     /// <returns>One JSON result for a single-target project, or one inner-build result per selected target framework.</returns>
     /// <exception cref="InvalidDataException">A selected target or its evaluated output path cannot be resolved.</exception>
     internal static async Task<IReadOnlyList<string>> EvaluateResourceTargetsAsync(
@@ -996,7 +1025,7 @@ internal static class CoverageRunDriverPreflight
                 $"-property:Configuration={configuration}",
             };
             args.AddRange(_evaluationArguments);
-            if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
+            if (targetFramework is not null) args.Add(CoverageReloadArguments.FrameworkProperty(targetFramework));
             args.Add("-nologo");
 
             return await RunMsBuildAsync(args, continueOnCapturedContext: true, simulateTestEnvironment);
@@ -1015,7 +1044,7 @@ internal static class CoverageRunDriverPreflight
             };
             args.AddRange(_evaluationArguments);
             args.Add($"-property:Configuration={configuration}");
-            if (targetFramework is not null) args.Add($"-property:TargetFramework={targetFramework}");
+            if (targetFramework is not null) args.Add(CoverageReloadArguments.FrameworkProperty(targetFramework));
             args.Add("-nologo");
 
             var result = await RunMsBuildAsync(args, continueOnCapturedContext: false).ConfigureAwait(false);

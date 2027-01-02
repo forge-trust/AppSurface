@@ -960,6 +960,9 @@ public sealed class DurableTemplateTimingWorkflowTests : IDisposable
     {
         private readonly Dictionary<string, int> _imageObservations = new(StringComparer.Ordinal);
         private readonly HashSet<string> _privateRoots = new(StringComparer.Ordinal);
+        // Each sample owns fresh files and restore assets from the same immutable template input.
+        private readonly Lazy<(string[] Path, byte[] Contents)[]> _generatedFiles =
+            new(() => ExpandTemplate(fixture._repositoryRoot).ToArray());
         private int _activeCommands;
         private int _activeCommandsAtFirstCleanup = -1;
 
@@ -1005,8 +1008,14 @@ public sealed class DurableTemplateTimingWorkflowTests : IDisposable
                 && request.Arguments[1] == DurableTemplateArtifactContract.ShortName)
             {
                 var generated = TestPathUtils.PathUnder(request.WorkingDirectory, "FirstDurableWorker");
-                MaterializeGeneratedTree(fixture, generated);
-                RestoreGraph(fixture, generated, Assert.IsType<string>(request.Environment!["NUGET_PACKAGES"]));
+                // Creation owns the source tree. The following restore or test owns its assets.
+                foreach (var (path, contents) in _generatedFiles.Value)
+                {
+                    var output = TestPathUtils.PathUnder(generated, path);
+                    Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+                    File.WriteAllBytes(output, contents);
+                }
+
                 return Ok();
             }
             if (request.Arguments.Count > 0 && request.Arguments[0] == "restore")
@@ -1050,14 +1059,17 @@ public sealed class DurableTemplateTimingWorkflowTests : IDisposable
             {
                 var root = request.WorkingDirectory;
                 var generated = TestPathUtils.PathUnder(root, "FirstDurableWorker");
-                MaterializeGeneratedTree(fixture, generated);
+                Assert.True(Directory.Exists(generated));
                 RestoreGraph(fixture, generated, Assert.IsType<string>(request.Environment!["NUGET_PACKAGES"]));
                 var ordinal = ParseSampleOrdinal(root);
                 var ticks = invalidReadyOrdinal == ordinal ? 1 : Stopwatch.GetTimestamp();
                 var readyFile = Assert.IsType<string>(request.Environment["APPSURFACE_TEMPLATE_TIMING_READY_FILE"]);
                 File.WriteAllText(readyFile, ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 if (invalidReadyOrdinal == ordinal) await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-                await Task.Delay(12, cancellationToken);
+                // Keep the first valid primed sample in flight for the ready-file observer.
+                // The remaining samples also exercise completion before the first probe.
+                if (ordinal == 1 && !request.Environment.ContainsKey("DOCKER_HOST"))
+                    await Task.Delay(12, cancellationToken);
 
                 var checkpoints = new[]
                 {
@@ -1152,19 +1164,18 @@ public sealed class DurableTemplateTimingWorkflowTests : IDisposable
         private static ExternalCommandResult Ok(string output = "") => new(0, output, SecretSentinel);
     }
 
-    private static void MaterializeGeneratedTree(DurableTemplateTimingWorkflowTests fixture, string generatedRoot)
+    private static IEnumerable<(string[] Path, byte[] Contents)> ExpandTemplate(string repositoryRoot)
     {
-        var sourceRoot = TestPathUtils.PathUnder(fixture._repositoryRoot, DurableTemplateStaging.ContentPath);
+        var encoding = new UTF8Encoding(false, true);
+        var sourceRoot = TestPathUtils.PathUnder(repositoryRoot, DurableTemplateStaging.ContentPath);
         foreach (var source in DurableTemplateStaging.EnumerateContent(sourceRoot))
         {
             var relative = Path.GetRelativePath(sourceRoot, source);
             if (relative.Split(Path.DirectorySeparatorChar).Contains(".template.config", StringComparer.OrdinalIgnoreCase)) continue;
             var generatedRelative = relative.Replace(DurableTemplateArtifactContract.SourceName, "FirstDurableWorker", StringComparison.Ordinal);
-            var output = TestPathUtils.PathUnder(generatedRoot, generatedRelative.Split(Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-            var text = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(source));
-            File.WriteAllBytes(output, new UTF8Encoding(false, true).GetBytes(
-                text.Replace(DurableTemplateArtifactContract.SourceName, "FirstDurableWorker", StringComparison.Ordinal)));
+            var text = encoding.GetString(File.ReadAllBytes(source));
+            yield return (generatedRelative.Split(Path.DirectorySeparatorChar),
+                encoding.GetBytes(text.Replace(DurableTemplateArtifactContract.SourceName, "FirstDurableWorker", StringComparison.Ordinal)));
         }
     }
 

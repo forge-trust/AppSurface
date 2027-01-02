@@ -6,12 +6,12 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 // Test card: one runtime-only security recipe through capture, offline materialization,
 // and scripted immutable-image inspection. The OCI, signed index, and DEB bytes are real
 // bounded fixture inputs; this does not claim Docker or Keycloak execution.
-public sealed class SecurityRecipeTests
+public sealed class SecurityRecipeTests(SignedRepositorySigner signer) : IClassFixture<SignedRepositorySigner>
 {
     [Fact]
     public async Task RuntimeRecipe_CapturesAndMaterializesRealSignedInputs()
     {
-        using var fixture = SecurityRecipeFixture.Create();
+        using var fixture = SecurityRecipeFixture.Create(signer: signer);
         using var plan = await KeycloakSecurity.CaptureAsync(fixture.Recipe, fixture.Policy, fixture.Bindings,
             Path.Combine(fixture.Root, "snapshot"));
         var context = await KeycloakSecurity.MaterializeAsync(plan, Path.Combine(fixture.Root, "context"));
@@ -27,7 +27,7 @@ public sealed class SecurityRecipeTests
     [Fact]
     public async Task RuntimeRecipe_InspectsSeparateFinalOciArchiveWithScriptedDocker29Adapter()
     {
-        using var fixture = SecurityRecipeFixture.Create();
+        using var fixture = SecurityRecipeFixture.Create(signer: signer);
         using var plan = await KeycloakSecurity.CaptureAsync(fixture.Recipe, fixture.Policy, fixture.Bindings,
             Path.Combine(fixture.Root, "snapshot"));
         var evidence = await KeycloakSecurity.InspectCoreAsync(plan, fixture.FinalImage, default, Command(fixture));
@@ -42,7 +42,7 @@ public sealed class SecurityRecipeTests
     [Fact]
     public async Task RuntimeRecipe_RejectsReleaseBindingHashBeforeSecurityAcceptance()
     {
-        using var fixture = SecurityRecipeFixture.Create();
+        using var fixture = SecurityRecipeFixture.Create(signer: signer);
         var binding = fixture.Bindings.LocalInputs.Single(x => x.MaterialId == "release");
         var changed = fixture.Bindings with { LocalInputs = fixture.Bindings.LocalInputs.Replace(binding, binding with { Sha256 = new string('0', 64) }) };
         var error = await Assert.ThrowsAsync<KeycloakSecurityException>(() => KeycloakSecurity.CaptureAsync(fixture.Recipe, fixture.Policy, changed, Path.Combine(fixture.Root, "bad-release")));
@@ -53,7 +53,7 @@ public sealed class SecurityRecipeTests
     [Fact]
     public async Task RuntimeRecipe_RejectsPackageIndexAndPackageHashBindingChanges()
     {
-        using var fixture = SecurityRecipeFixture.Create();
+        using var fixture = SecurityRecipeFixture.Create(signer: signer);
         foreach (var materialId in new[] { "package-index", "openssl" })
         {
             var binding = fixture.Bindings.LocalInputs.Single(x => x.MaterialId == materialId);
@@ -67,7 +67,7 @@ public sealed class SecurityRecipeTests
     [Fact]
     public async Task RuntimeRecipe_RejectsExpectedPackageVersionAbsentFromSignedIndex()
     {
-        using var fixture = SecurityRecipeFixture.Create();
+        using var fixture = SecurityRecipeFixture.Create(signer: signer);
         var runtime = fixture.Recipe.Operations.OfType<KeycloakOperation.RuntimeProfileOperation>().Single();
         var changedProfile = runtime.Profile with { RequiredPackages = runtime.Profile.RequiredPackages.SetItem(0, runtime.Profile.RequiredPackages[0] with { Version = "3.0.1" }) };
         var changedRecipe = fixture.Recipe with { Operations = [new KeycloakOperation.RuntimeProfileOperation(changedProfile)] };
@@ -81,7 +81,7 @@ public sealed class SecurityRecipeTests
     [Fact]
     public async Task CompleteRecipeCapturesAllFamiliesAndComparesIndependentRepairedBytes()
     {
-        using var fixture = SecurityRecipeFixture.Create(complete: true);
+        using var fixture = SecurityRecipeFixture.Create(complete: true, signer: signer);
         using var plan = await KeycloakSecurity.CaptureAsync(fixture.Recipe, fixture.Policy, fixture.Bindings, Path.Combine(fixture.Root, "snapshot"));
         var context = await KeycloakSecurity.MaterializeAsync(plan, Path.Combine(fixture.Root, "context"));
         Assert.Equal(fixture.Recipe.Operations.OfType<KeycloakOperation.EmbeddedArchiveReplacementOperation>().Single().Replacement.ModuleSet!.ReplacementArtifact.Sha256, context.RepairedCliSha256);
@@ -121,7 +121,7 @@ public sealed class SecurityRecipeTests
     [InlineData("signed-package-hash")]
     public async Task CompleteRecipeRejectsIndependentProvenanceDriftBeforePublishing(string mutation)
     {
-        using var fixture = SecurityRecipeFixture.Create(complete: true);
+        using var fixture = SecurityRecipeFixture.Create(complete: true, signer: signer);
         var recipe = fixture.Recipe; var policy = fixture.Policy;
         var group = (KeycloakOperation.ArtifactReplacementGroupOperation)recipe.Operations[0];
         var runtime = (KeycloakOperation.RuntimeProfileOperation)recipe.Operations[1];
@@ -160,7 +160,7 @@ public sealed class SecurityRecipeTests
     [InlineData("missing-cli")]
     public async Task CaptureRejectsMissingSelectedSourceMembers(string mutation)
     {
-        using var fixture = SecurityRecipeFixture.Create(complete: true);
+        using var fixture = SecurityRecipeFixture.Create(complete: true, signer: signer);
         var recipe = fixture.Recipe;
         if (mutation == "missing-template") recipe = recipe with { TemplateBaseline = recipe.TemplateBaseline! with { ArchivePath = "/opt/keycloak/missing.jar" } };
         else if (mutation == "missing-artifact")

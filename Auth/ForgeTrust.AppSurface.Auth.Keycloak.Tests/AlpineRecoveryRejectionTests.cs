@@ -30,7 +30,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("unconfirmed-first-use")]
     public async Task RecoveryRejectsBrokenOrSubstitutedBackup(string mutation)
     {
-        using var owner = new RecoveryFixture();
+        using var owner = new RecoveryFixture(repository);
         var source = await owner.CreateAsync();
         var exported = await Recovery.RunAsync(source);
         var job = source with
@@ -102,7 +102,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("blob")]
     public async Task RecoveryChecksArtifactRelationshipsEvenWhenTransportHashesMatch(string mutation)
     {
-        using var owner = new RecoveryFixture();
+        using var owner = new RecoveryFixture(repository);
         var job = await owner.CreateAsync();
         var pins = RetentionStore.Read<Pins>(job.PinsFile);
         var wrong = new string('0', 64);
@@ -165,7 +165,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task RecoveryRejectsRollbackAndCrashAtEitherHeadBoundary()
     {
-        using var owner = new RecoveryFixture();
+        using var owner = new RecoveryFixture(repository);
         var first = await owner.CreateAsync();
         owner.AddSyntheticSlot(first);
         var old = new RecoveryJob("history", owner.History, owner.PathOf("older-backup"), owner.StateFile);
@@ -201,7 +201,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task RecoveryInterruptedPublicationNeverReplacesOrExposesPartialOutput()
     {
-        using var owner = new RecoveryFixture();
+        using var owner = new RecoveryFixture(repository);
         var job = await owner.CreateAsync();
         var before = Inventory(job.Source);
         using var stop = new CancellationTokenSource();

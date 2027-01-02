@@ -22,7 +22,8 @@ internal static partial class PathPolicyRules
 
         /// <summary>Scans each selected graph once, including nested functions and exception routes.</summary>
         /// <param name="roots">Distinct candidate declarations from the direct scan of this semantic model, in any order.</param>
-        internal void Scan(IReadOnlySet<SyntaxNode> roots)
+        /// <param name="graphCreated">Optional observer for completed outer graph construction.</param>
+        internal void Scan(IReadOnlySet<SyntaxNode> roots, Action<SyntaxNode>? graphCreated)
         {
             foreach (var declaration in roots.OrderBy(node => node.SpanStart))
             {
@@ -31,8 +32,10 @@ internal static partial class PathPolicyRules
                     && model.GetOperation(declaration, cancellationToken) is not { Parent: null })
                     continue;
                 var graph = ControlFlowGraph.Create(declaration, model, cancellationToken);
-                if (graph is not null)
-                    ScanGraphAndNestedFunctions(graph);
+                if (graph is null)
+                    continue;
+                graphCreated?.Invoke(declaration);
+                ScanGraphAndNestedFunctions(graph);
             }
         }
 
@@ -429,37 +432,32 @@ internal static partial class PathPolicyRules
             if (invocation.Instance is not null)
                 Evaluate(invocation.Instance, state, report);
 
-            var values = new Dictionary<IArgumentOperation, PathValue>(ReferenceEqualityComparer.Instance);
-            foreach (var argument in invocation.Arguments)
-                values[argument] = Evaluate(argument.Value, state, report);
-
             var method = invocation.TargetMethod;
-            var flowUse = framework.ClassifyFlowUse(method);
-            var fullPath = framework.IsPathMethod(method, "GetFullPath")
+            var flowUse = report ? framework.ClassifyFlowUse(method) : FrameworkSymbols.FlowUseKind.None;
+            var child = framework.IsPathMethod(method, "GetFullPath")
                 && method.ReturnType.SpecialType == SpecialType.System_String
-                ? values[FindArgument(invocation, 0)] : PathValue.Unknown;
-            if (report && flowUse == FrameworkSymbols.FlowUseKind.TwoArgumentGetFullPath && fullPath.IsRelative)
+                ? FindArgument(invocation, 0) : null;
+            var fullPath = PathValue.Unknown;
+            // Evaluate every argument in source order, even for unrelated methods. Only
+            // GetFullPath needs a value after the call. Each sink consumes its own value.
+            foreach (var argument in invocation.Arguments)
             {
-                var child = FindArgument(invocation, 0);
-                AddFinding(findings, CreateFullPathFinding(invocation, child));
-            }
+                var value = Evaluate(argument.Value, state, report);
+                if (argument == child)
+                    fullPath = value;
+                if (flowUse != FrameworkSymbols.FlowUseKind.FileSystem || !value.HasOrigins
+                    || !framework.IsPathParameter(method, argument.Parameter!))
+                    continue;
 
-            if (report && flowUse == FrameworkSymbols.FlowUseKind.FileSystem)
-            {
-                foreach (var argument in invocation.Arguments)
+                var binding = BindParameters(method, [argument.Parameter!]);
+                foreach (var origin in value.Origins)
                 {
-                    var parameter = argument.Parameter!;
-                    if (!framework.IsPathParameter(method, parameter) || !values[argument].HasOrigins)
-                        continue;
-
-                    var binding = BindParameters(method, [parameter]);
-                    foreach (var origin in values[argument].Origins)
-                    {
-                        AddFinding(findings, new(origin.Source, argument.Value.Syntax, origin.Rule, binding,
-                            values[argument].IsRelative, origin.Segments));
-                    }
+                    AddFinding(findings, new(origin.Source, argument.Value.Syntax, origin.Rule, binding,
+                        value.IsRelative, origin.Segments));
                 }
             }
+            if (flowUse == FrameworkSymbols.FlowUseKind.TwoArgumentGetFullPath && fullPath.IsRelative)
+                AddFinding(findings, CreateFullPathFinding(invocation, child!));
 
             InvalidateWritableArguments(invocation.Arguments, state);
             return fullPath.WithoutProofs();
@@ -717,6 +715,11 @@ internal static partial class PathPolicyRules
             {
                 IsRelative = isRelative;
                 IsNonEmpty = isNonEmpty;
+                if (origins.TryGetNonEnumeratedCount(out var count) && count == 0)
+                {
+                    Origins = [];
+                    return;
+                }
                 var unique = new Dictionary<OriginKey, PathOrigin>();
                 foreach (var origin in origins)
                     unique.TryAdd(origin.Key, origin);
@@ -728,20 +731,31 @@ internal static partial class PathPolicyRules
             internal ImmutableArray<PathOrigin> Origins { get; }
             internal bool HasOrigins => !Origins.IsDefaultOrEmpty;
 
-            internal PathValue WithRelative() => IsRelative ? this : new PathValue(true, Origins, IsNonEmpty);
-            internal PathValue WithoutProofs() => IsRelative || IsNonEmpty ? new PathValue(false, Origins) : this;
+            /// <summary>True when omitting the value from a flow state preserves all facts and origins.</summary>
+            internal bool IsUnknown => !HasOrigins && !IsRelative && !IsNonEmpty;
 
-            internal static PathValue Merge(PathValue left, PathValue right) =>
-                new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty && right.IsNonEmpty);
+            internal PathValue WithRelative() => IsRelative ? this : new PathValue(true, Origins, IsNonEmpty);
+            internal PathValue WithoutProofs() => !HasOrigins ? Unknown
+                : IsRelative || IsNonEmpty ? new PathValue(false, Origins) : this;
+
+            internal static PathValue Merge(PathValue left, PathValue right)
+            {
+                if (ReferenceEquals(left, right))
+                    return left;
+                if (right.IsUnknown)
+                    return left.WithoutProofs();
+                return new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty && right.IsNonEmpty);
+            }
 
             internal static PathValue Concatenate(PathValue left, PathValue right) =>
                 new(left.IsRelative && right.IsRelative, left.Origins.Concat(right.Origins), left.IsNonEmpty || right.IsNonEmpty);
 
             /// <summary>Tests whether two values have the same path proofs and source origins.</summary>
             internal bool HasSameFactsAndOrigins(PathValue other) =>
-                IsRelative == other.IsRelative
+                ReferenceEquals(this, other) || IsRelative == other.IsRelative
                 && IsNonEmpty == other.IsNonEmpty
-                && Origins.Select(origin => origin.Key).ToHashSet().SetEquals(other.Origins.Select(origin => origin.Key));
+                && Origins.Length == other.Origins.Length
+                && (!HasOrigins || Origins.Select(origin => origin.Key).ToHashSet().SetEquals(other.Origins.Select(origin => origin.Key)));
         }
 
         private sealed class State
@@ -751,9 +765,20 @@ internal static partial class PathPolicyRules
 
             internal PathValue GetLocal(ILocalSymbol local) => _locals.GetValueOrDefault(local, PathValue.Unknown);
             internal PathValue GetCapture(CaptureId capture) => _captures.GetValueOrDefault(capture, PathValue.Unknown);
-            internal void SetLocal(ILocalSymbol local, PathValue value) => _locals[local] = value;
-            internal void SetCapture(CaptureId capture, PathValue value) => _captures[capture] = value;
+            internal void SetLocal(ILocalSymbol local, PathValue value) => Store(_locals, local, value);
+            internal void SetCapture(CaptureId capture, PathValue value) => Store(_captures, capture, value);
             internal void MarkRelative(ILocalSymbol local) => _locals[local] = GetLocal(local).WithRelative();
+
+            // An absent key already means unknown. Remove overwritten values so unrelated
+            // locals and temporaries do not travel through every clone and branch join.
+            private static void Store<TKey>(Dictionary<TKey, PathValue> values, TKey key, PathValue value)
+                where TKey : notnull
+            {
+                if (value.IsUnknown)
+                    values.Remove(key);
+                else
+                    values[key] = value;
+            }
 
             internal State Clone()
             {
@@ -784,7 +809,7 @@ internal static partial class PathPolicyRules
                     if (left.HasSameFactsAndOrigins(merged))
                         continue;
 
-                    current[key] = merged;
+                    Store(current, key, merged);
                     changed = true;
                 }
 

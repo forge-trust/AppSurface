@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using AngleSharp;
 using AngleSharp.Html.Parser;
 using FakeItEasy;
@@ -16,7 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
-public class DocAggregatorTests : IDisposable
+public class DocAggregatorTests : IDisposable, IClassFixture<DocAggregatorTests.RepositoryLinkSanitizer>
 {
     private sealed class CacheClock : ISystemClock
     {
@@ -35,9 +36,11 @@ public class DocAggregatorTests : IDisposable
     private readonly IMemoryCache _cache;
     private readonly IMemo _memo;
     private readonly DocAggregator _aggregator;
+    private readonly RepositoryLinkSanitizer _repositoryLinkSanitizer;
 
-    public DocAggregatorTests()
+    public DocAggregatorTests(RepositoryLinkSanitizer repositoryLinkSanitizer)
     {
+        _repositoryLinkSanitizer = repositoryLinkSanitizer;
         _harvesterFake = A.Fake<IDocHarvester>();
         _options = new AppSurfaceDocsOptions();
         _envFake = A.Fake<IWebHostEnvironment>();
@@ -1110,7 +1113,7 @@ public class DocAggregatorTests : IDisposable
             },
             localEnv,
             _memo,
-            new AppSurfaceDocsHtmlSanitizer(),
+            _repositoryLinkSanitizer,
             _loggerFake,
             resolveGitLastUpdatedUtcAsync: null,
             harvesterTimeout: TimeSpan.FromMinutes(2));
@@ -1151,7 +1154,7 @@ public class DocAggregatorTests : IDisposable
             },
             localEnv,
             _memo,
-            new AppSurfaceDocsHtmlSanitizer(),
+            _repositoryLinkSanitizer,
             _loggerFake,
             resolveGitLastUpdatedUtcAsync: null,
             harvesterTimeout: TimeSpan.FromMinutes(2));
@@ -1159,6 +1162,10 @@ public class DocAggregatorTests : IDisposable
         // This full-repository integration assertion checks static-export link shaping, not the production
         // per-harvester timeout. Allow the Markdown scan to complete when the test host is contended.
         var docs = await aggregator.GetDocsAsync();
+        var devAuth = Assert.Single(docs, document => document.Path == "examples/auth-aspnetcore-dev-auth/README.md");
+        Assert.Contains("href=\"https://github.com/forge-trust/AppSurface/blob/main/examples/auth-aspnetcore-dev-auth/verify.sh\"", devAuth.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("href=\"./verify.sh\"", devAuth.Content, StringComparison.Ordinal);
+
         var guide = Assert.Single(docs, document => document.Path == "tools/ForgeTrust.AppSurface.PackageIndex/README.md");
         var spikeDesign = Assert.Single(docs, document => document.Path == "docs/designs/python-docstring-harvesting-spike.md");
         const string candidateRecordSource = "https://github.com/forge-trust/AppSurface/blob/main/Web/ForgeTrust.AppSurface.Docs.Tests/TestData/PythonParserDecision/README.md";
@@ -6623,6 +6630,20 @@ public class DocAggregatorTests : IDisposable
     {
         (_memo as IDisposable)?.Dispose();
         _cache.Dispose();
+    }
+
+    /// <summary>
+    /// Sanitizes a shared Markdown body once across the two repository link checks. Keys use
+    /// string identity so rewritten content is sanitized independently. Weak keys let unique
+    /// C# fragments go with their own aggregation. Keep sanitizer policy tests independent.
+    /// </summary>
+    public sealed class RepositoryLinkSanitizer : IAppSurfaceDocsHtmlSanitizer
+    {
+        private readonly AppSurfaceDocsHtmlSanitizer _sanitizer = new();
+        private readonly ConditionalWeakTable<string, string> _sanitized = new();
+
+        /// <inheritdoc />
+        public string Sanitize(string html) => _sanitized.GetValue(html, _sanitizer.Sanitize);
     }
 
     private sealed class StaticHarvester(IReadOnlyList<DocNode> docs) : IDocHarvester

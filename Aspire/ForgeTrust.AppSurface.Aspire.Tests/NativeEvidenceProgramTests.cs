@@ -369,6 +369,14 @@ public sealed class NativeEvidenceProgramTests
             var suppliedBytes = System.Text.Encoding.UTF8.GetBytes("caller-supplied CLI archive bytes");
             Directory.CreateDirectory(TestPathUtils.PathUnder(root, "input"));
             await File.WriteAllBytesAsync(suppliedArchive, suppliedBytes);
+            // A supplied archive does not establish that the library outputs exist.
+            var commit = new string('a', 40);
+            var stale = await InvokeAsync([.. PackCandidateFeedArguments(repository, feed, "neutral", suppliedArchive,
+                noRestore: true), "--built-release-commit", commit]);
+            Assert.Equal(1, stale.ExitCode);
+            Assert.Contains("Missing or stale Release build output for 'ForgeTrust.AppSurface.Core'", stale.StandardError, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(feed));
+
             await WritePackProjectAsync(repository,
                 "ForgeTrust.AppSurface.Core/ForgeTrust.AppSurface.Core.csproj",
                 "ForgeTrust.AppSurface.Core");
@@ -392,6 +400,13 @@ public sealed class NativeEvidenceProgramTests
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Evidence.Contracts.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Evidence.Coverage.1.0.0.nupkg")));
             Assert.True(File.Exists(TestPathUtils.PathUnder(feed, "ForgeTrust.AppSurface.Coverage.1.0.0.nupkg")));
+            var before = Directory.GetFiles(feed).Order(StringComparer.Ordinal).ToArray();
+            var extension = await InvokeAsync([.. PackCandidateFeedArguments(repository, feed, "extend-neutral",
+                noRestore: true), "--built-release-commit", commit]);
+            Assert.Equal(1, extension.ExitCode);
+            Assert.Contains("Missing or stale Release build output for 'ForgeTrust.AppSurface.Evidence.Planner'",
+                extension.StandardError, StringComparison.Ordinal);
+            Assert.Equal(before, Directory.GetFiles(feed).Order(StringComparer.Ordinal));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -955,13 +970,21 @@ public sealed class NativeEvidenceProgramTests
         var outputRemovalTarget = removeArchiveAfterPack
             ? "<Target Name=\"RemoveCandidateArchive\" AfterTargets=\"Pack\"><Delete Files=\"$(PackageOutputPath)/$(PackageId).$(PackageVersion).nupkg\" /></Target>"
             : "";
+        // Keep real NuGet targets, archive creation and pack hooks. These dispatch cases need only
+        // a content file. The packed consumer journey separately verifies the compiled assemblies.
         var projectContents = $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net10.0</TargetFramework>
                 <PackageId>{packageId}</PackageId>
                 <NuGetAudit>false</NuGetAudit>
+                <NoBuild>true</NoBuild>
+                <IncludeBuildOutput>false</IncludeBuildOutput>
+                <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
               </PropertyGroup>
+              <ItemGroup>
+                <None Include="$(MSBuildProjectFullPath)" Pack="true" PackagePath="tools/" />
+              </ItemGroup>
               {failureTarget}
               {outputRemovalTarget}
             </Project>

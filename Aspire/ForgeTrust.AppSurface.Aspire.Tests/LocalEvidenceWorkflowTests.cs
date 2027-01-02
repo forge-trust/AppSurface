@@ -25,6 +25,42 @@ public sealed class LocalEvidenceWorkflowTests(
     private string? _lastOutput;
 
     [Fact]
+    public async Task SdkReport_SharedOnlyByUnchangedCopiesOfTheTemplatePin()
+    {
+        var first = await CreateFixtureAsync();
+        var second = await CreateFixtureAsync();
+        var host = DotnetHost.Resolve(null);
+        var request = new EvidenceCommandRequest(host, ["--info"], first.Root, TimeSpan.FromSeconds(15))
+        {
+            Environment = new Dictionary<string, string>(new RepositoryCheckSettings(first.Root, host, first.Root).CommandEnvironment)
+            {
+                ["DOTNET_CLI_UI_LANGUAGE"] = "en-US",
+            },
+            MaximumOutputBytes = 16 * 1024,
+        };
+        var report = await first.SharedSdkProbe(request, CancellationToken.None);
+        Assert.NotNull(DotnetToolchainReport.ReadIdentity(report.StandardOutput));
+        var copy = request with { WorkingDirectory = second.Root };
+        Assert.Same(report, await second.SharedSdkProbe(copy, CancellationToken.None));
+
+        // Even a valid edit that preserves the file length must bypass the cache on every read.
+        var pin = TestPathUtils.PathUnder(second.Root, "global.json");
+        var bytes = await File.ReadAllBytesAsync(pin);
+        var space = Array.IndexOf(bytes, (byte)' ');
+        Assert.True(space >= 0);
+        bytes[space] = (byte)'\t';
+        await File.WriteAllBytesAsync(pin, bytes);
+        var changed = await second.SharedSdkProbe(copy, CancellationToken.None);
+        Assert.Equal(0, changed.ExitCode);
+        Assert.NotSame(report, changed);
+        Assert.NotSame(changed, await second.SharedSdkProbe(copy, CancellationToken.None));
+
+        File.Move(pin, TestPathUtils.PathUnder(_root, "global.json"));
+        Assert.NotSame(report, await second.SharedSdkProbe(copy, CancellationToken.None));
+        Assert.Same(report, await first.SharedSdkProbe(request, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task EmptyInventory_WritesSummaryWithoutPlanningOrPacking()
     {
         var fixture = await CreateFixtureAsync();
@@ -110,7 +146,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
         var runCalls = 0;
-        var workflow = new LocalEvidenceWorkflow(workflow: async (options, cancellationToken, execution) =>
+        var workflow = fixture.CreateWorkflow(async (options, cancellationToken, execution) =>
         {
             runCalls++;
             Assert.Equal(RepositoryEvidenceOperation.Run, options.Operation);
@@ -141,7 +177,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var output = request.Output!;
         var proof = TestPathUtils.PathUnder(output, "proof");
         var summary = TestPathUtils.PathUnder(proof, "evidence-summary.md");
-        var workflow = new LocalEvidenceWorkflow(workflow: async (options, token, _) =>
+        var workflow = fixture.CreateWorkflow(async (options, token, _) =>
         {
             var result = await BuildCompleteProofAsync(options, token);
             Directory.Move(output, TestPathUtils.PathUnder(_root, "moved-output"));
@@ -170,7 +206,7 @@ public sealed class LocalEvidenceWorkflowTests(
             File.Copy(runOptions.Policy!, externalPolicy);
             runOptions = runOptions with { Policy = externalPolicy };
         }
-        var workflow = new LocalEvidenceWorkflow(workflow: async (options, cancellationToken, _) =>
+        var workflow = fixture.CreateWorkflow(async (options, cancellationToken, _) =>
         {
             var result = await BuildCompleteProofAsync(options, cancellationToken);
             if (summaryUnavailable)
@@ -294,7 +330,7 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
-        var workflow = new LocalEvidenceWorkflow(workflow: (_, _, _) => throw new InvalidOperationException("producer startup failed"));
+        var workflow = fixture.CreateWorkflow((_, _, _) => throw new InvalidOperationException("producer startup failed"));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             workflow.RunAsync(Options(fixture, scope: "coverage"), CancellationToken.None));
@@ -350,10 +386,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = new LocalEvidenceWorkflow((command, _) =>
         {
             request = command;
-            var outputIndex = command.Arguments.ToList().IndexOf("--output");
-            Directory.CreateDirectory(command.Arguments[outputIndex + 1]);
-            var version = command.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))["/p:PackageVersion=".Length..];
-            File.WriteAllText(Path.Join(command.Arguments[outputIndex + 1], $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "deliberately invalid package");
+            WriteInvalidCandidate(command);
             return Task.FromResult(new EvidenceCommandResult(0, "pack output", "pack warning", 1));
         });
 
@@ -379,13 +412,8 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, StoragePath, "// changed storage producer");
         var workflow = new LocalEvidenceWorkflow((command, _) =>
         {
-            var index = command.Arguments.ToList().IndexOf("--output");
             if (createPackage)
-            {
-                Directory.CreateDirectory(command.Arguments[index + 1]);
-                var version = command.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))["/p:PackageVersion=".Length..];
-                File.WriteAllText(Path.Join(command.Arguments[index + 1], $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "invalid");
-            }
+                WriteInvalidCandidate(command);
             return Task.FromResult(new EvidenceCommandResult(exitCode, "stdout", "stderr", 1) { OutputTruncated = truncated });
         });
 
@@ -395,23 +423,50 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.False(File.Exists(Path.Join(output, "proof", "evidence-manifest.json")));
     }
 
-    [Fact]
-    public async Task SourceDriftDuringPackageBuild_RejectsBeforeManifestCreation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SourceDriftDuringPackageBuild_RejectsBeforeManifestCreation(bool includeCoverage)
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, StoragePath, "// initial change");
-        var workflow = new LocalEvidenceWorkflow((command, _) =>
-        {
-            File.WriteAllText(TestPathUtils.PathUnder(fixture.Root, StoragePath), "// changed while collecting");
-            var index = command.Arguments.ToList().IndexOf("--output");
-            Directory.CreateDirectory(command.Arguments[index + 1]);
-            var version = command.Arguments.Single(argument => argument.StartsWith("/p:PackageVersion=", StringComparison.Ordinal))["/p:PackageVersion=".Length..];
-            File.WriteAllText(Path.Join(command.Arguments[index + 1], $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "invalid package");
-            return Task.FromResult(new EvidenceCommandResult(0, "built", string.Empty, 1));
-        });
+        var options = includeCoverage ? ManagedOptions(fixture) : Options(fixture, scope: "native");
+        var coverageProbed = false;
+        var packed = false;
+        var workflow = new LocalEvidenceWorkflow(PackAsync,
+            workflow: (_, _, _) => throw new Xunit.Sdk.XunitException("Source drift must stop producer launch."),
+            probeCommand: ProbeAsync);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(Options(fixture, scope: "native"), CancellationToken.None));
-        Assert.False(File.Exists(Path.Join(LastOutput, "proof", "evidence-manifest.json")));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
+        Assert.True(packed);
+        Assert.Contains("local source or policy changed", error.Message, StringComparison.Ordinal);
+        if (options.Output is { } output)
+            Assert.False(File.Exists(TestPathUtils.PathUnder(output, "proof", "evidence-manifest.json")));
+
+        Task<EvidenceCommandResult> PackAsync(EvidenceCommandRequest command, CancellationToken _)
+        {
+            Assert.Equal(includeCoverage, coverageProbed);
+            File.WriteAllText(TestPathUtils.PathUnder(fixture.Root, StoragePath), "// changed while collecting");
+            WriteInvalidCandidate(command);
+            packed = true;
+            return Task.FromResult(new EvidenceCommandResult(0, "built", string.Empty, 1));
+        }
+
+        Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token)
+        {
+            Assert.False(packed, "Source drift must stop the second coverage probe.");
+            if (request.Arguments is ["msbuild", ..]) coverageProbed = true;
+            return fixture.ProbeAsync(request, token);
+        }
+    }
+
+    private static void WriteInvalidCandidate(EvidenceCommandRequest command)
+    {
+        var output = command.Arguments[command.Arguments.ToList().IndexOf("--output") + 1];
+        Directory.CreateDirectory(output);
+        const string prefix = "/p:PackageVersion=";
+        var version = command.Arguments.Single(argument => argument.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..];
+        File.WriteAllText(TestPathUtils.PathUnder(output, $"ForgeTrust.AppSurface.Cli.{version}.nupkg"), "deliberately invalid package");
     }
 
     [Fact]
@@ -501,13 +556,9 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
-        var producerRuns = 0;
+        var producer = new CountingProofProducer();
         var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                producerRuns++;
-                return await BuildCompleteProofAsync(runOptions, token);
-            },
+            workflow: producer.RunAsync,
             probeCommand: (request, _) =>
             {
                 Assert.Equal(["--info"], request.Arguments);
@@ -517,7 +568,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
 
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
         Assert.Equal(EvidenceClaimKind.TargetedComplete, ReadManifest(LastOutput).ClaimKind);
     }
 
@@ -573,13 +624,9 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "src/new-feature.cs", "class Feature { }");
         var policy = TestPathUtils.PathUnder(fixture.Root, ".github", "evidence.policy.json");
         var probes = 0;
-        var producerRuns = 0;
+        var producer = new CountingProofProducer();
         var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                producerRuns++;
-                return await BuildCompleteProofAsync(runOptions, token);
-            },
+            workflow: producer.RunAsync,
             probeCommand: async (request, token) =>
             {
                 Assert.Equal(["--info"], request.Arguments);
@@ -594,7 +641,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
 
         Assert.Contains("source or policy changed", failure.Message, StringComparison.Ordinal);
-        Assert.Equal(0, producerRuns);
+        Assert.Equal(0, producer.Runs);
         Assert.False(File.Exists(TestPathUtils.PathUnder(LastOutput, "proof", "evidence-manifest.json")));
     }
 
@@ -611,7 +658,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var runner = new EvidenceCommandRunner();
         var sdkReads = 0;
         var configReads = 0;
-        var producerRuns = 0;
+        var producer = new CountingProofProducer();
         async Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token)
         {
             if (request.Arguments.SequenceEqual(["--info"]))
@@ -631,18 +678,14 @@ public sealed class LocalEvidenceWorkflowTests(
             return await fixture.ProbeAsync(request, token);
         }
         var workflow = new LocalEvidenceWorkflow(
-            workflow: async (runOptions, token, _) =>
-            {
-                producerRuns++;
-                return await BuildCompleteProofAsync(runOptions, token);
-            },
+            workflow: producer.RunAsync,
             probeCommand: ProbeAsync);
         var options = Options(fixture, scope: "coverage") with { Dotnet = host };
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
 
         Assert.Contains("inputs changed", failure.Message, StringComparison.Ordinal);
-        Assert.Equal(0, producerRuns);
+        Assert.Equal(0, producer.Runs);
         Assert.Equal(2, sdkReads);
         Assert.Equal(2, configReads);
         Assert.False(File.Exists(TestPathUtils.PathUnder(LastOutput, "proof", "evidence-manifest.json")));
@@ -711,15 +754,19 @@ public sealed class LocalEvidenceWorkflowTests(
     }
 
     [Fact]
-    public async Task ManagedOutput_ReusesVerifiedPassWithoutExecutingOrRewritingProof()
+    public async Task ManagedOutput_ReusesVerifiedPassUnlessExplicitOutputOrFreshIsRequested()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
-        Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
+        await CreateInitialPassAsync(workflow, options);
+        Assert.Equal(1, producer.Runs);
 
         var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
+        var receipt = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json");
+        var originalReceipt = await File.ReadAllBytesAsync(receipt);
         var original = await File.ReadAllBytesAsync(archive);
         var originalWrite = File.GetLastWriteTimeUtc(archive);
         await ChangeAsync(fixture, "src/obj/ignored-generated-input", "ordinary build output");
@@ -732,26 +779,36 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(0, result.ExitCode);
         Assert.Equal(["Local evidence output: " + archive], LocalEvidenceOutputLines(result.Output));
         Assert.Contains("reused the verified pass", result.Output, StringComparison.Ordinal);
-        Assert.Equal(original, await File.ReadAllBytesAsync(archive));
-        Assert.Equal(originalWrite, File.GetLastWriteTimeUtc(archive));
+        await AssertManagedPassUnchangedAsync();
+
+        // The explicit run writes elsewhere, so the forced run still starts with the matching pass.
+        var explicitOptions = Options(fixture, scope: "coverage");
+        await AssertFreshRunAsync(workflow, explicitOptions);
+        Assert.Equal(2, producer.Runs);
+        Assert.Equal(EvidenceClaimKind.TargetedComplete, ReadManifest(explicitOptions.Output!).ClaimKind);
+        await AssertManagedPassUnchangedAsync();
+
+        await AssertFreshRunAsync(workflow, options with { Fresh = true }, "--fresh true was requested.");
+        Assert.Equal(3, producer.Runs);
+
+        async Task AssertManagedPassUnchangedAsync()
+        {
+            Assert.Equal(original, await File.ReadAllBytesAsync(archive));
+            Assert.Equal(originalWrite, File.GetLastWriteTimeUtc(archive));
+            Assert.Equal(originalReceipt, await File.ReadAllBytesAsync(receipt));
+        }
     }
 
-    [Theory]
-    [InlineData("true", "false")]
-    [InlineData("false", "true")]
-    public async Task ManagedCoverage_SettingsPolicyFlipInvalidatesTheOuterArchive(string before, string after)
+    [Fact]
+    public async Task ManagedCoverage_SettingsPolicyFlipInvalidatesTheOuterArchiveInBothDirections()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings(before));
+        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings("true"));
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
+        var producer = new CountingProofProducer();
         var evaluations = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        }, (request, _) =>
+        var workflow = fixture.CreateWorkflow(producer.RunAsync, (request, _) =>
         {
             Interlocked.Increment(ref evaluations);
             Assert.Equal(fixture.Root, request.WorkingDirectory);
@@ -764,14 +821,23 @@ public sealed class LocalEvidenceWorkflowTests(
         });
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
         Assert.True(evaluations >= 3);
 
-        await ChangeAsync(fixture, "Tests/policy.runsettings", Settings(after));
-        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(2, runs);
-        await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, runs);
+        // The verified replacement for the first flip is the starting pass for the reverse flip.
+        await FlipAsync("false", expectedRuns: 2);
+        await FlipAsync("true", expectedRuns: 3);
+
+        async Task FlipAsync(string value, int expectedRuns)
+        {
+            var before = evaluations;
+            await ChangeAsync(fixture, "Tests/policy.runsettings", Settings(value));
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            Assert.Equal(expectedRuns, producer.Runs);
+            await AssertReusedRunAsync(workflow, options);
+            Assert.Equal(expectedRuns, producer.Runs);
+            Assert.True(evaluations >= before + 3);
+        }
     }
 
     [Theory]
@@ -784,13 +850,9 @@ public sealed class LocalEvidenceWorkflowTests(
         await ChangeAsync(fixture, "Tests/first.runsettings", Settings("true"));
         await ChangeAsync(fixture, "Tests/second.runsettings", Settings("false"));
         var options = ManagedOptions(fixture, scope: "coverage");
-        var runs = 0;
+        var producer = new CountingProofProducer();
         var evaluations = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        }, (_, _) =>
+        var workflow = fixture.CreateWorkflow(producer.RunAsync, (_, _) =>
         {
             var lastStableRead = changesDuringAdmission ? 1 : 2;
             var name = Interlocked.Increment(ref evaluations) <= lastStableRead ? "first.runsettings" : "second.runsettings";
@@ -802,17 +864,17 @@ public sealed class LocalEvidenceWorkflowTests(
         {
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => workflow.RunAsync(options, CancellationToken.None));
             Assert.Contains("inputs changed", failure.Message, StringComparison.Ordinal);
-            Assert.Equal(0, runs);
+            Assert.Equal(0, producer.Runs);
         }
         else
         {
             Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
-            Assert.Equal(1, runs);
+            Assert.Equal(1, producer.Runs);
         }
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json")));
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(changesDuringAdmission ? 1 : 2, runs);
+        Assert.Equal(changesDuringAdmission ? 1 : 2, producer.Runs);
     }
 
     [Fact]
@@ -887,15 +949,11 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "docs/guide.md", "local docs change");
         var options = ManagedOptions(fixture);
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
-        {
-            producerRuns++;
-            return await BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var archive = TestPathUtils.PathUnder(retained, "latest.zip");
@@ -929,7 +987,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.False(File.Exists(TestPathUtils.PathUnder(control, "latest-pass.revoked")));
 
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
         var repairedPlanJson = ReadArchive(retained, "latest.zip", "plan/evidence-plan.json");
         var repairedManifestJson = ReadArchive(retained, "latest.zip", "proof/evidence-manifest.json");
         Assert.NotNull(repairedPlanJson);
@@ -940,7 +998,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.True(EvidenceManifestBuilder.Verify(repairedPlan, repairedManifest));
 
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -976,22 +1034,18 @@ public sealed class LocalEvidenceWorkflowTests(
 
         var options = ManagedOptions(fixture, scope: "coverage");
         options = options with { Dotnet = wrapper };
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        }, probeEverySdkRead: true);
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync, probeEverySdkRead: true);
 
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
         Assert.True(File.Exists(archive));
         await File.WriteAllTextAsync(counter, "0\n");
         await File.WriteAllTextAsync(armed, "armed\n");
 
         await AssertFreshRunAsync(workflow, options, "the retained proof or its receipt is unusable.");
 
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
         // Two reuse probes, fresh admission, pre-launch coverage settings and final verification.
         Assert.Equal("5", (await File.ReadAllTextAsync(counter)).Trim());
         var retained = Path.GetDirectoryName(archive)!;
@@ -1005,35 +1059,39 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.True(EvidenceManifestBuilder.Verify(plan, manifest));
 
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
-    [Theory]
-    [InlineData(".gstack/BuildInput.props")]
-    [InlineData("vendor/node_modules/BuildInput.props")]
-    [InlineData("TestResults/repository-evidence/local/manual/BuildInput.props")]
-    public async Task ManagedCoverage_IgnoredImportedPropsInvalidatePassAndThenReuse(string importedProps)
+    [Fact]
+    public async Task ManagedCoverage_IgnoredImportedPropsInvalidatePassAndThenReuse()
     {
         var fixture = await CreateFixtureAsync();
-        var ignoredDirectory = Path.GetDirectoryName(importedProps)!.Replace('\\', '/');
-        if (!importedProps.StartsWith("TestResults/", StringComparison.Ordinal))
-            await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), $"/{ignoredDirectory}/\n");
-        var projectPath = "src/Tracked.csproj";
-        var importPath = Path.GetRelativePath(Path.GetDirectoryName(TestPathUtils.PathUnder(fixture.Root, projectPath))!,
-            TestPathUtils.PathUnder(fixture.Root, importedProps)).Replace('\\', '/');
-        await ChangeAsync(fixture, importedProps,
-            "<Project><PropertyGroup><ImportedEvidenceValue>first</ImportedEvidenceValue></PropertyGroup></Project>");
-        await ChangeAsync(fixture, projectPath, $"<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"{importPath}\" /></Project>");
+        const string projectPath = "src/Tracked.csproj";
+        const string tool = ".gstack/BuildInput.props";
+        const string dependency = "vendor/node_modules/BuildInput.props";
+        const string manual = "TestResults/repository-evidence/local/manual/BuildInput.props";
+        await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"),
+            "/.gstack/\n/vendor/node_modules/\n");
+        await ChangeAsync(fixture, tool, Props("a"));
+        await ChangeAsync(fixture, dependency, Props("b"));
+        await ChangeAsync(fixture, manual, Props("c"));
+        await ChangeAsync(fixture, projectPath, $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><ImportedEvidenceValue /></PropertyGroup>
+              <Import Project="../{tool}" />
+              <Import Project="../{dependency}" />
+              <Import Project="../{manual}" />
+            </Project>
+            """);
         await GitAsync(fixture.Root, "add", projectPath);
         await GitAsync(fixture.Root, "commit", "-qm", "add tracked SDK project");
         fixture = fixture with { Head = (await GitAsync(fixture.Root, "rev-parse", "HEAD")).Trim() };
         Assert.Equal(projectPath, (await GitAsync(fixture.Root, "ls-files", "--error-unmatch", projectPath)).Trim());
-        var ignoreRule = await GitAsync(fixture.Root, "check-ignore", "--verbose", importedProps);
-        Assert.Contains(importedProps, ignoreRule, StringComparison.Ordinal);
-        if (importedProps.StartsWith("TestResults/", StringComparison.Ordinal))
-            Assert.Contains(".gitignore:1:TestResults/", ignoreRule, StringComparison.Ordinal);
-        else
-            Assert.Contains(ignoredDirectory, ignoreRule, StringComparison.Ordinal);
+        var rules = (await GitAsync(fixture.Root, "check-ignore", "--verbose", tool, dependency, manual))
+            .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        Assert.Contains(rules, line => line.EndsWith("/.gstack/\t" + tool, StringComparison.Ordinal));
+        Assert.Contains(rules, line => line.EndsWith("/vendor/node_modules/\t" + dependency, StringComparison.Ordinal));
+        Assert.Contains(".gitignore:1:TestResults/\t" + manual, rules);
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
 
         var options = ManagedOptions(fixture, scope: "coverage");
@@ -1053,16 +1111,29 @@ public sealed class LocalEvidenceWorkflowTests(
             return await BuildCompleteProofAsync(runOptions, token);
         });
 
+        // Each real MSBuild evaluation observes all three imports in order. Flip only one
+        // value between passes so a missed path cannot hide behind another changed input.
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(["first"], observedValues);
+        Assert.Equal(["abc"], observedValues);
+        await ChangeImportAsync(tool, "A", "Abc");
+        await ChangeImportAsync(dependency, "B", "ABc");
+        await ChangeImportAsync(manual, "C", "ABC");
 
-        await ChangeAsync(fixture, importedProps,
-            "<Project><PropertyGroup><ImportedEvidenceValue>second</ImportedEvidenceValue></PropertyGroup></Project>");
-        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(["first", "second"], observedValues);
+        static string Props(string value) => $"""
+            <Project>
+              <PropertyGroup><ImportedEvidenceValue>$(ImportedEvidenceValue){value}</ImportedEvidenceValue></PropertyGroup>
+            </Project>
+            """;
 
-        await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(["first", "second"], observedValues);
+        async Task ChangeImportAsync(string path, string value, string expected)
+        {
+            var before = observedValues.Count;
+            await ChangeAsync(fixture, path, Props(value));
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            Assert.Equal(expected, Assert.Single(observedValues.Skip(before)));
+            await AssertReusedRunAsync(workflow, options);
+            Assert.Equal(before + 1, observedValues.Count);
+        }
     }
 
     [Fact]
@@ -1083,7 +1154,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         // Two distinct one-byte files must fit exactly, even when their contents are identical.
         // Following an alias twice would exhaust this budget. Deduplicating by digest would fit in one.
-        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await LocalEvidenceIgnoredPaths.ReadDirectoriesAsync(fixture.Root, CancellationToken.None);
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         await LocalEvidenceInputFingerprint.CaptureIgnoredFilesAsync(fixture.Root, files, ignored, 2, CancellationToken.None);
         Assert.Equal(files[TestPathUtils.PathUnder(alias, "dependency")],
@@ -1169,7 +1240,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var alternateCase = TestPathUtils.PathUnder(fixture.Root, "src", "wEb", "bIN", "nested");
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "generated"),
             Directory.Exists(alternateCase) ? alternateCase : "../src/web/Bin/nested");
-        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         Assert.Contains("src/web/Bin", ignored);
 
         var options = ManagedOptions(fixture, scope: "packages");
@@ -1211,7 +1282,7 @@ public sealed class LocalEvidenceWorkflowTests(
         var modules = Directory.CreateDirectory(TestPathUtils.PathUnder(fixture.Root, "node_modules")).FullName;
         Directory.CreateSymbolicLink(TestPathUtils.PathUnder(modules, "generated"),
             TestPathUtils.PathUnder(fixture.Root, "src", decomposed, "Bin"));
-        var ignored = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignored = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         Assert.Contains($"src/{composed}/Bin", ignored);
         Assert.DoesNotContain($"src/{decomposed}/Bin", ignored);
 
@@ -1231,11 +1302,33 @@ public sealed class LocalEvidenceWorkflowTests(
     [Theory]
     [InlineData(false, "Bin", "Obj")]
     [InlineData(true, "BIN", "oBJ")]
-    public async Task ManagedPackageOutput_GitIgnoredBinAndObjPreserveReuse(bool ignoreCase, string bin, string obj)
+    public async Task ManagedPackageOutput_DistinguishesIgnoredOutputsFromGitVisibleProjectInputs(
+        bool ignoreCase, string bin, string obj)
     {
         var fixture = await CreateFixtureAsync();
         await GitAsync(fixture.Root, "config", "core.ignorecase", ignoreCase ? "true" : "false");
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+
+        // Distinct parents keep Bin and BIN independent even on case-insensitive filesystems.
+        var tracked = $"tracked/{bin}/Cli/Input.csproj";
+        const string untracked = "untracked/BIN/Cli/Input.csproj";
+        await ChangeAsync(fixture, tracked, "<Project />");
+        await ChangeAsync(fixture, untracked, "<Project />");
+        if (ignoreCase)
+            await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".gitignore"), "!untracked/BIN/\n");
+        // Commit just the tracked input and ignore rules. Rechecking the same staged patch
+        // during every admission would obscure the cost of the ignored-directory inventory.
+        await GitAsync(fixture.Root, "add", "-f", "--", tracked, ".gitignore");
+        await GitAsync(fixture.Root, "commit", "-qm", "track project below build directory");
+        fixture = fixture with { Head = (await GitAsync(fixture.Root, "rev-parse", "HEAD")).Trim() };
+
+        var visible = await GitAsync(fixture.Root, "ls-files", "--cached", "--others", "--exclude-standard", "--",
+            tracked, untracked);
+        Assert.Contains(tracked, visible, StringComparison.Ordinal);
+        Assert.Contains(untracked, visible, StringComparison.Ordinal);
+        var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
+        Assert.True(original.IsCaptured);
+
         var options = ManagedOptions(fixture, scope: "packages");
         var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         await CreateInitialPassAsync(workflow, options);
@@ -1247,42 +1340,27 @@ public sealed class LocalEvidenceWorkflowTests(
         var ignored = await GitAsync(fixture.Root, "check-ignore", binProject, objProject);
         Assert.Contains(binProject, ignored, StringComparison.Ordinal);
         Assert.Contains(objProject, ignored, StringComparison.Ordinal);
-
+        // Only project bytes change below. Share this inventory for the digest assertions.
+        // Each real workflow still asks Git which build directories are ignored.
+        var ignoredBuildDirectories = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var afterBuild = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(
+            fixture.Root, CancellationToken.None, ignoredBuildDirectories);
+        Assert.True(afterBuild.IsCaptured);
+        Assert.Equal(original.Digest, afterBuild.Digest);
         await AssertReusedRunAsync(workflow, options);
-    }
 
-    [Theory]
-    [InlineData(false, false, "BIN")]
-    [InlineData(true, false, "BIN")]
-    [InlineData(true, true, "BIN")]
-    [InlineData(false, true, "Bin")]
-    public async Task ManagedPackageOutput_RetainsGitVisibleUppercaseProjectInputs(bool ignoreCase, bool tracked, string directory)
-    {
-        var fixture = await CreateFixtureAsync();
-        await GitAsync(fixture.Root, "config", "core.ignorecase", ignoreCase ? "true" : "false");
-        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
-        var project = $"src/{directory}/Cli/Input.csproj";
-        await ChangeAsync(fixture, project, "<Project />");
-        if (tracked)
-            await GitAsync(fixture.Root, "add", "-f", project);
-        else if (ignoreCase)
-            await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".gitignore"), $"!src/{directory}/\n");
-
-        var visible = await GitAsync(fixture.Root, "ls-files", "--cached", "--others", "--exclude-standard", "--", project);
-        Assert.Contains(project, visible, StringComparison.Ordinal);
-        var original = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
-        Assert.True(original.IsCaptured);
-
-        var options = ManagedOptions(fixture, scope: "packages");
-        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await CreateInitialPassAsync(workflow, options);
-
-        await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
-        var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(fixture.Root, CancellationToken.None);
-        Assert.True(changed.IsCaptured);
-        Assert.NotEqual(original.Digest, changed.Digest);
-        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        await AssertReusedRunAsync(workflow, options);
+        // Leave the tracked edit until last so only that transition needs a worktree diff.
+        foreach (var project in new[] { untracked, tracked })
+        {
+            await ChangeAsync(fixture, project, "<Project><ItemGroup /></Project>");
+            var changed = await LocalEvidenceInputFingerprint.CapturePackageProjectsAsync(
+                fixture.Root, CancellationToken.None, ignoredBuildDirectories);
+            Assert.True(changed.IsCaptured);
+            Assert.NotEqual(original.Digest, changed.Digest);
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            await AssertReusedRunAsync(workflow, options);
+            original = changed;
+        }
     }
 
     [Fact]
@@ -1291,14 +1369,10 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "/local-scratch/\n");
         await ChangeAsync(fixture, "local-scratch/temporary-input.txt", "unsupported ignored input");
@@ -1309,7 +1383,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Contains("Local evidence reuse skipped: validation inputs could not be fingerprinted. Ignored directory 'local-scratch' is outside the supported input inventory.",
             result.Output, StringComparison.Ordinal);
         Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -1323,15 +1397,11 @@ public sealed class LocalEvidenceWorkflowTests(
         await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "/.gstack/\n");
         await ChangeAsync(fixture, ".gstack/notes.txt", "Regular ignored input.");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var fifoPath = TestPathUtils.PathUnder(fixture.Root, ".gstack", "local-output-pipe");
         var createFifo = await new EvidenceCommandRunner().RunAsync(
@@ -1346,19 +1416,17 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Contains("Could not read worktree input", result.Output, StringComparison.Ordinal);
         Assert.Contains(".gstack/local-output-pipe", result.Output, StringComparison.Ordinal);
         Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
 
         File.Delete(fifoPath);
         await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
-        Assert.Equal(3, producerRuns);
+        Assert.Equal(3, producer.Runs);
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(3, producerRuns);
+        Assert.Equal(3, producer.Runs);
     }
 
-    [Theory]
-    [InlineData("receipt")]
-    [InlineData("archive")]
-    public async Task ManagedOutput_UnixFifoInRetainedProofFallsBackFreshWithoutBlockingAndThenReuses(string fifoTarget)
+    [Fact]
+    public async Task ManagedOutput_UnixFifoInRetainedProofFallsBackFreshWithoutBlockingAndThenReuses()
     {
         if (OperatingSystem.IsWindows())
             return;
@@ -1366,39 +1434,41 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var receipt = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json");
         var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
-        var target = fifoTarget == "receipt" ? receipt : archive;
-        var backup = TestPathUtils.PathUnder(fixture.Root, ".git", "local-evidence-test-backup", fifoTarget);
-        Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-        File.Move(target, backup);
+        // A successful repair and reuse leaves a real, verified pair for the next replacement.
+        await ReplaceAndRepairAsync("receipt", receipt, 2);
+        await ReplaceAndRepairAsync("archive", archive, 3);
 
-        var createFifo = await new EvidenceCommandRunner().RunAsync(
-            new EvidenceCommandRequest("mkfifo", [target], fixture.Root, TimeSpan.FromSeconds(5)), CancellationToken.None);
-        Assert.Equal(0, createFifo.ExitCode);
+        async Task ReplaceAndRepairAsync(string fifoTarget, string target, int expectedRuns)
+        {
+            var backup = TestPathUtils.PathUnder(fixture.Root, ".git", "local-evidence-test-backup", fifoTarget);
+            Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+            File.Move(target, backup);
 
-        var (result, completedPromptly) = await CompleteFifoSensitiveRunAsync(
-            CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None)), target);
+            var createFifo = await new EvidenceCommandRunner().RunAsync(
+                new EvidenceCommandRequest("mkfifo", [target], fixture.Root, TimeSpan.FromSeconds(5)), CancellationToken.None);
+            Assert.Equal(0, createFifo.ExitCode);
 
-        Assert.True(completedPromptly, $"Reading the retained {fifoTarget} FIFO must complete without waiting for a writer.");
-        Assert.Equal(0, result.ExitCode);
-        Assert.Contains("Local evidence reuse skipped: the retained proof or its receipt is unusable.", result.Output, StringComparison.Ordinal);
-        Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(2, producerRuns);
-        Assert.True(new FileInfo(receipt).Length > 0);
-        Assert.NotNull(ReadArchive(Path.GetDirectoryName(archive)!, "latest.zip", "proof/evidence-manifest.json"));
+            var (result, completedPromptly) = await CompleteFifoSensitiveRunAsync(
+                CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None)), target);
 
-        await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+            Assert.True(completedPromptly, $"Reading the retained {fifoTarget} FIFO must complete without waiting for a writer.");
+            Assert.Equal(0, result.ExitCode);
+            Assert.Contains("Local evidence reuse skipped: the retained proof or its receipt is unusable.", result.Output, StringComparison.Ordinal);
+            Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
+            Assert.Equal(expectedRuns, producer.Runs);
+            Assert.True(new FileInfo(receipt).Length > 0);
+            Assert.NotNull(ReadArchive(Path.GetDirectoryName(archive)!, "latest.zip", "proof/evidence-manifest.json"));
+
+            await AssertReusedRunAsync(workflow, options);
+            Assert.Equal(expectedRuns, producer.Runs);
+        }
     }
 
     [Theory]
@@ -1420,12 +1490,8 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(0, createFifo.ExitCode);
 
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
         var (result, completedPromptly) = await CompleteFifoSensitiveRunAsync(
             CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None)), configPath);
 
@@ -1433,7 +1499,7 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("Local evidence reuse skipped: validation inputs could not be fingerprinted.", result.Output, StringComparison.Ordinal);
         Assert.Contains("Local evidence gate passed:", result.Output, StringComparison.Ordinal);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
     }
 
     [Fact]
@@ -1451,24 +1517,20 @@ public sealed class LocalEvidenceWorkflowTests(
         File.SetUnixFileMode(executablePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
         var options = ManagedOptions(fixture, scope: "coverage");
-        var producerRuns = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            producerRuns++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
 
         await CreateInitialPassAsync(workflow, options);
-        Assert.Equal(1, producerRuns);
+        Assert.Equal(1, producer.Runs);
 
         var originalBytes = await File.ReadAllBytesAsync(executablePath);
         File.SetUnixFileMode(executablePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         Assert.Equal(originalBytes, await File.ReadAllBytesAsync(executablePath));
 
         await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
         await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+        Assert.Equal(2, producer.Runs);
     }
 
     [Fact]
@@ -1495,79 +1557,90 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json")));
     }
 
-    [Theory]
-    [InlineData("source")]
-    [InlineData("comparison")]
-    [InlineData("policy")]
-    [InlineData("scope")]
-    [InlineData("environment")]
-    [InlineData("ignored-input")]
-    [InlineData("archive")]
-    [InlineData("receipt")]
-    public async Task ManagedOutput_RunsValidationWhenThePriorPassCannotBeUsed(string reason)
+    [Fact]
+    public async Task ManagedOutput_RevalidatesEachChangeToSourceIgnoredInputAndPolicy()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        if (reason == "comparison")
-        {
-            await GitAsync(fixture.Root, "branch", "comparison");
-            options = options with { Base = "comparison" };
-        }
-        var runs = 0;
-        var workflow = fixture.CreateWorkflow((runOptions, token, _) =>
-        {
-            runs++;
-            return BuildCompleteProofAsync(runOptions, token);
-        });
-        // Each mutation must turn a known hit into a miss, even when several causes share one diagnostic.
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
+
+        // Change one input at a time. A hit on the preceding pass proves that the next miss
+        // cannot be explained by an unusable receipt left behind by an earlier step.
         await VerifyInitialReuseAsync(workflow, options);
-        Assert.Equal(1, runs);
+        Assert.Equal(1, producer.Runs);
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { int Updated; }");
+        await VerifyReplacementAsync(2);
+
+        await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nlocal.props\n");
+        await ChangeAsync(fixture, "local.props", "<Project />");
+        await VerifyReplacementAsync(3);
+
+        await File.AppendAllTextAsync(options.Policy!, "\n");
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        Assert.Equal(4, producer.Runs);
+
+        async Task VerifyReplacementAsync(int expectedRuns)
+        {
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            Assert.Equal(expectedRuns, producer.Runs);
+            await AssertReusedRunAsync(workflow, options);
+            Assert.Equal(expectedRuns, producer.Runs);
+        }
+    }
+
+    [Fact]
+    public async Task ManagedOutput_RepairsACorruptArchiveAndThenAMissingReceipt()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        var options = ManagedOptions(fixture, scope: "coverage");
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
+
+        await VerifyInitialReuseAsync(workflow, options);
+        Assert.Equal(1, producer.Runs);
+        var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
+        await File.AppendAllTextAsync(archive, "unexpected archive bytes");
+        await AssertFreshRunAsync(workflow, options, "the retained proof or its receipt is unusable.");
+        await AssertReusedRunAsync(workflow, options);
+        Assert.Equal(2, producer.Runs);
+
+        File.Delete(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json"));
+        await AssertFreshRunAsync(workflow, options, "no retained pass was found.");
+        Assert.Equal(3, producer.Runs);
+    }
+
+    [Fact]
+    public async Task ManagedOutput_RevalidatesWhenComparisonEnvironmentOrScopeChanges()
+    {
+        var fixture = await CreateFixtureAsync();
+        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
+        await GitAsync(fixture.Root, "branch", "comparison");
+        var options = ManagedOptions(fixture, scope: "coverage") with { Base = "comparison" };
+        var producer = new CountingProofProducer();
+        var workflow = fixture.CreateWorkflow(producer.RunAsync);
+        await VerifyInitialReuseAsync(workflow, options);
+        Assert.Equal(1, producer.Runs);
+
+        // Move the comparison without changing HEAD, source bytes or the merge base.
+        await GitAsync(fixture.Root, "update-ref", "refs/heads/comparison", repositoryTemplate.ComparisonTip, fixture.Head);
+        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+        await AssertReusedRunAsync(workflow, options);
+        Assert.Equal(2, producer.Runs);
 
         const string environmentName = "APPSURFACE_TEST_LOCAL_EVIDENCE_INPUT";
         var previous = Environment.GetEnvironmentVariable(environmentName);
         try
         {
-            switch (reason)
-            {
-                case "source":
-                    await ChangeAsync(fixture, "src/feature.cs", "class Feature { int Updated; }");
-                    break;
-                case "comparison":
-                    await GitAsync(fixture.Root, "checkout", "--quiet", "comparison");
-                    await GitAsync(fixture.Root, "commit", "--allow-empty", "--quiet", "-m", "comparison advanced");
-                    await GitAsync(fixture.Root, "checkout", "--quiet", "--detach", fixture.Head);
-                    break;
-                case "policy":
-                    await File.AppendAllTextAsync(options.Policy!, "\n");
-                    break;
-                case "scope":
-                    options = options with { Scope = "all" };
-                    break;
-                case "environment":
-                    Environment.SetEnvironmentVariable(environmentName, previous + "-changed");
-                    break;
-                case "ignored-input":
-                    await File.AppendAllTextAsync(TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude"), "\nlocal.props\n");
-                    await ChangeAsync(fixture, "local.props", "<Project />");
-                    break;
-                case "archive":
-                    var archive = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local", "latest.zip");
-                    await File.AppendAllTextAsync(archive, "unexpected archive bytes");
-                    break;
-                case "receipt":
-                    File.Delete(TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence", "latest-pass.json"));
-                    break;
-            }
+            Environment.SetEnvironmentVariable(environmentName, previous + "-changed");
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            await AssertReusedRunAsync(workflow, options);
+            Assert.Equal(3, producer.Runs);
 
-            var skipReason = reason switch
-            {
-                "archive" => "the retained proof or its receipt is unusable.",
-                "receipt" => "no retained pass was found.",
-                _ => "validation inputs changed.",
-            };
-            await AssertFreshRunAsync(workflow, options, skipReason);
-            Assert.Equal(2, runs);
+            await AssertFreshRunAsync(workflow, options with { Scope = "all" }, "validation inputs changed.");
+            Assert.Equal(4, producer.Runs);
         }
         finally
         {
@@ -1600,19 +1673,6 @@ public sealed class LocalEvidenceWorkflowTests(
     }
 
     [Fact]
-    public async Task ManagedOutput_ForcedExecutionSkipsReuseForMatchingInputs()
-    {
-        var fixture = await CreateFixtureAsync();
-        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
-        var options = ManagedOptions(fixture, scope: "coverage");
-        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(workflow, options);
-
-        options = options with { Fresh = true };
-        await AssertFreshRunAsync(workflow, options, "--fresh true was requested.");
-    }
-
-    [Fact]
     public async Task LocalCommand_BindsFreshOverrideAndReusesWhenFalse()
     {
         var fixture = await CreateFixtureAsync();
@@ -1632,32 +1692,17 @@ public sealed class LocalEvidenceWorkflowTests(
     }
 
     [Fact]
-    public async Task ExplicitOutput_ExecutesFreshWhenTheManagedPassMatches()
-    {
-        var fixture = await CreateFixtureAsync();
-        await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
-        var explicitOptions = Options(fixture, scope: "coverage");
-        var managedOptions = ManagedOptions(fixture, scope: "coverage");
-        var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(workflow, managedOptions);
-
-        await AssertFreshRunAsync(workflow, explicitOptions);
-        Assert.Equal(EvidenceClaimKind.TargetedComplete, ReadManifest(explicitOptions.Output!).ClaimKind);
-    }
-
-    [Theory]
-    [InlineData(".gstack", "unpacked/Cli/Archived.csproj")]
-    [InlineData("vendor/node_modules", "ignored/Cli/Archived.csproj.template")]
-    [InlineData("TestResults", "extracted/UnpackedLibrary.csproj")]
-    [InlineData("TestResults", "repository-evidence/local/unpacked/Cli/Archived.csproj")]
-    public async Task ManagedOutput_IgnoredPackageProjectInvalidatesAndThenReusesPackagePass(string directory, string file)
+    public async Task ManagedOutput_IgnoredPackageProjectsIndividuallyInvalidateAndThenReusePackagePass()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         await ChangeAsync(fixture, "vendor/README.md", "Parent of the ignored dependency directory.");
         var exclude = TestPathUtils.PathUnder(fixture.Root, ".git", "info", "exclude");
-        await File.AppendAllTextAsync(exclude, $"/{directory}/\n");
-        await ChangeAsync(fixture, $"{directory}/notes.txt", "Non-project content.");
+        foreach (var directory in new[] { ".gstack", "vendor/node_modules", "TestResults" })
+        {
+            await File.AppendAllTextAsync(exclude, $"/{directory}/\n");
+            await ChangeAsync(fixture, $"{directory}/notes.txt", "Non-project content.");
+        }
 
         var options = ManagedOptions(fixture, scope: "packages");
         var producerRuns = 0;
@@ -1673,23 +1718,37 @@ public sealed class LocalEvidenceWorkflowTests(
 
         var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
         var previousSourceState = ReadArchive(retained, "latest.zip", "source-state.json");
-        var projectPath = $"{directory}/{file}";
-        await ChangeAsync(fixture, projectPath, """<Project Sdk="Microsoft.NET.Sdk" />""");
-        var ignored = (await GitAsync(fixture.Root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"))
-            .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        Assert.Contains(directory + "/", ignored);
-        Assert.DoesNotContain(projectPath, ignored);
+        Assert.NotNull(previousSourceState);
+        // Each successful edit supplies the baseline for the next addition. Keep the original
+        // Git source state constant so the package inventory alone must invalidate each pass.
+        await AddAndEditAsync(".gstack", "unpacked/Cli/Archived.csproj");
+        await AddAndEditAsync("vendor/node_modules", "ignored/Cli/Archived.csproj.template");
+        await AddAndEditAsync("TestResults", "extracted/UnpackedLibrary.csproj");
+        await AddAndEditAsync("TestResults", "repository-evidence/local/unpacked/Cli/Archived.csproj");
 
-        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(2, producerRuns);
-        Assert.Equal(previousSourceState, ReadArchive(retained, "latest.zip", "source-state.json"));
+        async Task AddAndEditAsync(string directory, string file)
+        {
+            var before = producerRuns;
+            var projectPath = $"{directory}/{file}";
+            await ChangeAsync(fixture, projectPath, """<Project Sdk="Microsoft.NET.Sdk" />""");
+            var ignored = (await GitAsync(fixture.Root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"))
+                .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            Assert.Contains(directory + "/", ignored);
+            Assert.DoesNotContain(projectPath, ignored);
 
-        await AssertReusedRunAsync(workflow, options);
-        Assert.Equal(2, producerRuns);
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            Assert.Equal(before + 1, producerRuns);
+            Assert.Equal(previousSourceState, ReadArchive(retained, "latest.zip", "source-state.json"));
+            await AssertReusedRunAsync(workflow, options);
+            Assert.Equal(before + 1, producerRuns);
 
-        await ChangeAsync(fixture, projectPath, """<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><Version>2</Version></PropertyGroup></Project>""");
-        await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
-        Assert.Equal(3, producerRuns);
+            await ChangeAsync(fixture, projectPath, """
+                <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><Version>2</Version></PropertyGroup></Project>
+                """);
+            await AssertFreshRunAsync(workflow, options, "validation inputs changed.");
+            Assert.Equal(before + 2, producerRuns);
+            Assert.Equal(previousSourceState, ReadArchive(retained, "latest.zip", "source-state.json"));
+        }
     }
 
     [Fact]
@@ -1727,7 +1786,7 @@ public sealed class LocalEvidenceWorkflowTests(
 
         const string scratchProject = "TestResults/repository-evidence/local/.scratch/Cli/Generated.csproj";
         await ChangeAsync(fixture, scratchProject, "<Project />");
-        var ignoredBuildDirectories = await RepositoryGitChanges.ReadIgnoredBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
+        var ignoredBuildDirectories = await LocalEvidenceIgnoredPaths.ReadBuildDirectoriesAsync(fixture.Root, CancellationToken.None);
         var discovered = RepositoryPackageProjectPaths.EnumerateProofProjects(fixture.Root, ignoredBuildDirectories)
             .Select(project => Path.GetRelativePath(fixture.Root, project.LogicalPath).Replace(Path.DirectorySeparatorChar, '/'))
             .ToArray();
@@ -2134,25 +2193,32 @@ public sealed class LocalEvidenceWorkflowTests(
         Assert.Empty(Directory.EnumerateFileSystemEntries(TestPathUtils.PathUnder(retained, ".scratch")));
     }
 
-    [Theory]
-    [InlineData("local-policy.json", false)]
-    [InlineData("local-policy.json", true)]
-    [InlineData("source-state.json", false)]
-    [InlineData("source-state.json", true)]
-    public async Task ManagedOutput_RejectsChangedReplayInputBeforeReplacingProof(string inputName, bool removeInput)
+    [Fact]
+    public async Task ManagedOutput_RejectsChangedReplayInputsBeforeReplacingProof()
     {
         var fixture = await CreateFixtureAsync();
         await ChangeAsync(fixture, "src/feature.cs", "class Feature { }");
         var options = ManagedOptions(fixture, scope: "coverage");
-        var replaceInput = false;
-        var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
+        var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
+        var proof = TestPathUtils.PathUnder(retained, "latest.zip");
+        await CreateInitialPassAsync(fixture.CreateWorkflow(BuildCompleteFreshProofAsync), options);
+        var prior = await File.ReadAllBytesAsync(proof);
+
+        // Fresh execution creates new scratch inputs each time. The successful archive must
+        // survive every failure byte for byte, while the failure archive must name this fault.
+        foreach (var name in new[] { "local-policy.json", "source-state.json" })
         {
-            var result = await BuildCompleteProofAsync(runOptions, token);
-            if (replaceInput)
+            await RejectAsync(name, remove: false);
+            await RejectAsync(name, remove: true);
+        }
+
+        async Task RejectAsync(string inputName, bool remove)
+        {
+            var workflow = fixture.CreateWorkflow(async (runOptions, token, _) =>
             {
-                var output = Path.GetDirectoryName(runOptions.Policy!)!;
-                var input = TestPathUtils.PathUnder(output, inputName);
-                if (removeInput)
+                var result = await BuildCompleteProofAsync(runOptions, token);
+                var input = TestPathUtils.PathUnder(Path.GetDirectoryName(runOptions.Policy!)!, inputName);
+                if (remove)
                     File.Delete(input);
                 else
                 {
@@ -2160,29 +2226,21 @@ public sealed class LocalEvidenceWorkflowTests(
                     bytes[0] = (byte)'[';
                     await File.WriteAllBytesAsync(input, bytes, token);
                 }
-            }
-            return result;
-        });
-        var retained = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
-        var proof = TestPathUtils.PathUnder(retained, "latest.zip");
-        Assert.Equal(0, await workflow.RunAsync(options, CancellationToken.None));
-        var prior = await File.ReadAllBytesAsync(proof);
+                return result;
+            });
+            var successAnnounced = false;
+            var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                CaptureConsoleOutputAsync(() => workflow.RunAsync(options with { Fresh = true }, CancellationToken.None), line =>
+                    successAnnounced |= line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true));
 
-        options = options with { Fresh = true };
-        replaceInput = true;
-        var successAnnounced = false;
-        var failure = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            CaptureConsoleOutputAsync(() => workflow.RunAsync(options, CancellationToken.None), line =>
-                successAnnounced |= line?.StartsWith("Local evidence gate passed:", StringComparison.Ordinal) == true));
-
-        Assert.False(successAnnounced, "The workflow announced success before reporting the archive failure.");
-
-        Assert.Equal(removeInput
-            ? $"Local evidence archive is missing the verified bytes for {inputName}"
-            : $"Local evidence archive digest mismatch for {inputName}", failure.Message);
-        Assert.Equal(prior, await File.ReadAllBytesAsync(proof));
-        Assert.Contains(failure.Message, ReadArchive(retained, "latest-failure.zip", "run-status.txt"));
-        Assert.Null(ReadArchive(retained, "latest-failure.zip", "proof/evidence-manifest.json"));
+            Assert.False(successAnnounced, "The workflow announced success before reporting the archive failure.");
+            Assert.Equal(remove
+                ? $"Local evidence archive is missing the verified bytes for {inputName}"
+                : $"Local evidence archive digest mismatch for {inputName}", failure.Message);
+            Assert.Equal(prior, await File.ReadAllBytesAsync(proof));
+            Assert.Contains(failure.Message, ReadArchive(retained, "latest-failure.zip", "run-status.txt"));
+            Assert.Null(ReadArchive(retained, "latest-failure.zip", "proof/evidence-manifest.json"));
+        }
     }
 
     [Fact]
@@ -2427,8 +2485,10 @@ public sealed class LocalEvidenceWorkflowTests(
         var workflow = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
         var bypassOptions = ManagedOptions(bypass, scope: "coverage");
         var bypassWorkflow = bypass.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(workflow, options);
-        await VerifyInitialReuseAsync(bypassWorkflow, bypassOptions);
+        // Exercise the bypass hit while both slots are occupied. The cancelled run below
+        // must leave the other freshly verified archive and its receipt byte-for-byte intact.
+        await CreateInitialPassAsync(workflow, options);
+        await CreateInitialPassAsync(bypassWorkflow, bypassOptions);
 
         var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
         var results = TestPathUtils.PathUnder(fixture.Root, "TestResults", "repository-evidence", "local");
@@ -2519,25 +2579,16 @@ public sealed class LocalEvidenceWorkflowTests(
 
     private const string ComparisonRef = "refs/heads/evidence-base";
 
-    private static async Task PrepareMovingComparisonAsync(Fixture fixture)
-    {
-        // Updating the comparison later leaves HEAD, the merge base and every source byte unchanged.
-        await GitAsync(fixture.Root, "commit", "--allow-empty", "-qm", "new comparison tip");
-        await GitAsync(fixture.Root, "branch", "later-comparison");
-        await GitAsync(fixture.Root, "checkout", "--detach", "--quiet", fixture.Head);
-        await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
-    }
-
     [Fact]
     public async Task ProducerQueue_FetchDuringProductionPreservesPinnedProofWithoutReusingItForTheNewTip()
     {
         var fixture = await CreateFixtureAsync();
-        await PrepareMovingComparisonAsync(fixture);
+        await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
         await ChangeAsync(fixture, "src/change.cs", "class Change { }");
         var options = ManagedOptions(fixture, scope: "coverage") with { Base = ComparisonRef };
         var workflow = fixture.CreateWorkflow(async (run, token, execution) =>
         {
-            await GitAsync(fixture.Root, "update-ref", ComparisonRef, "refs/heads/later-comparison");
+            await GitAsync(fixture.Root, "update-ref", ComparisonRef, repositoryTemplate.ComparisonTip, fixture.Head);
             await execution.VerifySourceAsync(token);
             return await BuildCompleteProofAsync(run, token);
         });
@@ -2562,12 +2613,13 @@ public sealed class LocalEvidenceWorkflowTests(
         var fixture = await CreateFixtureAsync();
         var foreignMarker = change == "marker";
         if (change == "base")
-            await PrepareMovingComparisonAsync(fixture);
+            await GitAsync(fixture.Root, "update-ref", ComparisonRef, fixture.Head);
         await ChangeAsync(fixture, "src/change.cs", "class Change { }");
         var options = ManagedOptions(fixture, scope: "coverage");
         if (change == "base") options = options with { Base = ComparisonRef };
         var initial = fixture.CreateWorkflow(BuildCompleteFreshProofAsync);
-        await VerifyInitialReuseAsync(initial, options);
+        // The waiter forces a fresh run. Its only baseline is the verified archive and receipt.
+        await CreateInitialPassAsync(initial, options);
         if (change == "explicit-plan") options = Options(fixture, scope: "coverage");
         var control = TestPathUtils.PathUnder(fixture.Root, ".git", "appsurface-local-evidence");
         var marker = TestPathUtils.PathUnder(control, "run.pending-cleanup");
@@ -2597,7 +2649,7 @@ public sealed class LocalEvidenceWorkflowTests(
             else if (options.Output is { } output)
                 await File.WriteAllTextAsync(TestPathUtils.PathUnder(output, "plan", "evidence-plan.json"), "caller edit", deadline.Token);
             else if (change == "base")
-                await GitAsync(fixture.Root, "update-ref", ComparisonRef, "refs/heads/later-comparison");
+                await GitAsync(fixture.Root, "update-ref", ComparisonRef, repositoryTemplate.ComparisonTip, fixture.Head);
             else
                 await ChangeAsync(fixture, "src/change.cs", "class Change { int Updated; }");
 
@@ -2824,7 +2876,7 @@ public sealed class LocalEvidenceWorkflowTests(
     {
         var root = TestPathUtils.PathUnder(parent ?? _root, Guid.NewGuid().ToString("N"));
         // Copy the full repository so each case keeps a private, remote-free Git state.
-        TestGitCommandRunner.CopyFixtureRepository(repositoryTemplate.Root, root);
+        repositoryTemplate.CopyTo(root);
         var nuGetConfigPath = TestPathUtils.PathUnder(root, ".git", "fixture-nuget.config");
         await File.WriteAllTextAsync(nuGetConfigPath, "<configuration />");
         return new Fixture(root, repositoryTemplate.Head, nuGetConfigPath, repositoryTemplate.ProbeSdkAsync);
@@ -2878,6 +2930,21 @@ public sealed class LocalEvidenceWorkflowTests(
     private static EvidencePlan ReadPlan(string output) => EvidenceCanonicalJson.Deserialize<EvidencePlan>(File.ReadAllBytes(Path.Join(output, "plan", "evidence-plan.json")));
     private static EvidenceManifest ReadManifest(string output) => EvidenceCanonicalJson.Deserialize<EvidenceManifest>(File.ReadAllBytes(Path.Join(output, "proof", "evidence-manifest.json")));
 
+    /// <summary>Counts fresh proof requests for a single test, including attempts that fail during proof creation.</summary>
+    private sealed class CountingProofProducer
+    {
+        /// <summary>Number of producer invocations. Reusing a retained pass must leave this unchanged.</summary>
+        internal int Runs { get; private set; }
+
+        /// <summary>Records the invocation before building the same complete proof as an uncounted run.</summary>
+        internal Task<EvidenceManifest> RunAsync(RepositoryEvidenceRequest options,
+            CancellationToken cancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext execution)
+        {
+            Runs++;
+            return BuildCompleteFreshProofAsync(options, cancellationToken, execution);
+        }
+    }
+
     private static Task<EvidenceManifest> BuildCompleteFreshProofAsync(RepositoryEvidenceRequest options,
         CancellationToken cancellationToken, RepositoryEvidenceWorkflow.LocalExecutionContext _) =>
         BuildCompleteProofAsync(options, cancellationToken);
@@ -2922,22 +2989,19 @@ public sealed class LocalEvidenceWorkflowTests(
             Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null,
             bool probeEverySdkRead = false)
         {
-            var runner = new EvidenceCommandRunner();
-            return new(workflow: workflow, probeCommand: (request, token) => request.Arguments switch
-            {
-                ["--info"] when probeEverySdkRead => runner.RunAsync(request, token),
-                ["--info"] => SharedSdkProbe(request, token),
-                _ => ProbeAsync(request, token, evaluate),
-            });
+            return new(workflow: workflow, probeCommand: (request, token) =>
+                probeEverySdkRead && request.Arguments is ["--info"]
+                    ? new EvidenceCommandRunner().RunAsync(request, token)
+                    : ProbeAsync(request, token, evaluate));
         }
 
-        /// <summary>Runs the SDK probe and simulates the fixture's solution and MSBuild evaluations.</summary>
+        /// <summary>Uses the template SDK identity when eligible and models solution and MSBuild responses.</summary>
         internal Task<EvidenceCommandResult> ProbeAsync(EvidenceCommandRequest request, CancellationToken token,
             Func<EvidenceCommandRequest, CancellationToken, Task<EvidenceCommandResult>>? evaluate = null)
         {
             return request.Arguments switch
             {
-                ["--info"] => new EvidenceCommandRunner().RunAsync(request, token),
+                ["--info"] => SharedSdkProbe(request, token),
                 ["nuget", "config", "paths"] => Task.FromResult(new EvidenceCommandResult(0, NuGetConfigPath + "\n", string.Empty, 0)),
                 ["sln", _, "list"] => Task.FromResult(Evaluate(request)),
                 ["msbuild", ..] => evaluate is null ? Task.FromResult(Evaluate(request)) : evaluate(request, token),
@@ -2965,22 +3029,29 @@ public sealed class LocalEvidenceWorkflowTests(
         private readonly SemaphoreSlim _sdkProbeLock = new(1, 1);
         private readonly string _initialEnvironment = EnvironmentDigest();
         private readonly string _initialHost = DotnetHost.Resolve(null);
+        private byte[]? _sdkPin;
 
-        /// <summary>Read-only baseline for fixture copies. Tests never run in this directory.</summary>
-        internal string Root => _root ?? throw new InvalidOperationException("Repository template was not initialized.");
+        /// <summary>Copies the seeded worktree and private Git state into a fresh, case-owned directory.</summary>
+        internal Action<string> CopyTo { get; private set; } = null!;
+
         /// <summary>Commit shared by the copies before each case changes its local inputs.</summary>
         internal string Head { get; private set; } = string.Empty;
 
-        /// <summary>Reuses a successful native SDK report for identical host and environment inputs across isolated fixtures.</summary>
-        /// <remarks>Every input capture still hashes SDK binaries and rereads source, Git and environment state.</remarks>
+        /// <summary>Child of the baseline with the same tree, copied as a Git object without moving any ref.</summary>
+        /// <remarks>Advance a comparison in a private copy with update-ref. HEAD and the merge base stay fixed.</remarks>
+        internal string ComparisonTip { get; private set; } = string.Empty;
+
+        /// <summary>Shares a successful SDK identity report across unchanged copies of the template's SDK pin.</summary>
+        /// <remarks>Only the parsed toolchain identity is consumed. The reported global.json path belongs to the
+        /// first copy. Every capture still hashes SDK binaries and rereads source, Git and environment state.
+        /// A missing or edited pin, different host or environment, or live budget requires a fresh command.</remarks>
         internal async Task<EvidenceCommandResult> ProbeSdkAsync(EvidenceCommandRequest request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             var runner = new EvidenceCommandRunner();
-            // A fixture can select its own SDK through global.json, a different host or environment.
-            // Probe every read in those cases, including when a file is added after an earlier read.
-            if (request.FileName != _initialHost || EnvironmentDigest() != _initialEnvironment ||
-                HasGlobalJson(request.WorkingDirectory) || request.CheckBudget is not null)
+            if (request.Arguments is not ["--info"] || request.CheckBudget is not null ||
+                request.FileName != _initialHost || EnvironmentDigest() != _initialEnvironment ||
+                !HasTemplatePin(request.WorkingDirectory))
                 return await runner.RunAsync(request, token);
 
             var key = System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
@@ -3011,11 +3082,11 @@ public sealed class LocalEvidenceWorkflowTests(
             }
         }
 
-        private static bool HasGlobalJson(string directory)
+        private bool HasTemplatePin(string directory)
         {
-            for (var current = new DirectoryInfo(directory); current is not null; current = current.Parent)
-                if (File.Exists(TestPathUtils.PathUnder(current.FullName, "global.json"))) return true;
-            return false;
+            var pin = new FileInfo(TestPathUtils.PathUnder(directory, "global.json"));
+            return _sdkPin is not null && pin.Exists && !pin.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                && pin.Length == _sdkPin.Length && File.ReadAllBytes(pin.FullName).AsSpan().SequenceEqual(_sdkPin);
         }
 
         private static string EnvironmentDigest()
@@ -3040,6 +3111,14 @@ public sealed class LocalEvidenceWorkflowTests(
                     File.Copy(TestPathUtils.PathUnder(checkout, ".github", "evidence.policy.json"), policy);
                 });
                 Head = repository.Head;
+                ComparisonTip = (await GitAsync(root, "commit-tree", "HEAD^{tree}", "-p", Head, "-m", "new comparison tip")).Trim();
+                CopyTo = TestGitCommandRunner.PrepareFixtureCopy(root);
+                // Relative SDK search paths could select different installations in identical copies.
+                var pin = await File.ReadAllBytesAsync(TestPathUtils.PathUnder(root, "global.json"));
+                using var configuration = JsonDocument.Parse(pin);
+                if (configuration.RootElement.GetProperty("sdk").EnumerateObject().All(
+                    option => option.Name is "version" or "rollForward" or "allowPrerelease"))
+                    _sdkPin = pin;
             }
             catch
             {

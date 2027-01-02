@@ -147,7 +147,8 @@ public sealed class RepositoryRecommendationResourceMeasurements(ITestOutputHelp
         var stopwatch = Stopwatch.StartNew();
         var docs = await lease.Aggregator.GetDocsAsync();
         var payload = await lease.Aggregator.GetSearchIndexPayloadAsync();
-        Assert.All((await lease.Aggregator.GetHarvestHealthAsync()).Harvesters, harvester => Assert.True(
+        var health = await lease.Aggregator.GetHarvestHealthAsync();
+        Assert.All(health.Harvesters, harvester => Assert.True(
             harvester.Status is DocHarvesterHealthStatus.Succeeded or DocHarvesterHealthStatus.ReturnedEmpty,
             $"{harvester.HarvesterType}: {harvester.Status}"));
         stopwatch.Stop();
@@ -160,7 +161,7 @@ public sealed class RepositoryRecommendationResourceMeasurements(ITestOutputHelp
         process.Refresh();
         var lifetimePeakWorking = process.PeakWorkingSet64;
         Assert.All(payload.Documents, document => Assert.InRange(document.RecommendedPages.Count(row => row.Source == "automatic"), 0, 3));
-        Assert.Equal(docs.Count, (await lease.Aggregator.GetHarvestHealthAsync()).TotalDocs);
+        Assert.Equal(docs.Count, health.TotalDocs);
         GC.KeepAlive(lease);
         return new
         {

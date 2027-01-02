@@ -1,6 +1,8 @@
 using System.Text.Json;
 using ForgeTrust.AppSurface.Core;
+using Microsoft.Build.Definition;
 using Microsoft.Build.Evaluation;
+using Microsoft.Build.Evaluation.Context;
 using Microsoft.Build.Execution;
 using Microsoft.Build.Framework;
 
@@ -11,8 +13,12 @@ namespace ForgeTrust.AppSurface.Evidence.Validation;
 /// <param name="Configuration">Build configuration shared by all evaluations.</param>
 /// <param name="Projects">Ordered absolute paths of the projects to evaluate, including projects outside the solution.</param>
 /// <param name="DocsOverlayPath">Absolute head overlay for Docs fixtures, or null when using the source-built feed.</param>
+/// <param name="HasResponses">Whether the inventory driver forwards an owner's automatic response files.
+/// These globals apply only to discovery. Each compiler invocation still needs its own entry point.</param>
+/// <param name="IncludeSources">Collect compile and staged items for initial ownership. A later scheduling pass
+/// needs fresh references and output paths but must retain the original source selection.</param>
 internal sealed record PathPolicyInventoryRequest(string Root, string Configuration, IReadOnlyCollection<string> Projects,
-    string? DocsOverlayPath);
+    string? DocsOverlayPath, bool HasResponses, bool IncludeSources);
 
 /// <summary>One fixture source compiled separately from the normal project inputs.</summary>
 /// <param name="Path">Absolute source path declared in this framework's SDK inventory.</param>
@@ -51,6 +57,11 @@ internal sealed record ProjectInventory(string ProjectPath, bool CanBatch, IRead
     /// <summary>Whether custom targets can introduce dependencies invisible to evaluated ProjectReference items.</summary>
     /// <remarks>Conservatively true for command-line inventories that cannot inspect the target table.</remarks>
     public bool MayWriteReferences { get; init; }
+
+    /// <summary>Whether the outer build can use NuGet's graph entry point for an ordering restore.</summary>
+    /// <remarks>Keep individual project entry points when an authored or imported target could hook Restore.
+    /// Command-line inventories cannot inspect targets and default to false.</remarks>
+    public bool CanShareOrderingRestore { get; init; }
 
     /// <summary>Absolute restore and compiler output locations that must be exclusive to one project within a batch.</summary>
     /// <remarks>Includes discovery and explicit framework values. Projects evaluated individually need no shared path checks.</remarks>
@@ -105,7 +116,7 @@ public sealed class PathPolicyInventoryTask : ITask
             try
             {
                 var settings = projectSettings.InventorySettings(project, relative, request.Configuration);
-                inventories.Add(Evaluate(collection, project, settings, includeSources: true));
+                inventories.Add(Evaluate(collection, project, settings, request.IncludeSources, request.HasResponses));
             }
             catch (Microsoft.Build.Exceptions.InvalidProjectFileException exception)
             {
@@ -140,14 +151,21 @@ public sealed class PathPolicyInventoryTask : ITask
     /// <param name="project">Absolute project path.</param>
     /// <param name="settings">The applicable build properties without an explicit framework.</param>
     /// <param name="includeSources">Only initial owner discovery requires the evaluated source paths.</param>
+    /// <param name="hasResponses">Keep response-file owners and callers out of shared captures and ordering restores.</param>
     /// <returns>Frameworks, references and eligibility for shared compiler capture.</returns>
     internal static ProjectInventory Evaluate(ProjectCollection collection, string project, PathPolicyBuildSettings settings,
-        bool includeSources)
+        bool includeSources, bool hasResponses = false)
     {
-        var initial = collection.LoadProject(project, settings.CaptureProperties(), toolsVersion: null);
+        // Share filesystem lookups and glob expansions only across this project's read-only
+        // evaluations. A restore can introduce imports, references and generated files.
+        var evaluation = EvaluationContext.Create(EvaluationContext.SharingPolicy.Shared);
+        var initial = Load(settings);
+        var pinnedFramework = initial.GlobalProperties.ContainsKey("TargetFramework");
         var (frameworks, singleTarget) = ProjectInventory.SelectFrameworks(
             initial.GetPropertyValue("TargetFramework"), initial.GetPropertyValue("TargetFrameworks"));
-        var writesReferences = HasCustomReferenceTarget(initial);
+        // Response switches belong to the entry project. Keep the conservative ordering
+        // used by direct queries, including when a later restore introduces new targets.
+        var writesReferences = hasResponses || HasCustomReferenceTarget(initial);
         var canBatch = singleTarget && !writesReferences && SupportsBatchCapture(initial);
         var intermediatePaths = new HashSet<string>(PathPolicyProjectGraph.PathComparer);
         if (canBatch)
@@ -156,7 +174,11 @@ public sealed class PathPolicyInventoryTask : ITask
         foreach (var framework in frameworks)
         {
             var inner = settings with { TargetFramework = framework };
-            var effective = collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null);
+            // An automatic response file can pin the explicit framework during discovery.
+            // Let the collection return the matching instance instead of registering it twice.
+            var effective = pinnedFramework
+                ? collection.LoadProject(project, inner.CaptureProperties(), toolsVersion: null)
+                : Load(inner);
             writesReferences = writesReferences || HasCustomReferenceTarget(effective);
             canBatch = canBatch && !writesReferences && SupportsBatchCapture(effective);
             if (canBatch)
@@ -175,8 +197,29 @@ public sealed class PathPolicyInventoryTask : ITask
         return new(project, canBatch, contexts)
         {
             MayWriteReferences = writesReferences,
+            CanShareOrderingRestore = includeSources && canBatch && HasOnlySdkTargets(initial),
             IntermediatePaths = canBatch ? intermediatePaths.ToArray() : [],
         };
+
+        Project Load(PathPolicyBuildSettings properties) => Project.FromFile(project, new ProjectOptions
+        {
+            ProjectCollection = collection,
+            GlobalProperties = properties.CaptureProperties(),
+            EvaluationContext = evaluation,
+        });
+    }
+
+    // Ordering restore omits the explicit framework. Only this outer evaluation determines
+    // whether a traversal would bypass an entry project's own Restore target or hooks.
+    private static bool HasOnlySdkTargets(Project project)
+    {
+        var sdk = project.GetPropertyValue("MSBuildToolsPath");
+        return project.Xml.Targets.Count == 0 && project.Xml.InitialTargets.Length == 0
+            && project.Imports.All(import => import.ImportedProject.Targets.Count == 0 && import.ImportedProject.InitialTargets.Length == 0
+                || PathPolicyCompilerPaths.IsContainedBy(sdk, import.ImportedProject.FullPath)
+                // The SDK resolves installed workload manifests outside MSBuildToolsPath.
+                || import.ImportingElement.Sdk == "Microsoft.NET.SDK.WorkloadManifestTargetsLocator"
+                    && PathPolicyCompilerPaths.IsContainedBy(sdk, import.ImportingElement.ContainingProject.FullPath));
     }
 
     private static readonly string[] IntermediatePathProperties =

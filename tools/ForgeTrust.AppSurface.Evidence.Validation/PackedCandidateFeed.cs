@@ -25,13 +25,23 @@ internal static class PackedCandidateFeed
     /// <param name="Selection">Selects the project set and whether the destination must already hold the neutral feed.</param>
     /// <param name="ToolArchive">Optional same-version CLI archive to copy when creating a fresh feed.</param>
     /// <param name="LogDirectory">Destination for one log per pack invocation. Defaults to a directory under the feed.</param>
-    /// <param name="NoRestore">Uses assets already restored by the calling test project.</param>
+    /// <param name="NoRestore">Uses assets already restored in this checkout.</param>
     internal sealed record Request(string Repository, string Dotnet, string Output, string Version, string SourceCommit,
         Mode Selection, string? ToolArchive = null, string? LogDirectory = null, bool NoRestore = false)
     {
-        /// <summary>Optional commit of a completed Release solution build in this checkout.</summary>
-        /// <remarks>Only the hosted solution journey supplies this. Every package output must carry the same revision.</remarks>
+        /// <summary>Optional commit of a completed Release build of the selected projects in this checkout.</summary>
+        /// <remarks>Use only after building this graph at SourceCommit. Preflight checks each DLL before any
+        /// feed writes. A supplied tool or an existing neutral feed still needs separate consumer admission.</remarks>
         internal string? BuiltReleaseCommit { get; init; }
+
+        /// <summary>Groups consecutive no-build packs that can share one sequential SDK invocation.</summary>
+        /// <param name="projects">Selected catalog entries in admission order.</param>
+        /// <returns>Ordered groups of pack steps. Run only after preflight has verified any supplied build.</returns>
+        /// <remarks>The CLI can join its libraries only with a verified Release build. A source build
+        /// or a project with automatic response files always gets its own invocation.</remarks>
+        internal IEnumerable<IReadOnlyList<(Package Project, bool NoBuild)>> PackGroups(IReadOnlyList<Package> projects) =>
+            PackageProjectBatch.Group(Repository, PackSteps(projects),
+                step => step.NoBuild ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit);
 
         /// <summary>Orders the projects for a fresh source-built reuse feed, with each build before its dependency packs.</summary>
         /// <param name="projects">The selected catalog entries. Bundled libraries keep their relative order.</param>
@@ -42,17 +52,10 @@ internal static class PackedCandidateFeed
         /// </remarks>
         internal IEnumerable<(Package Project, bool NoBuild)> PackSteps(IReadOnlyList<Package> projects)
         {
-            if (Selection != Mode.Reuse || ToolArchive is not null)
+            if (BuiltReleaseCommit is not null || Selection != Mode.Reuse || ToolArchive is not null)
             {
                 foreach (var project in projects)
-                    yield return (project, false);
-                yield break;
-            }
-
-            if (BuiltReleaseCommit is not null)
-            {
-                foreach (var project in projects)
-                    yield return (project, true);
+                    yield return (project, BuiltReleaseCommit is not null);
                 yield break;
             }
 
@@ -85,9 +88,15 @@ internal static class PackedCandidateFeed
         {
             ValidationInputs.CandidateVersion(Version);
             ValidationInputs.CandidateCommit(SourceCommit);
-            if (BuiltReleaseCommit is not null && (BuiltReleaseCommit != SourceCommit || !NoRestore
-                || Selection != Mode.Reuse || ToolArchive is not null))
-                throw new ValidationUsageException("A completed Release build requires a fresh reuse feed at the same commit without restore or a supplied archive.");
+            if (BuiltReleaseCommit is not null)
+            {
+                if (BuiltReleaseCommit != SourceCommit || !NoRestore)
+                    throw new ValidationUsageException("--built-release-commit must match --source-commit and requires --no-restore true.");
+                if (Selection == Mode.Neutral && ToolArchive is null)
+                    throw new ValidationUsageException("--built-release-commit requires --package for a neutral feed.");
+                if (Selection == Mode.Reuse && ToolArchive is not null)
+                    throw new ValidationUsageException("--built-release-commit cannot use --package for a complete reuse feed.");
+            }
             DotnetHost.Resolve(Dotnet);
             if (Selection != Mode.ExtendNeutral) ValidationInputs.FreshOutput(Output);
             else if (ToolArchive is not null)
@@ -126,9 +135,7 @@ internal static class PackedCandidateFeed
             File.Copy(suppliedArchive, PathUtils.PathUnder(feed, Tool.ArchiveName(request.Version)));
         var logs = request.LogDirectory ?? PathUtils.PathUnder(feed, "pack-logs");
         Directory.CreateDirectory(logs);
-        var steps = request.PackSteps(plan.ProjectsToPack);
-        foreach (var group in PackageProjectBatch.Group(request.Repository, steps,
-            step => step.NoBuild && step.Project != Tool ? step.Project.ProjectPath : null, PackageProjectBatch.PackLimit))
+        foreach (var group in request.PackGroups(plan.ProjectsToPack))
         {
             await PackAsync(group, request, feed, logs, cancellationToken).ConfigureAwait(false);
         }
@@ -170,7 +177,7 @@ internal static class PackedCandidateFeed
         }
     }
 
-    /// <summary>Runs a single project or a sequential group of already built libraries, then checks every archive.</summary>
+    /// <summary>Runs a single project or a sequential group of already built projects, then checks every archive.</summary>
     private static async Task PackAsync(IReadOnlyList<(Package Project, bool NoBuild)> group, Request request,
         string feed, string logs, CancellationToken cancellationToken)
     {

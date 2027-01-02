@@ -11,7 +11,7 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 /// The payloads are marker files, not executable Alpine binaries or a production repository.
 /// Repeated snapshots with the same arguments are stable for the lifetime of the fixture.
 /// </summary>
-internal sealed class AlpineFixture : IDisposable
+public sealed class AlpineFixture : IDisposable
 {
     /// <summary>The APK signature key name used by this fixture.</summary>
     internal const string KeyName = "test.rsa.pub";
@@ -25,16 +25,33 @@ internal sealed class AlpineFixture : IDisposable
 
     private readonly RSA signingKey = RSA.Create(2048);
 
-    /// <summary>The public key in SPKI PEM form. The private key remains in the fixture.</summary>
-    internal byte[] Key { get; }
+    private readonly Dictionary<string, SignedSnapshot> baselines = new(StringComparer.Ordinal);
+    private readonly byte[] publicKey;
 
-    internal AlpineFixture()
+    /// <summary>Returns a private copy of the SPKI PEM bytes so image mutations stay local to the case.</summary>
+    internal byte[] Key => [.. publicKey];
+
+    /// <summary>Creates a class-scoped ephemeral signer. Use a separate instance for wrong-signer checks.</summary>
+    public AlpineFixture()
     {
-        Key = Encoding.ASCII.GetBytes(signingKey.ExportSubjectPublicKeyInfoPem() + "\n");
+        publicKey = Encoding.ASCII.GetBytes(signingKey.ExportSubjectPublicKeyInfoPem() + "\n");
     }
 
     /// <summary>The raw records let a fixture seed an installed database with the exact signed package identities.</summary>
     internal sealed record SignedSnapshot(byte[] Index, Dictionary<string, byte[]> Packages, byte[] Records);
+
+    /// <summary>Copies the initial signed repository for one APK architecture into a private set of buffers.</summary>
+    /// <remarks>Only the default snapshot is shared within the sequential xUnit class. Build replacements
+    /// and control overrides with <see cref="Snapshot"/> so they cannot change the baseline.</remarks>
+    internal SignedSnapshot CopyBaseline(string architecture)
+    {
+        if (!baselines.TryGetValue(architecture, out var baseline))
+            baselines.Add(architecture, baseline = Snapshot(architecture));
+
+        return new([.. baseline.Index],
+            baseline.Packages.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), baseline.Packages.Comparer),
+            [.. baseline.Records]);
+    }
 
     /// <summary>
     /// Builds a signed index and packages keyed by their APK filenames. An alternate BusyBox version

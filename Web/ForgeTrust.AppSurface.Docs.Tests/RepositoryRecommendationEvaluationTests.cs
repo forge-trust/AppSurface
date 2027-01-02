@@ -1,48 +1,26 @@
 using System.Text.Json;
-using FakeItEasy;
-using ForgeTrust.AppSurface.Caching;
 using ForgeTrust.AppSurface.Docs.Models;
 using ForgeTrust.AppSurface.Docs.Services;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Logging.Abstractions;
 using Xunit.Abstractions;
 
 namespace ForgeTrust.AppSurface.Docs.Tests;
 
-[Collection(nameof(RepositoryRecommendationCorpusCollection))]
-public sealed class RepositoryRecommendationEvaluationTests(ITestOutputHelper output)
+[Collection(nameof(RepositoryRecommendationChecks))]
+public sealed class RepositoryRecommendationEvaluationTests(ITestOutputHelper output, RepositoryRecommendationFixture fixture)
 {
     [Fact]
     public async Task ApprovedFiveRoleCases_ShouldBeEvaluatedBeforeBroadIntegration()
     {
-        var root = TestPathUtils.FindRepoRoot(AppContext.BaseDirectory);
-        var options = new AppSurfaceDocsOptions();
-        var configuration = new ConfigurationBuilder().AddJsonFile(Path.Join(root,
-            "Web/ForgeTrust.AppSurface.Docs.Standalone/appsettings.json")).Build();
-        configuration.GetSection("AppSurfaceDocs").Bind(options);
-        options.Source.RepositoryRoot = root;
-        var environment = A.Fake<IWebHostEnvironment>();
-        A.CallTo(() => environment.ContentRootPath).Returns(root);
-        using var cache = new MemoryCache(new MemoryCacheOptions());
-        using var memo = new Memo(cache);
-        var aggregator = new DocAggregator(
-            [new MarkdownHarvester(NullLogger<MarkdownHarvester>.Instance, File.ReadAllTextAsync, options),
-                new CSharpDocHarvester(options, NullLogger<CSharpDocHarvester>.Instance),
-                new JavaScriptDocHarvester(options, NullLogger<JavaScriptDocHarvester>.Instance),
-                new PythonDocHarvester(options, NullLogger<PythonDocHarvester>.Instance)],
-            options, environment, memo, new AppSurfaceDocsHtmlSanitizer(), NullLogger<DocAggregator>.Instance);
+        var aggregator = fixture.Aggregator;
         var docs = await aggregator.GetDocsAsync();
         Assert.All((await aggregator.GetHarvestHealthAsync()).Harvesters, harvester => Assert.True(
             harvester.Status is DocHarvesterHealthStatus.Succeeded or DocHarvesterHealthStatus.ReturnedEmpty,
             $"{harvester.HarvesterType}: {harvester.Status}"));
         var sections = await aggregator.GetPublicSectionsAsync();
-        var routes = DocRouteIdentityCatalog.Create(docs, new DocsUrlBuilder(options));
-        using var expected = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Join(root,
-            "Web/ForgeTrust.AppSurface.Docs.Tests/TestData/Issue255Recommendations/expected-next-reads.json")));
-        Assert.Equal("maintainer-approved-before-algorithm-output", expected.RootElement.GetProperty("status").GetString());
-        var cases = expected.RootElement.GetProperty("cases").EnumerateArray().ToArray();
+        var routes = DocRouteIdentityCatalog.Create(docs, new DocsUrlBuilder(fixture.Options));
+        var expected = fixture.Expectations;
+        Assert.Equal("maintainer-approved-before-algorithm-output", expected.GetProperty("status").GetString());
+        var cases = expected.GetProperty("cases").EnumerateArray().ToArray();
         var facts = new List<DocRecommendationPageFacts>();
         foreach (var doc in docs)
         {

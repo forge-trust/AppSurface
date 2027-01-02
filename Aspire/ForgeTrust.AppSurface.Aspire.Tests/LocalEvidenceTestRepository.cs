@@ -25,7 +25,9 @@ internal record LocalEvidenceTestRepository(string Root, string Head)
         await File.WriteAllTextAsync(TestPathUtils.PathUnder(root, "ForgeTrust.AppSurface.slnx"),
             "<Solution><Project Path=\"Tests/Fixture.Tests.csproj\" /></Solution>");
         addBaselineFiles?.Invoke();
-        await GitAsync(root, "init", "-q");
+        // Skip Git's sample hooks in the template and every copy. Cases append their own excludes.
+        await GitAsync(root, "init", "-q", "--template=");
+        Directory.CreateDirectory(TestPathUtils.PathUnder(root, ".git", "info"));
         await GitAsync(root, "add", ".");
         await GitAsync(root, "commit", "-qm", "baseline");
         var head = await GitAsync(root, "rev-parse", "HEAD");
@@ -115,10 +117,12 @@ internal record LocalEvidenceTestRepository(string Root, string Head)
     /// <exception cref="InvalidOperationException">Git returned a nonzero exit code.</exception>
     internal static async Task<string> GitAsync(string workingDirectory, params string[] arguments)
     {
-        // Supply the author and disable signing and hooks per commit without writing shared configuration.
-        IReadOnlyList<string> command = arguments is ["commit", ..]
+        // Keep the committed template stable for copying. A detached maintenance process can create
+        // and remove .git/objects/maintenance.lock between inventory and the first copy.
+        IReadOnlyList<string> command = arguments is ["commit" or "commit-tree", ..]
             ? ["-c", "user.email=evidence-tests@example.invalid", "-c", "user.name=Evidence Tests",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + TestPathUtils.PathUnder(workingDirectory, "no-hooks"),
+                "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                 .. arguments]
             : arguments;
         var result = await TestGitCommandRunner.RunAsync(

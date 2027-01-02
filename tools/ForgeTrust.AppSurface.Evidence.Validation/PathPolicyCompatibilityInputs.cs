@@ -8,25 +8,24 @@ internal sealed class PathPolicyCompatibilityInputs
 {
     private readonly string _root;
     private readonly string _previousVersion;
-    private readonly string _candidateVersion;
+    private readonly string? _candidateVersion;
     private readonly IReadOnlyDictionary<string, string> _candidateVersionProperties;
+    private readonly IReadOnlyDictionary<string, string> _historicalHashes;
 
-    private PathPolicyCompatibilityInputs(string root, string previousVersion, string candidateVersion,
-        IReadOnlyDictionary<string, string> candidateVersionProperties)
+    private PathPolicyCompatibilityInputs(string root, string previousVersion, string? candidateVersion,
+        IReadOnlyDictionary<string, string> candidateVersionProperties, IReadOnlyDictionary<string, string> historicalHashes)
     {
         _root = root;
         _previousVersion = previousVersion;
         _candidateVersion = candidateVersion;
         _candidateVersionProperties = candidateVersionProperties;
+        _historicalHashes = historicalHashes;
     }
 
-    /// <summary>Identifies Config fixtures routed to the verified compatibility package inputs.</summary>
-    /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
-    /// <returns><see langword="true"/> for Config candidate and historical fixtures.</returns>
-    /// <remarks>Fixture identity comes from <see cref="PathPolicyFixtureFeed.GetPackageFamily"/>. Docs and unmapped projects are excluded.</remarks>
-    internal static bool AppliesTo(string project) => GetConfigPackageFamily(project) is not null;
-
-    private static PathPolicyFixturePackages? GetConfigPackageFamily(string project) =>
+    /// <summary>Identifies the verified Config family for a repository-relative project path.</summary>
+    /// <param name="project">Normalized compiler entry project path.</param>
+    /// <returns>The historical or candidate family, or null for Docs and unrelated projects.</returns>
+    internal static PathPolicyFixturePackages? GetConfigPackageFamily(string project) =>
         GetConfigPackageFamily(PathPolicyFixtureFeed.GetPackageFamily(project));
 
     /// <summary>Returns the selected family only when it requires verified Config package inputs.</summary>
@@ -110,7 +109,8 @@ internal sealed class PathPolicyCompatibilityInputs
         foreach (var family in new[] { "previous", "candidate" })
             PathPolicyRestoreConfig.WriteVerifiedCompatibility(
                 RestoreConfigPath(root, family), PathUtils.PathUnder(root, family), candidateVersionProperties.Keys);
-        return new PathPolicyCompatibilityInputs(root, previousVersion, candidateVersion, candidateVersionProperties);
+        return new PathPolicyCompatibilityInputs(root, previousVersion, candidateVersion, candidateVersionProperties,
+            candidateVersionProperties.Keys.ToDictionary(id => id, id => packages[("previous", id)], StringComparer.Ordinal));
 
         void VerifyFeed(string family, string version)
         {
@@ -138,17 +138,48 @@ internal sealed class PathPolicyCompatibilityInputs
         }
     }
 
+    /// <summary>Copies the pinned historical family into an independent restore workspace for the merge base.</summary>
+    /// <param name="scratch">Fresh merge-base scratch for the same comparison and configuration.</param>
+    /// <returns>Historical inputs only. A candidate consumer needs its own snapshot's package build.</returns>
+    /// <remarks>Both scans use the same committed head runner, historical source and overlay. Check the
+    /// copied bytes against the original verified hashes. Never copy a restore cache, lock or source map.</remarks>
+    internal PathPolicyCompatibilityInputs CopyHistoricalTo(string scratch)
+    {
+        var previous = new DirectoryInfo(PathUtils.PathUnder(_root, "previous"));
+        if (!previous.Exists || previous.LinkTarget is not null)
+            throw new InvalidDataException("Historical Config feed is missing or is a link.");
+        var root = PathUtils.PathUnder(scratch, "historical-" + Guid.NewGuid().ToString("N"));
+        var feed = Directory.CreateDirectory(PathUtils.PathUnder(root, "previous")).FullName;
+        foreach (var (id, hash) in _historicalHashes)
+        {
+            var name = $"{id}.{_previousVersion}.nupkg";
+            var source = PathUtils.PathUnder(previous.FullName, name);
+            var target = PathUtils.PathUnder(feed, name);
+            var package = new FileInfo(source);
+            if (!package.Exists || package.LinkTarget is not null)
+                throw new InvalidDataException($"Historical Config package '{id}' is missing or is a link.");
+            File.Copy(source, target);
+            using var copy = File.OpenRead(target);
+            if (Convert.ToHexStringLower(SHA256.HashData(copy)) != hash)
+                throw new InvalidDataException($"Historical Config package '{id}' changed after verification.");
+        }
+        PathPolicyRestoreConfig.WriteVerifiedCompatibility(RestoreConfigPath(root, "previous"), feed, _historicalHashes.Keys);
+        return new(root, _previousVersion, null, _candidateVersionProperties, _historicalHashes);
+    }
+
     /// <summary>Returns isolated restore options and exact versions for a Config fixture family.</summary>
     /// <param name="project">Normalized, repository-relative compiler entry project path.</param>
     /// <returns>Restore options for the candidate or previous verified package inputs.</returns>
     /// <exception cref="ArgumentException">The project is a Docs fixture or is not mapped to a Config fixture family.</exception>
+    /// <exception cref="InvalidOperationException">A candidate fixture requested historical-only inputs.</exception>
     internal IReadOnlyList<string> GetRestoreArguments(string project)
     {
         var family = GetConfigPackageFamily(project)
             ?? throw new ArgumentException("Unknown compatibility fixture project.", nameof(project));
         var (feed, version) = family switch
         {
-            PathPolicyFixturePackages.ConfigCandidate => ("candidate", _candidateVersion),
+            PathPolicyFixturePackages.ConfigCandidate => ("candidate", _candidateVersion
+                ?? throw new InvalidOperationException("Historical Config inputs cannot supply snapshot candidate packages.")),
             PathPolicyFixturePackages.ConfigHistorical => ("previous", _previousVersion),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };

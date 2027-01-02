@@ -13,8 +13,10 @@ namespace ForgeTrust.AppSurface.Evidence.Cli;
 internal static class CoverageReloadProbe
 {
     /// <summary>Returns null on incomplete selection or unverifiable settings. A miss still permits fresh preflight.</summary>
+    /// <remarks>Tests can supply the underlying runner for evaluation commands. The default starts a live
+    /// SDK process. Both paths use the same isolation arguments, inventory checks and supervision.</remarks>
     internal static async Task<CoverageReloadIdentity?> CaptureAsync(EvidenceProducerDeclaration producer,
-        string root, string solution, CancellationToken token)
+        string root, string solution, CancellationToken token, ICoverageRunProcessRunner? queryRunner = null)
     {
         if (producer.Inputs is not { } inputs || producer.CoverageScope is not null) return null;
         var files = (await EvidenceProducerIdentityBuilder.ReadExistingInventoryAsync(root, token).ConfigureAwait(false))
@@ -30,7 +32,7 @@ internal static class CoverageReloadProbe
         file!.Dispose();
         var directory = Path.GetDirectoryName(selected)!;
         var configuration = new CoverageEvidenceRunSettings(producer.CoverageExecution).Configuration;
-        var runner = new EvidenceCoverageProcessRunner(new CliWrapCoverageRunProcessRunner(), new Dictionary<string, string>());
+        var runner = new EvidenceCoverageProcessRunner(queryRunner ?? new CliWrapCoverageRunProcessRunner(), new Dictionary<string, string>());
         await using var supervisor = new CoverageRunWatchdogSupervisor(CoverageRunWatchdogMode.Off,
             TimeSpan.Zero, TimeSpan.FromSeconds(30), CoverageTextWriters.Create(TextWriter.Null, TextWriter.Null),
             TimeProvider.System, token);

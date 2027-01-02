@@ -188,7 +188,7 @@ internal sealed partial class CoverageRunWorkflow
             try
             {
                 evaluations = await RefreshResourceEvaluationsAsync(
-                    request, resolution.SolutionDirectory, state, plan, supervisor, token) ?? evaluations;
+                    request, resolution.SolutionDirectory, state, plan, supervisor, afterInlineBuild, token) ?? evaluations;
                 if (evaluations.Count == 0) throw new InvalidDataException("Missing target evaluation.");
                 foreach (var json in evaluations)
                 {
@@ -248,6 +248,7 @@ internal sealed partial class CoverageRunWorkflow
         CoverageRunProjectExecutionState state,
         CoverageRunTestHostPlan? plan,
         CoverageRunWatchdogSupervisor supervisor,
+        bool afterInlineBuild,
         CancellationToken token)
     {
         var project = state.Entry.Project;
@@ -255,11 +256,12 @@ internal sealed partial class CoverageRunWorkflow
         var inputs = request.ResourceInputs ?? ProjectPassiveInputs(request, solutionDirectory);
         if (inputs is null) return null;
 
-        // Enforced runs always revalidate after building, with this same projection and environment.
-        // Passive projections and inline builds can describe different outputs and need their own query.
+        // Enforced discovery uses the preflight projection directly.
+        Func<string?, string?>? lookup = request.ResourceInputs is not null
+            ? state.FindTargetEvaluation
+            : state.GetPassiveEvaluationLookup(inputs, afterInlineBuild);
         var refreshed = await CoverageRunDriverPreflight.EvaluateResourceTargetsAsync(
-            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token,
-            request.ResourceInputs is null ? null : state.FindTargetEvaluation);
+            project, request.Configuration, solutionDirectory, _dependencies.ProcessRunner, supervisor, inputs, token, lookup);
         if (plan is not null && (refreshed.Count != 1
             || CoverageRunTestHosts.TryReadPlan(refreshed[0]) is not { } actual
             || !actual.Hosts.SequenceEqual(plan.Hosts)

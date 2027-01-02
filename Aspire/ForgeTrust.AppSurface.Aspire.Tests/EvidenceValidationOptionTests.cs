@@ -135,6 +135,7 @@ public sealed class EvidenceValidationOptionTests : IDisposable
         ["pack-candidate-feed --dotnet"] = "{missing}",
         ["pack-candidate-feed --package"] = AnyNonblank,
         ["pack-candidate-feed --no-restore"] = "yes",
+        ["pack-candidate-feed --built-release-commit"] = "invalid",
         ["reuse-package-proof --feed"] = AnyNonblank,
         ["reuse-package-proof --version"] = "bad/version",
         ["reuse-package-proof --source-commit"] = "abc",

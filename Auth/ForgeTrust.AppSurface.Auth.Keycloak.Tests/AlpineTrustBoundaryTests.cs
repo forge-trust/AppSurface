@@ -8,7 +8,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void PolicyReaderRejectsNullRulesAndNoncanonicalRepositoryUris()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var json = Encoding.UTF8.GetString(fixture.Update.Write());
         var packages = json.IndexOf("\"packages\":", StringComparison.Ordinal);
         Assert.True(packages >= 0);
@@ -25,7 +25,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public void KeyNameAndSignaturePolicyRoundTripAtBoundary()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var name = "fixture-owner_2@example.rsa.pub".PadLeft(128, 'a');
         foreach (var algorithm in new[] { "RSA", "RSA256", "RSA512" })
         {
@@ -40,7 +40,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task PolicyAndAcquisitionMustAgreeWithSeed()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var update = fixture.Update;
         RuntimeUpdatePolicy[] mismatches =
         [
@@ -71,7 +71,7 @@ public sealed partial class AlpineResolutionTests
     [Fact]
     public async Task AcceptedHistoryRequiresACompleteCanonicalFloorSet()
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var candidate = await fixture.Resolve();
         using var plan = await KeycloakSecurity.CaptureAsync(candidate, fixture.Trust, fixture.Path("snapshot"));
         var accepted = fixture.AcceptedState(candidate, plan);
@@ -112,7 +112,7 @@ public sealed partial class AlpineResolutionTests
     [InlineData("overdeclared-bound", KeycloakFailureCode.DigestMismatch, "frontend-bytes")]
     public async Task ResolutionRejectsInvalidLocalBinding(string mutation, KeycloakFailureCode expected, string id = "apk-index")
     {
-        using var fixture = new Candidate();
+        using var fixture = new Candidate(repository);
         var binding = Assert.Single(fixture.Inputs.LocalInputs, input => input.MaterialId == id);
         var changed = mutation switch
         {

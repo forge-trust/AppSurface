@@ -887,6 +887,15 @@ public sealed class EvidenceReusePackageProofTests
         {
             // These archives have an admitted graph and hashes, but deliberately lack tool-install metadata.
             // An actual SDK failure must become retained failed evidence, never a complete proof.
+            var toolName = PackedCandidatePackages.Tool.ArchiveName(Version);
+            var tool = TestPathUtils.PathUnder(fixture.Root, toolName);
+            // Only the graph in tools/ belongs to the tool. A similarly named file in another
+            // directory must survive the negative proof byte-for-byte, without recompression.
+            const string unrelated = "content/ForgeTrust.AppSurface.Cli.deps.json";
+            var payload = new byte[4096];
+            using (var zip = ZipFile.Open(tool, ZipArchiveMode.Update))
+            using (var stream = zip.CreateEntry(unrelated, CompressionLevel.NoCompression).Open())
+                stream.Write(payload);
             var (admitted, _) = await EvidenceReusePackageAdmission.InspectFeedAsync(fixture.Root, Version, Commit);
             Assert.Equal(8, admitted.Count);
             using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -909,6 +918,17 @@ public sealed class EvidenceReusePackageProofTests
             Assert.Equal(hasPinnedSdk, File.Exists(TestPathUtils.PathUnder(output, "tool-install.log")));
             Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "host-app")));
             Assert.False(Directory.Exists(TestPathUtils.PathUnder(output, "cli-inputs")));
+            if (hasPinnedSdk)
+            {
+                var copy = TestPathUtils.PathUnder(output, "negative-tool-graph-version", "feed", toolName);
+                using var mutated = ZipFile.OpenRead(copy);
+                var preserved = Assert.Single(mutated.Entries, entry => entry.FullName == unrelated);
+                Assert.Equal(payload.LongLength, preserved.CompressedLength);
+                using var input = preserved.Open();
+                using var actual = new MemoryStream();
+                await input.CopyToAsync(actual, deadline.Token);
+                Assert.Equal(payload, actual.ToArray());
+            }
             foreach (var package in admitted.Values)
                 Assert.Equal(package.Sha256, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(package.Archive))));
         }

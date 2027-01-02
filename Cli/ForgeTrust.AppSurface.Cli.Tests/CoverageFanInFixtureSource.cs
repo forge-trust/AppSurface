@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using CliWrap;
 using ForgeTrust.AppSurface.Coverage;
 using ForgeTrust.AppSurface.Evidence.Aspire;
 using ForgeTrust.AppSurface.Testing;
@@ -22,6 +25,59 @@ internal static class CoverageFanInFixtureSource
         var fields = revision.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, fields.Length);
         return new(fields[0], fields[1], await SdkVersion.Value, "Release");
+    }
+
+    /// <summary>Computes the expected patch hash with an independent Git invocation.</summary>
+    /// <param name="repository">Fixture checkout with a pinned, linear history.</param>
+    /// <param name="baseCommit">Full ID of the known merge base, which must be an ancestor of head or head itself.</param>
+    /// <param name="head">Full commit ID supplying the patch endpoint and committed attributes.</param>
+    /// <returns>The lowercase SHA-256 of the unmodified Git patch bytes.</returns>
+    /// <remarks>Only for fixture expectations. Acceptance and verification resolve their own merge
+    /// base, validate metadata and read both raw and patch views with the production limits.</remarks>
+    internal static async Task<string> ReadPatchHashAsync(string repository, string baseCommit, string head)
+    {
+        var nullDevice = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
+        var args = new List<string>
+        {
+            "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
+            "-c", "core.attributesFile=" + nullDevice, "-c", "diff.renames=true", "-c", "diff.renameLimit=1000",
+            "-c", "diff.orderFile=" + nullDevice, "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false",
+            "-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--no-relative", "--no-renames", "--find-renames=50%", "--no-rename-empty", "-l1000",
+            "--diff-algorithm=myers", "--no-indent-heuristic", "--ignore-submodules=none", "--submodule=short",
+            "--patch", "--unified=0", "--inter-hunk-context=0", "--full-index", "--src-prefix=a/",
+            "--dst-prefix=b/", "--output-indicator-new=+", "--output-indicator-old=-",
+            "--output-indicator-context= ", baseCommit, head, "--"
+        };
+        // The expected patch is an independent Git invocation against the committed attributes.
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var environment = Environment.GetEnvironmentVariables().Keys.Cast<string>()
+            .Where(name => name.StartsWith("GIT_", comparison))
+            .ToDictionary(name => name, _ => (string?)null, StringComparer.Ordinal);
+
+        environment["GIT_CONFIG_NOSYSTEM"] = "1";
+        environment["GIT_CONFIG_GLOBAL"] = nullDevice;
+        environment["GIT_CONFIG_SYSTEM"] = nullDevice;
+        environment["GIT_ATTR_NOSYSTEM"] = "1";
+        environment["GIT_ATTR_SOURCE"] = head;
+        environment["GIT_TERMINAL_PROMPT"] = "0";
+        environment["GIT_OPTIONAL_LOCKS"] = "0";
+        environment["GIT_NO_LAZY_FETCH"] = "1";
+        environment["LC_ALL"] = "C";
+        environment["LANG"] = "C";
+        using var output = new MemoryStream();
+        using var error = new MemoryStream();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var result = await CliWrap.Cli.Wrap("git")
+            .WithWorkingDirectory(repository)
+            .WithArguments(args)
+            .WithEnvironmentVariables(environment)
+            .WithStandardOutputPipe(PipeTarget.ToStream(output))
+            .WithStandardErrorPipe(PipeTarget.ToStream(error))
+            .WithValidation(CommandResultValidation.None)
+            .ExecuteAsync(timeout.Token);
+        Assert.True(result.ExitCode == 0, Encoding.UTF8.GetString(error.ToArray()));
+        return Convert.ToHexStringLower(SHA256.HashData(output.ToArray()));
     }
 
     private static async Task<string> ReadSdkVersionAsync()

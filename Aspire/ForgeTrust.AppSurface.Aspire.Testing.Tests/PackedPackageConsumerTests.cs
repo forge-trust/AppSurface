@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml.Linq;
+using ForgeTrust.AppSurface.PackageIndex;
 using ForgeTrust.AppSurface.Testing;
 using Xunit.Abstractions;
 
@@ -492,47 +493,23 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
                 "Evidence/ForgeTrust.AppSurface.Evidence.Readiness/ForgeTrust.AppSurface.Evidence.Readiness.csproj",
                 producerProject
             };
-            foreach (var project in projects)
+            foreach (var pack in PackageProjectBatch.PrepareNoBuildPacks(repositoryRoot, workDirectory, projects))
             {
-                var packArguments = new List<string>
-                {
-                    "pack",
-                    project,
-                    "--configuration",
-                    configuration,
-                    "--no-build",
-                    "--no-restore",
-                    "--artifacts-path",
-                    producerArtifactsDirectory,
-                    "--output",
-                    feedDirectory,
-                    "--nologo"
-                };
-                packArguments.AddRange(packageProperties);
                 await RunDotNetAsync(
                     repositoryRoot,
-                    packArguments,
-                    $"no-build pack {Path.GetFileNameWithoutExtension(project)} ({packageVersion})",
+                    [.. pack, "--configuration", configuration, "--artifacts-path", producerArtifactsDirectory,
+                        "--output", feedDirectory, "--nologo", .. packageProperties],
+                    $"no-build pack candidate packages ({packageVersion})",
                     producerEnvironment,
                     RemainingBudget(budget, "producer package pack"));
             }
 
-            var packagePaths = Directory.GetFiles(feedDirectory, "*.nupkg");
-            var packages = packagePaths.ToDictionary(
-                GetNuspecPackageId,
+            var packages = Directory.EnumerateFiles(feedDirectory, "*.nupkg").ToDictionary(
+                path => VerifyPackageManifest(path, packageVersion, sourceCommit),
                 StringComparer.OrdinalIgnoreCase);
             Assert.Equal(
                 PackedPackageIds.OrderBy(packageId => packageId, StringComparer.OrdinalIgnoreCase),
                 packages.Keys.OrderBy(packageId => packageId, StringComparer.OrdinalIgnoreCase));
-            foreach (var packagePath in packagePaths)
-            {
-                AssertPackageProvenance(packagePath, packageVersion, sourceCommit);
-            }
-
-            AssertMinimumAspireDependencies(
-                packages[AppSurfaceTestingPackageId],
-                packageVersion,
-                sourceCommit);
 
             return new PackageRun(
                 repositoryRoot,
@@ -691,42 +668,32 @@ public sealed class PackedPackageConsumerTests : IClassFixture<PackedPackageCons
     private static string NormalizeDirectory(string path) =>
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-    private static string GetNuspecPackageId(string packagePath)
+    // Check identity, provenance and dependency floors against the same manifest before any consumer runs.
+    private static string VerifyPackageManifest(string packagePath, string expectedVersion, string expectedCommit)
     {
         using var archive = ZipFile.OpenRead(packagePath);
         var nuspecEntry = Assert.Single(
             archive.Entries,
             entry => entry.FullName.EndsWith(".nuspec", StringComparison.Ordinal));
         using var stream = nuspecEntry.Open();
-        var metadata = XDocument.Load(stream).Descendants().Single(element => element.Name.LocalName == "metadata");
-        return metadata.Elements().Single(element => element.Name.LocalName == "id").Value;
-    }
-
-    private static void AssertPackageProvenance(string packagePath, string expectedVersion, string expectedCommit)
-    {
-        using var archive = ZipFile.OpenRead(packagePath);
-        var nuspecEntry = Assert.Single(
-            archive.Entries,
-            entry => entry.FullName.EndsWith(".nuspec", StringComparison.Ordinal));
-        using var stream = nuspecEntry.Open();
-        var metadata = XDocument.Load(stream).Descendants().Single(element => element.Name.LocalName == "metadata");
+        var document = XDocument.Load(stream);
+        var metadata = document.Descendants().Single(element => element.Name.LocalName == "metadata");
+        var packageId = metadata.Elements().Single(element => element.Name.LocalName == "id").Value;
         Assert.Equal(expectedVersion, metadata.Elements().Single(element => element.Name.LocalName == "version").Value);
         var repository = metadata.Elements().Single(element => element.Name.LocalName == "repository");
         Assert.Equal("git", repository.Attribute("type")?.Value);
         Assert.Equal("https://github.com/forge-trust/AppSurface", repository.Attribute("url")?.Value);
         Assert.Equal(expectedCommit, repository.Attribute("commit")?.Value);
+        if (packageId.Equals(AppSurfaceTestingPackageId, StringComparison.OrdinalIgnoreCase))
+        {
+            AssertMinimumAspireDependencies(document, expectedVersion);
+        }
+
+        return packageId;
     }
 
-    private static void AssertMinimumAspireDependencies(
-        string packagePath,
-        string expectedPackageVersion,
-        string expectedCommit)
+    private static void AssertMinimumAspireDependencies(XDocument document, string expectedPackageVersion)
     {
-        AssertPackageProvenance(packagePath, expectedPackageVersion, expectedCommit);
-        using var archive = ZipFile.OpenRead(packagePath);
-        var nuspecEntry = Assert.Single(archive.Entries, entry => entry.FullName.EndsWith(".nuspec", StringComparison.Ordinal));
-        using var stream = nuspecEntry.Open();
-        var document = XDocument.Load(stream);
         var dependencies = document.Descendants()
             .Where(element => element.Name.LocalName == "dependency")
             .ToDictionary(

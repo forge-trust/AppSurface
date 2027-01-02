@@ -1,8 +1,6 @@
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using CliWrap;
 using ForgeTrust.AppSurface.Coverage;
+using ForgeTrust.AppSurface.Evidence.Coverage;
 using ForgeTrust.AppSurface.Testing;
 
 namespace ForgeTrust.AppSurface.Cli.Tests;
@@ -64,7 +62,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             var parent = await CopyToAsync(repository);
             WriteReplacement(repository, changeSource);
             var source = await CommitTrackedChangesAsync(repository);
-            var hash = await Fixture.ReadPatchHashAsync(repository, parent.Commit, source.Commit);
+            var hash = await CoverageFanInFixtureSource.ReadPatchHashAsync(repository, parent.Commit, source.Commit);
             return new(repository, parent.Commit, source, hash);
         }
 
@@ -108,7 +106,11 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     /// <param name="BaseCommit">The parent commit that defines the expected replacement diff.</param>
     /// <param name="Source">The immutable source identity for the prepared head commit.</param>
     /// <param name="PatchHash">The expected patch hash computed independently from the coverage API.</param>
-    internal sealed record PreparedPatch(string Repository, string BaseCommit, CoverageSourceIdentity Source, string PatchHash);
+    internal sealed record PreparedPatch(string Repository, string BaseCommit, CoverageSourceIdentity Source, string PatchHash)
+    {
+        /// <summary>Setup-only identity queries shared by cases reading this exact replacement.</summary>
+        internal CoverageFanInFixtureQueries RejectionQueries { get; } = new();
+    }
 
     [Fact]
     public async Task Visual_baseline_and_measured_source_patch_are_accepted_and_verified()
@@ -171,8 +173,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     {
         using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: true);
         fixture.UseVisualBaselinePolicy(minPatchLine: 95, minPatchBranch: 85);
-        await fixture.CaptureAsync(Report(sourceLine: 2, hits: 0, aggregateLineCovered: 0, aggregateBranchCovered: 0));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 2, hits: 0, aggregateLineCovered: 0, aggregateBranchCovered: 0));
         var patchHash = await fixture.ReadPatchHashAsync();
 
         var rejected = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
@@ -194,8 +195,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
     {
         using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseStrictV3Policy();
-        await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 1, hits: 1));
         var patchHash = await fixture.ReadPatchHashAsync();
 
         var rejected = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
@@ -228,12 +228,14 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         }
         await fixture.CommitStructuralChangeAsync();
         fixture.UseVisualBaselinePolicy();
-        await fixture.CaptureAsync(Report(sourceLine: 1, hits: 1));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 1, hits: 1));
 
         var result = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
         { ExpectedPatchSha256 = await fixture.ReadPatchHashAsync() });
 
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.False(result.Accepted);
+        Assert.False(result.Verified);
         Assert.Equal("unsupported-diff", Assert.Single(result.Diagnostics).Cause);
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
     }
@@ -247,12 +249,14 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         fixture.Temp.WriteFile("repo/.gitattributes", $"*.cs {attribute}\n");
         await fixture.CommitReplacementAsync(changeSource: true);
         fixture.UseVisualBaselinePolicy();
-        await fixture.CaptureAsync(Report(sourceLine: 2, hits: 1));
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(Report(sourceLine: 2, hits: 1));
 
         var result = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
         { ExpectedPatchSha256 = await fixture.ReadPatchHashAsync() });
 
+        Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
+        Assert.False(result.Accepted);
+        Assert.False(result.Verified);
         Assert.Equal("unsupported-diff", Assert.Single(result.Diagnostics).Cause);
         Assert.False(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
     }
@@ -263,8 +267,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         using var fixture = await Fixture.CreatePreparedAsync(template, changeSource: false);
         fixture.UseVisualBaselinePolicy();
         var report = Report(sourceLine: 1, hits: 1).Replace("src/Example.cs", ScreenshotPath, StringComparison.Ordinal);
-        await fixture.CaptureAsync(report);
-        await fixture.ComposeAsync();
+        await fixture.PrepareRejectionAsync(report);
 
         var rejected = await CoverageFanIn.AcceptAsync(fixture.AcceptRequest() with
         { ExpectedPatchSha256 = await fixture.ReadPatchHashAsync() });
@@ -330,7 +333,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
         internal string TimingsPath => TestPathUtils.PathUnder(Temp.Path, "producer", "timings.json");
         internal string BaseCommit { get; private set; } = null!;
         internal CoverageFanInPolicy Policy { get; private set; } = null!;
-        private string? _preparedHash;
+        private PreparedPatch? _prepared;
 
         /// <summary>Uses an immutable replacement history with a case-private artifact store.</summary>
         internal static async Task<Fixture> CreatePreparedAsync(SharedGitRepository template, bool changeSource)
@@ -339,7 +342,7 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             return await PrepareAsync(new Fixture(patch.Repository), fixture =>
             {
                 fixture.Initialize(patch.Source, patch.BaseCommit);
-                fixture._preparedHash = patch.PatchHash;
+                fixture._prepared = patch;
                 return Task.CompletedTask;
             });
         }
@@ -380,14 +383,14 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
 
         internal async Task CommitReplacementAsync(bool changeSource)
         {
-            Assert.Null(_preparedHash);
+            Assert.Null(_prepared);
             WriteReplacement(Repository, changeSource);
             Policy = Policy with { Source = await CommitTrackedChangesAsync(Repository) };
         }
 
         internal async Task CommitStructuralChangeAsync()
         {
-            Assert.Null(_preparedHash);
+            Assert.Null(_prepared);
             // Only structural cases can introduce paths that commit --all would miss.
             await EvidenceGitTestRunner.RunAsync(Repository, "add", "-A");
             Policy = Policy with { Source = await CommitTrackedChangesAsync(Repository) };
@@ -407,59 +410,24 @@ public sealed class CoverageFanInVisualBaselineGitFixtureTests(
             Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
         }
 
+        /// <summary>Produces real capture and composition inputs for a public acceptance rejection.</summary>
+        /// <remarks>Only the identity probes during setup can share answers. The checkout is fixed,
+        /// all artifacts live outside it and acceptance starts with a fresh, live runner.</remarks>
+        internal async Task PrepareRejectionAsync(string report)
+        {
+            await File.WriteAllTextAsync(ReportPath, report);
+            var expected = CoveragePolicyEncoding.CreateExpected(Policy);
+            var queries = _prepared?.RejectionQueries ?? new CoverageFanInFixtureQueries();
+            await queries.PrepareRejectionAsync(new(expected, Repository, Captured,
+                CoveragePath: ReportPath, TimingsPath: TimingsPath), Composed);
+        }
+
         internal CoverageAcceptRequest AcceptRequest() => new(Policy, Repository, Captured, [], Composed, Accepted);
 
         internal CoverageVerifyRequest VerifyRequest() => new(Policy, Repository, Captured, [], Composed, Accepted);
 
-        internal Task<string> ReadPatchHashAsync() => _preparedHash is { } hash
-            ? Task.FromResult(hash)
-            : ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
-
-        /// <summary>Computes the expected patch hash with an independent Git invocation.</summary>
-        internal static async Task<string> ReadPatchHashAsync(string repository, string baseCommit, string head)
-        {
-            var nullDevice = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
-            var args = new List<string>
-            {
-                "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
-                "-c", "core.attributesFile=" + nullDevice, "-c", "diff.renames=true", "-c", "diff.renameLimit=1000",
-                "-c", "diff.orderFile=" + nullDevice, "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false",
-                "-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                "--no-relative", "--no-renames", "--find-renames=50%", "--no-rename-empty", "-l1000",
-                "--diff-algorithm=myers", "--no-indent-heuristic", "--ignore-submodules=none", "--submodule=short",
-                "--patch", "--unified=0", "--inter-hunk-context=0", "--full-index", "--src-prefix=a/",
-                "--dst-prefix=b/", "--output-indicator-new=+", "--output-indicator-old=-",
-                "--output-indicator-context= ", baseCommit, head, "--"
-            };
-            // The expected patch is an independent Git invocation against the committed attributes.
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var environment = Environment.GetEnvironmentVariables().Keys.Cast<string>()
-                .Where(name => name.StartsWith("GIT_", comparison))
-                .ToDictionary(name => name, _ => (string?)null, StringComparer.Ordinal);
-
-            environment["GIT_CONFIG_NOSYSTEM"] = "1";
-            environment["GIT_CONFIG_GLOBAL"] = nullDevice;
-            environment["GIT_CONFIG_SYSTEM"] = nullDevice;
-            environment["GIT_ATTR_NOSYSTEM"] = "1";
-            environment["GIT_ATTR_SOURCE"] = head;
-            environment["GIT_TERMINAL_PROMPT"] = "0";
-            environment["GIT_OPTIONAL_LOCKS"] = "0";
-            environment["GIT_NO_LAZY_FETCH"] = "1";
-            environment["LC_ALL"] = "C";
-            environment["LANG"] = "C";
-            using var output = new MemoryStream();
-            using var error = new MemoryStream();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var result = await CliWrap.Cli.Wrap("git")
-                .WithWorkingDirectory(repository)
-                .WithArguments(args)
-                .WithEnvironmentVariables(environment)
-                .WithStandardOutputPipe(PipeTarget.ToStream(output))
-                .WithStandardErrorPipe(PipeTarget.ToStream(error))
-                .WithValidation(CommandResultValidation.None)
-                .ExecuteAsync(timeout.Token);
-            Assert.True(result.ExitCode == 0, Encoding.UTF8.GetString(error.ToArray()));
-            return Convert.ToHexStringLower(SHA256.HashData(output.ToArray()));
-        }
+        internal Task<string> ReadPatchHashAsync() => _prepared is { } patch
+            ? Task.FromResult(patch.PatchHash)
+            : CoverageFanInFixtureSource.ReadPatchHashAsync(Repository, Policy.Gate.DiffBase!, Policy.Source.Commit);
     }
 }

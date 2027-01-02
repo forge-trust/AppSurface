@@ -159,7 +159,7 @@ jobs:
           NATIVE_PACKAGE_FEED: ${{ steps.native-evidence-paths.outputs.neutral-feed }}
         run: |
           $validation = $env:VALIDATOR_DLL
-          dotnet $validation pack-candidate-feed --mode neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --package $env:PACKAGE_PATH
+          dotnet $validation pack-candidate-feed --mode neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --package $env:PACKAGE_PATH --no-restore true --built-release-commit $env:SOURCE_COMMIT
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "version=$env:PACKAGE_VERSION" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
       - name: Prove installed neutral coverage package and published application
@@ -185,7 +185,7 @@ jobs:
           $proof = Join-Path $root 'proof'
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "proof-path=$proof"
           $validation = $env:VALIDATOR_DLL
-          dotnet $validation pack-candidate-feed --mode extend-neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source
+          dotnet $validation pack-candidate-feed --mode extend-neutral --repository $env:GITHUB_WORKSPACE --output $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --no-restore true --built-release-commit $env:SOURCE_COMMIT
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet $validation reuse-package-proof --feed $env:NATIVE_PACKAGE_FEED --version $env:NATIVE_PACKAGE_VERSION --source-commit $env:SOURCE_COMMIT --dotnet (Get-Command dotnet).Source --output $proof
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

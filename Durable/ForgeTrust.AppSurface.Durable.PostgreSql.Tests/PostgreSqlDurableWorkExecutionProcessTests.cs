@@ -54,16 +54,10 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
         Assert.False(report.ExactPermitReplayAdmitted);
         Assert.Equal(checkpoint == ExecutionCheckpoint.BeforePermit, report.ProviderKey is null);
 
-        Assert.Equal(providerWasInvoked ? 1L : 0L, await CountAsync(
-            lab.Database.DataSource,
-            "SELECT count(*) FROM public.issue765_provider_invocation;"));
-        Assert.Equal(providerWasInvoked ? 1L : 0L, await CountAsync(
-            lab.Database.DataSource,
-            "SELECT count(*) FROM public.issue765_provider_effect WHERE applied;"));
-        Assert.Equal(wasAdmitted ? 1L : 0L, await CountAdmissionMarkersAsync(
-            lab.Database.DataSource,
-            lab.ScopeId,
-            acceptance.WorkId));
+        var beforeRestart = await ReadCheckpointAsync(lab, acceptance.WorkId);
+        Assert.Equal(providerWasInvoked ? 1 : 0, beforeRestart.ProviderKeys.Length);
+        Assert.Equal(providerWasInvoked ? 1L : 0L, beforeRestart.AppliedEffects);
+        Assert.Equal(wasAdmitted ? 1L : 0L, beforeRestart.AdmissionMarkers);
 
         var retrySafe = safety is DurableProviderSafety.Idempotent or DurableProviderSafety.ProviderKeyed;
         var canRecover = !afterCutoff && (!wasAdmitted || retrySafe);
@@ -78,17 +72,13 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
         if (!canRecover)
         {
             Assert.Null(recovered);
-            var stored = await ReadExecutionStateAsync(lab.Database.DataSource, lab.ScopeId, acceptance.WorkId);
+            var stored = await ReadCheckpointAsync(lab, acceptance.WorkId);
             Assert.Equal(
                 wasAdmitted ? DurableProblemCodes.AmbiguousExternalOutcome : DurableProblemCodes.ExecutionDeadlineReached,
                 stored.TerminalCode);
-            Assert.Equal(wasAdmitted, stored.State == DurableWorkState.Suspended);
-            Assert.Equal(providerWasInvoked ? 1L : 0L, await CountAsync(
-                lab.Database.DataSource,
-                "SELECT count(*) FROM public.issue765_provider_invocation;"));
-            Assert.Equal(providerWasInvoked ? 1L : 0L, await CountAsync(
-                lab.Database.DataSource,
-                "SELECT count(*) FROM public.issue765_provider_effect WHERE applied;"));
+            Assert.Equal(wasAdmitted, ParseWorkState(stored.State) == DurableWorkState.Suspended);
+            Assert.Equal(beforeRestart.ProviderKeys.Length, stored.ProviderKeys.Length);
+            Assert.Equal(beforeRestart.AppliedEffects, stored.AppliedEffects);
             return;
         }
 
@@ -116,14 +106,9 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
                 result));
         Assert.Equal(DurableWorkState.Succeeded, completion.State);
 
-        var expectedInvocationCount = providerWasInvoked ? 2L : 1L;
-        Assert.Equal(expectedInvocationCount, await CountAsync(
-            lab.Database.DataSource,
-            "SELECT count(*) FROM public.issue765_provider_invocation;"));
-        Assert.Equal(1L, await CountAsync(
-            lab.Database.DataSource,
-            "SELECT count(*) FROM public.issue765_provider_effect WHERE applied;"));
-        var invocationFacts = await ReadProviderInvocationsAsync(lab.Database.DataSource);
+        var invocationFacts = await ReadCheckpointAsync(lab, acceptance.WorkId);
+        Assert.Equal(providerWasInvoked ? 2 : 1, invocationFacts.ProviderKeys.Length);
+        Assert.Equal(1L, invocationFacts.AppliedEffects);
         Assert.Equal(1, invocationFacts.ProviderKeyCount);
         Assert.All(invocationFacts.ProviderKeys, key => Assert.Equal(invocationFacts.ProviderKeys[0], key));
         Assert.All(invocationFacts.ActivityIds, activityId => Assert.Equal(report.ActivityId, activityId));
@@ -135,8 +120,7 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
         }
 
         // Each admitted permit retains its own marker; replaying its exact prior permit never adds one.
-        Assert.Equal(wasAdmitted ? 2L : 1L,
-            await CountAdmissionMarkersAsync(lab.Database.DataSource, lab.ScopeId, acceptance.WorkId));
+        Assert.Equal(wasAdmitted ? 2L : 1L, invocationFacts.AdmissionMarkers);
     }
 
     private static async ValueTask<ExecutionCheckpointReport> RunUntilCheckpointAndTerminateAsync(
@@ -216,66 +200,48 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
         await process.WaitForExitAsync(cancellationToken);
     }
 
-    private static async ValueTask<long> CountAsync(NpgsqlDataSource dataSource, string sql)
+    // Read once on each side of recovery. Keep scope transaction-local and observe the
+    // work, its admission markers and the independent provider ledger in one SQL snapshot.
+    private static async ValueTask<CheckpointFacts> ReadCheckpointAsync(Lab lab, DurableWorkId workId)
     {
-        await using var command = dataSource.CreateCommand(sql);
-        return (long)(await command.ExecuteScalarAsync())!;
-    }
-
-    private static async ValueTask<long> CountAdmissionMarkersAsync(
-        NpgsqlDataSource dataSource,
-        DurableScopeId scopeId,
-        DurableWorkId workId)
-    {
-        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var connection = await lab.Database.DataSource.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using (var configureScope = new NpgsqlCommand(
-            "SELECT set_config('appsurface_durable.scope_id', @scope_id, true);",
-            connection,
-            transaction))
-        {
-            configureScope.Parameters.AddWithValue("scope_id", scopeId.Value);
-            await configureScope.ExecuteNonQueryAsync();
-        }
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        var scope = new NpgsqlBatchCommand("SELECT set_config('appsurface_durable.scope_id', @scope_id, true)");
+        scope.Parameters.AddWithValue("scope_id", lab.ScopeId.Value);
+        batch.BatchCommands.Add(scope);
+        var facts = new NpgsqlBatchCommand("""
+            SELECT w.state, w.terminal_code,
+                   (SELECT count(*) FROM appsurface_durable.effect_permit
+                    WHERE scope_id = w.scope_id AND work_id = w.work_id AND invocation_admitted_at IS NOT NULL),
+                   (SELECT count(*) FROM public.issue765_provider_effect WHERE applied),
+                   ledger.*
+            FROM appsurface_durable.work AS w
+            CROSS JOIN (
+                SELECT count(DISTINCT provider_key),
+                       COALESCE(array_agg(provider_key ORDER BY invocation_id), ARRAY[]::text[]),
+                       COALESCE(array_agg(activity_id ORDER BY invocation_id), ARRAY[]::text[]),
+                       COALESCE(array_agg(attempt_number ORDER BY invocation_id), ARRAY[]::integer[])
+                FROM public.issue765_provider_invocation
+            ) AS ledger
+            WHERE w.scope_id = @scope_id AND w.work_id = @work_id
+            """);
+        facts.Parameters.AddWithValue("scope_id", lab.ScopeId.Value);
+        facts.Parameters.AddWithValue("work_id", workId.Value);
+        batch.BatchCommands.Add(facts);
 
-        await using var command = new NpgsqlCommand("""
-            SELECT count(*)
-            FROM appsurface_durable.effect_permit
-            WHERE scope_id = @scope_id AND work_id = @work_id AND invocation_admitted_at IS NOT NULL;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("scope_id", scopeId.Value);
-        command.Parameters.AddWithValue("work_id", workId.Value);
-        return (long)(await command.ExecuteScalarAsync())!;
-    }
-
-    private static async ValueTask<(DurableWorkState State, string? TerminalCode)> ReadExecutionStateAsync(
-        NpgsqlDataSource dataSource,
-        DurableScopeId scopeId,
-        DurableWorkId workId)
-    {
-        await using var connection = await dataSource.OpenConnectionAsync();
-        await using var transaction = await connection.BeginTransactionAsync();
-        await using (var configureScope = new NpgsqlCommand(
-            "SELECT set_config('appsurface_durable.scope_id', @scope_id, true);",
-            connection,
-            transaction))
-        {
-            configureScope.Parameters.AddWithValue("scope_id", scopeId.Value);
-            await configureScope.ExecuteNonQueryAsync();
-        }
-
-        await using var command = new NpgsqlCommand("""
-            SELECT state, terminal_code
-            FROM appsurface_durable.work
-            WHERE scope_id = @scope_id AND work_id = @work_id;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("scope_id", scopeId.Value);
-        command.Parameters.AddWithValue("work_id", workId.Value);
-        await using var reader = await command.ExecuteReaderAsync();
+        await using var reader = await batch.ExecuteReaderAsync();
+        Assert.True(await reader.NextResultAsync());
         Assert.True(await reader.ReadAsync());
-        var state = ParseWorkState(reader.GetString(0));
-        var terminalCode = reader.IsDBNull(1) ? null : reader.GetString(1);
-        return (state, terminalCode);
+        return new CheckpointFacts(
+            reader.GetString(0),
+            reader.IsDBNull(1) ? null : reader.GetString(1),
+            reader.GetInt64(2),
+            reader.GetInt64(3),
+            reader.GetInt64(4),
+            reader.GetFieldValue<string[]>(5),
+            reader.GetFieldValue<string[]>(6),
+            reader.GetFieldValue<int[]>(7));
     }
 
     private static DurableWorkState ParseWorkState(string persistedState) => persistedState switch
@@ -286,26 +252,11 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
         _ => throw new InvalidOperationException("The recovered Work is not in a terminal or suspended state."),
     };
 
-    private static async ValueTask<ProviderInvocationFacts> ReadProviderInvocationsAsync(NpgsqlDataSource dataSource)
-    {
-        await using var command = dataSource.CreateCommand("""
-            SELECT
-                count(DISTINCT provider_key),
-                COALESCE(array_agg(provider_key ORDER BY invocation_id), ARRAY[]::text[]),
-                COALESCE(array_agg(activity_id ORDER BY invocation_id), ARRAY[]::text[]),
-                COALESCE(array_agg(attempt_number ORDER BY invocation_id), ARRAY[]::integer[])
-            FROM public.issue765_provider_invocation;
-            """);
-        await using var reader = await command.ExecuteReaderAsync();
-        Assert.True(await reader.ReadAsync());
-        return new ProviderInvocationFacts(
-            reader.GetInt64(0),
-            reader.GetFieldValue<string[]>(1),
-            reader.GetFieldValue<string[]>(2),
-            reader.GetFieldValue<int[]>(3));
-    }
-
-    private sealed record ProviderInvocationFacts(
+    private sealed record CheckpointFacts(
+        string State,
+        string? TerminalCode,
+        long AdmissionMarkers,
+        long AppliedEffects,
         long ProviderKeyCount,
         string[] ProviderKeys,
         string[] ActivityIds,
@@ -353,9 +304,9 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
                 var schema = new PostgreSqlDurableRuntimeSchemaManager(database.DataSource);
                 await schema.ApplyAsync();
                 await database.SetExecutionTimeAsync(Anchor);
-                var status = await schema.GetStatusAsync();
                 var epoch = Guid.NewGuid();
                 await schema.InitializeRuntimeEpochAsync(epoch, "issue765-process-proof", "initial-activation");
+                Guid storeId;
                 await using (var setup = database.DataSource.CreateCommand("""
                     CREATE TABLE public.issue765_provider_invocation (
                         invocation_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -368,9 +319,10 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
                         activity_id text NOT NULL,
                         applied boolean NOT NULL
                     );
+                    SELECT store_id FROM appsurface_durable.store_metadata WHERE singleton;
                     """))
                 {
-                    await setup.ExecuteNonQueryAsync();
+                    storeId = Assert.IsType<Guid>(await setup.ExecuteScalarAsync());
                 }
 
                 var scopeId = new DurableScopeId($"issue765-process-{Guid.NewGuid():N}");
@@ -400,11 +352,11 @@ public sealed class PostgreSqlDurableWorkExecutionProcessTests
                     safety,
                     executionPolicy,
                     new DurableExecutionDeadline(Deadline));
-                var options = new PostgreSqlDurableWorkOptions(epoch, status.StoreId);
+                var options = new PostgreSqlDurableWorkOptions(epoch, storeId);
                 return new Lab(
                     database,
                     epoch,
-                    status.StoreId,
+                    storeId,
                     scopeId,
                     request,
                     new PostgreSqlDurableWorkClient(database.DataSource, registry, options),

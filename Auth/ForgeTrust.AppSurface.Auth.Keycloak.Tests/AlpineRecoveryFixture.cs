@@ -20,9 +20,10 @@ public sealed partial class AlpineResolutionTests
         internal Checkpoint State { get; private set; }
         internal string StateFile => PathOf("state.json");
 
-        internal RecoveryFixture(string architecture = "amd64", string? root = null)
+        /// <summary>Creates an isolated recovery journal and candidate under the test class signer.</summary>
+        internal RecoveryFixture(AlpineFixture repository, string architecture = "amd64", string? root = null)
         {
-            fixture = new Candidate(architecture);
+            fixture = new Candidate(repository, architecture);
             Root = root ?? fixture.Path("recovery");
             Assert.False(Path.Exists(Root));
             Directory.CreateDirectory(History);

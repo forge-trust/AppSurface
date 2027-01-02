@@ -79,6 +79,8 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
         });
 
         await cluster.DisposeWithBudgetAsync(1_000);
+        // One probe interval after pg_ctl stop, then five intervals of stable absence.
+        Assert.Equal(TimeSpan.FromMilliseconds(600), fixture.Runtime.Clock.GetElapsedTime(0));
         Assert.False(Directory.Exists(cluster.OwnedRoot));
         await cluster.DisposeAsync();
     }
@@ -1224,6 +1226,7 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
         Assert.Contains("pg_ctl start", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("native-start-command-incomplete", NativePostgreSqlFailure.ReadReceiptPhase(error));
         Assert.Contains(lateStart.Runner.Requests, request => request.OperationName == "pg_ctl stop");
+        Assert.Equal(TimeSpan.FromMilliseconds(1_500), lateStart.Runtime.Clock.GetElapsedTime(0));
         Assert.False(lateStart.Runtime.ServerRunning);
         Assert.False(Directory.Exists(lateStart.OwnedRoot));
     }
@@ -2616,6 +2619,15 @@ public sealed class DurableTemplateNativePostgreSqlTests : IDisposable
 
     private sealed class FakeRuntime : INativePostgreSqlRuntime
     {
+        internal ManualTimeProvider Clock { get; } = new();
+        public TimeProvider CleanupClock => Clock;
+
+        public Task WaitForCleanupProbeAsync(TimeSpan delay)
+        {
+            Clock.Advance(delay);
+            return Task.CompletedTask;
+        }
+
         private static readonly NativePostgreSqlProcessIdentity _identity = new(12345, 1_800_000_000);
 
         internal bool ServerRunning { get; set; }

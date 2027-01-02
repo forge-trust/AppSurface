@@ -712,46 +712,40 @@ public sealed partial class DurableSchemaPreflightIntegrationTests
         Assert.Contains(category, result.FailedChecks.Select(CategoryOf), StringComparer.Ordinal);
     }
 
-    [Theory]
-    [InlineData("non-btree")]
-    [InlineData("unique")]
-    [InlineData("wrong-keys")]
-    [InlineData("include")]
-    [InlineData("expression")]
-    [InlineData("predicate")]
-    [InlineData("opclass")]
-    [InlineData("ordering")]
-    [InlineData("null-order")]
-    public async Task Constructible_retention_index_shapes_fail_for_every_caller(string variant)
+    [Fact]
+    public async Task Constructible_retention_index_shapes_fail_for_every_caller()
     {
         await using var fixture = await Fixture.CreateAsync();
-        var createIndex = variant switch
+        // Only the index changes. Each replacement drops the entire previous shape, and the
+        // caller checks verify catalog integrity and session exit before the next replacement.
+        var shapes = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            "non-btree" =>
+            ["non-btree"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat " +
                 "USING gin (pg_catalog.to_tsvector('pg_catalog.simple'::pg_catalog.regconfig, worker_id))",
-            "unique" =>
+            ["unique"] =
                 "CREATE UNIQUE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at, worker_id)",
-            "wrong-keys" =>
+            ["wrong-keys"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (worker_id, last_heartbeat_at)",
-            "include" =>
+            ["include"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at, worker_id) INCLUDE (draining)",
-            "expression" =>
+            ["expression"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at, (pg_catalog.length(worker_id)))",
-            "predicate" =>
+            ["predicate"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at, worker_id) WHERE draining IS FALSE",
-            "opclass" =>
+            ["opclass"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at, worker_id pg_catalog.text_pattern_ops)",
-            "ordering" =>
+            ["ordering"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at DESC, worker_id)",
-            "null-order" =>
+            ["null-order"] =
                 "CREATE INDEX ix_runtime_heartbeat_retention ON appsurface_durable.runtime_heartbeat (last_heartbeat_at NULLS FIRST, worker_id)",
-            _ => throw new ArgumentOutOfRangeException(nameof(variant), variant, "Unknown index shape."),
         };
-        await fixture.MutateAsync(
-            "DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention; " + createIndex);
-
-        await AssertFailureForEveryCallerAsync(fixture, "retention_index");
+        await Assert.AllAsync(shapes, async shape =>
+        {
+            await fixture.MutateAsync(
+                "DROP INDEX appsurface_durable.ix_runtime_heartbeat_retention; " + shape.Value);
+            await AssertFailureForEveryCallerAsync(fixture, "retention_index");
+        });
     }
 
     [Fact]

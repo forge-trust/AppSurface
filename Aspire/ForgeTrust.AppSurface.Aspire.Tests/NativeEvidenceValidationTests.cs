@@ -46,10 +46,10 @@ public sealed class NativeEvidenceValidationTests(NativeCandidateFixture candida
                 var diffBase = await candidates.CopyCheckoutConsumerAsync(consumer);
                 var source = TestPathUtils.PathUnder(consumer, "Consumer.Beta", "BetaDecision.cs");
                 await File.WriteAllTextAsync(source, (await File.ReadAllTextAsync(source)).Replace("< 0", "<= -1", StringComparison.Ordinal));
-                await NativeCandidateFixture.GitAsync(consumer, "commit", "--quiet", "-am", "Exercise changed consumer branch");
+                var commit = await NativeCandidateFixture.CommitFixtureAsync(consumer, "Exercise changed consumer branch");
                 var profile = TestPathUtils.PathUnder(parent, "consumer-profile.json");
                 await File.WriteAllTextAsync(profile, JsonSerializer.Serialize(new ConsumerValidationOptions(consumer,
-                    await NativeCandidateFixture.GitAsync(consumer, "rev-parse", "HEAD"), "Consumer.slnx",
+                    commit, "Consumer.slnx",
                     ["Consumer.Alpha.Tests/Consumer.Alpha.Tests.csproj", "Consumer.Beta.Tests/Consumer.Beta.Tests.csproj"],
                     ["AlphaDecisionTests", "BetaDecisionTests"], DiffBase: diffBase,
                     Environment: new Dictionary<string, string> { ["EVIDENCE_CONSUMER_TEST"] = "explicit" }), Program.JsonOptions));

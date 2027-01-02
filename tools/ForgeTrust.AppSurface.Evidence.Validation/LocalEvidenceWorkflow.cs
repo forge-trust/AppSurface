@@ -163,11 +163,15 @@ internal sealed class LocalEvidenceWorkflow
 
         var proof = PathUtils.PathUnder(output, RepositoryEvidenceOutputLayout.ProofDirectoryName);
         var runRequest = await PrepareRunAsync();
-        if (initialInputDigest is not null && RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile))
+        var verifyCoverageInputs = initialInputDigest is not null && RepositoryEvidenceWorkflow.RequiresCoverage(plan.Profile);
+        // Packing finishes immediately before the coverage launch probe. Recheck source once
+        // at this boundary, including package-only plans and explicit outputs without a receipt.
+        if (runRequest.Package is not null || verifyCoverageInputs)
+            await execution.VerifySourceAsync(cancellationToken);
+        if (verifyCoverageInputs)
         {
             // Packing or patch capture can take time. Re-evaluate selection and settings immediately
             // before starting producers. A changed decision executes fresh without recording a receipt.
-            await execution.VerifySourceAsync(cancellationToken);
             var launchInputs = await CaptureInputsAsync(cancellationToken);
             if (launchInputs.Digest != initialInputDigest)
             {
@@ -370,7 +374,6 @@ internal sealed class LocalEvidenceWorkflow
         await LocalEvidenceOutputClaim.WriteFileAsync(execution.ManagedRun.OutputClaim, PathUtils.PathUnder(output, "package-build.log"),
             System.Text.Encoding.UTF8.GetBytes(result.StandardOutput + "\n" + result.StandardError), cancellationToken);
         ValidationProof.Require(result.ExitCode == 0 && !result.OutputTruncated && File.Exists(package), "local candidate package build");
-        await execution.VerifySourceAsync(cancellationToken);
         return (package, version);
     }
 
@@ -419,7 +422,7 @@ internal sealed class LocalEvidenceWorkflow
     private static async Task RequireUnchangedAsync(RepositoryGitChanges git, string repository, string requestedBase, RepositoryChangeSet original,
         string policy, string policyDigest, CancellationToken cancellationToken)
     {
-        var current = await git.CollectLocalAsync(repository, requestedBase, cancellationToken);
+        var current = await git.CollectLocalAsync(repository, requestedBase, cancellationToken, original.CleanTrackedHead);
         ValidationProof.Require(current.ComparisonCommit == original.ComparisonCommit && current.BaseCommit == original.BaseCommit
             && current.SourceDigest == original.SourceDigest
             && await ValidationProof.HashAsync(policy, cancellationToken) == policyDigest,

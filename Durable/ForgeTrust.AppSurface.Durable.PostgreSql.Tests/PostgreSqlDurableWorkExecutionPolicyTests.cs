@@ -1157,14 +1157,18 @@ public sealed class PostgreSqlDurableWorkExecutionPolicyTests
         }
 
         internal Task<string> TextAsync(string column) => ScalarAsync<string>($"SELECT {column} FROM appsurface_durable.work;");
+        /// <summary>Reads one value in the execution test scope with one batch per observation.</summary>
+        /// <param name="sql">A fixture-owned query returning a single value of type <typeparamref name="T"/>.</param>
+        /// <remarks>SET LOCAL produces no row, so the scalar comes from the query. Keep the transaction
+        /// local to this assertion so its scope and snapshot cannot leak into the next observation.</remarks>
         internal async Task<T> ScalarAsync<T>(string sql)
         {
             await using var connection = await Database.DataSource.OpenConnectionAsync();
             await using var transaction = await connection.BeginTransactionAsync();
-            await using var scope = new NpgsqlCommand("SELECT set_config('appsurface_durable.scope_id','execution-tests',true);", connection, transaction);
-            await scope.ExecuteNonQueryAsync();
-            await using var command = new NpgsqlCommand(sql, connection, transaction);
-            return (T)(await command.ExecuteScalarAsync())!;
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            batch.BatchCommands.Add(new NpgsqlBatchCommand("SET LOCAL appsurface_durable.scope_id = 'execution-tests'"));
+            batch.BatchCommands.Add(new NpgsqlBatchCommand(sql));
+            return (T)(await batch.ExecuteScalarAsync())!;
         }
 
         public ValueTask DisposeAsync() => Database.DisposeAsync();

@@ -8,14 +8,14 @@ namespace ForgeTrust.AppSurface.Auth.Keycloak.Tests;
 
 // Test metadata: protects SignedRepository's bounded signed-index trust boundary.
 // These tests use ephemeral keys and in-memory bytes; they do not represent a repository approval.
-public sealed class SignedRepositoryTests
+public sealed class SignedRepositoryTests(SignedRepositorySigner signer) : IClassFixture<SignedRepositorySigner>
 {
     private static readonly DateTimeOffset Clock = new(2026, 10, 24, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
     public void ValidHistoricalReleaseAndPackageIndexPass()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var result = Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, historical: true));
         Assert.Equal(fixture.Fingerprint, result.SignerFingerprint);
         Assert.Single(result.Packages);
@@ -25,7 +25,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void ValidNonHistoricalReleaseUsesTheSignedValidityDate()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var result = Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, historical: false));
         Assert.Equal(fixture.ValidUntil, fixture.Policy(Clock, historical: false).ValidUntil);
         Assert.Single(result.Packages);
@@ -34,7 +34,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void EmptyRequestedPackageSetStillVerifiesSignedScope()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var result = VerifyWith(fixture, fixture.Policy(Clock, historical: false), []);
         Assert.Empty(result.Packages);
         Assert.Empty(result.DependencyFacts);
@@ -43,7 +43,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void PackageIndexRecordWithoutDependenciesProducesEmptyDependencyFacts()
     {
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: SignedRepositoryFixture.PackageParagraph.Replace("Depends: libc6 (>= 2.0)\n", string.Empty, StringComparison.Ordinal));
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: SignedRepositoryFixture.PackageParagraph.Replace("Depends: libc6 (>= 2.0)\n", string.Empty, StringComparison.Ordinal));
         var result = Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true));
         Assert.Single(result.Packages);
         Assert.Empty(result.DependencyFacts.Single().Dependencies);
@@ -52,7 +52,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void ZeroSizedSignedFileEntryIsAcceptedAsAWellFormedMetadataRecord()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = fixture.ReleaseText + $" {new string('0', 64)} 0 main/source/Release\n";
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         var result = Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true));
@@ -62,7 +62,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void NoCapturedIndexesOverloadVerifiesReleaseWithoutClaimingPackageClosure()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         using var release = fixture.Release();
         using var keyring = fixture.Keyring();
         var result = SignedRepository.VerifyRelease(release, keyring, fixture.ReleaseSha256, fixture.KeyringSha256,
@@ -125,7 +125,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void NullCapturedStreamsAreRejectedBeforeReading()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         Assert.Throws<ArgumentNullException>(() => SignedRepository.VerifyRelease(null!, fixture.Keyring(), fixture.ReleaseSha256,
             fixture.KeyringSha256, fixture.Fingerprint, fixture.Policy(Clock, true), fixture.Requested(), fixture.Indexes()));
         Assert.Throws<ArgumentNullException>(() => SignedRepository.VerifyRelease(fixture.Release(), null!, fixture.ReleaseSha256,
@@ -135,14 +135,14 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void DuplicateReleaseSignaturesAreRejected()
     {
-        var fixture = SignedRepositoryFixture.Create(duplicateSignature: true);
+        var fixture = SignedRepositoryFixture.Create(signer, duplicateSignature: true);
         AssertInvalidMessage("exactly one release signature", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
     [Fact]
     public void UnapprovedReleaseTrailerFailsExactOwnerDigest()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var bytes = fixture.ReleaseBytes.Concat(Encoding.UTF8.GetBytes("unsigned-trailer")).ToArray();
         var changed = fixture with { ReleaseBytes = bytes };
         AssertInvalidMessage("release digest mismatch", () => Verify(changed, fixture.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
@@ -151,7 +151,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void ReleaseAndKeyringHashesAreRequired()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidMessage("release digest mismatch", () => Verify(fixture, new string('0', 64), fixture.Fingerprint, fixture.Policy(Clock, true)));
         using var release = fixture.Release();
         using var wrongKeyring = new MemoryStream(Encoding.UTF8.GetBytes("wrong"));
@@ -165,16 +165,17 @@ public sealed class SignedRepositoryTests
     [InlineData("nonhex")]
     public void ExpectedReleaseDigestMustBeCanonicalBeforeHexDecoding(string kind)
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidMessage("release digest mismatch", () => Verify(fixture, kind == "short" ? "ab" : new string('g', 64), fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
     [Fact]
     public void WrongFingerprintAndUnknownSignerAreRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidMessage("fingerprint", () => Verify(fixture, fixture.ReleaseSha256, new string('A', 40), fixture.Policy(Clock, true)));
         var unknown = SignedRepositoryFixture.Create();
+        Assert.NotEqual(fixture.Fingerprint, unknown.Fingerprint);
         AssertInvalidMessage("absent", () => SignedRepository.VerifyRelease(fixture.Release(), unknown.Keyring(), fixture.ReleaseSha256, unknown.KeyringSha256,
             fixture.Fingerprint, fixture.Policy(Clock, true), fixture.Requested(), fixture.Indexes()));
     }
@@ -182,7 +183,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void HistoricalExceptionMustNameExactReleaseBytes()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidMessage("historical", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true) with { HistoricalReleaseSha256 = new string('1', 64) }));
         AssertInvalidMessage("validity policy", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint,
             fixture.Policy(Clock, false) with { ValidUntil = null, AllowHistoricalExactRelease = false }));
@@ -191,7 +192,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void SignedScopeAndCapturedIndexAssociationAreRequired()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidMessage("scope", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint,
             fixture.Policy(Clock, true) with { Components = ["universe"] }));
         using var release = fixture.Release();
@@ -203,23 +204,23 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void ValidUntilAndSignerCreationAreBoundToVerificationClock()
     {
-        var fixture = SignedRepositoryFixture.Create(validUntil: Clock.AddDays(-1));
+        var fixture = SignedRepositoryFixture.Create(signer, validUntil: Clock.AddDays(-1));
         AssertInvalidMessage("validity", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, false, validUntil: Clock)));
-        var future = SignedRepositoryFixture.Create(keyCreation: Clock.AddHours(1));
+        var future = SignedRepositoryFixture.Create(signer, keyCreation: Clock.AddHours(1));
         AssertInvalidMessage("not yet valid", () => Verify(future, future.ReleaseSha256, future.Fingerprint, future.Policy(Clock, true)));
     }
 
     [Fact]
     public void ExpiredSignerKeyIsRejectedAtVerificationClock()
     {
-        var fixture = SignedRepositoryFixture.Create(keyCreation: Clock.AddDays(-1), keyExpirationSeconds: 1);
+        var fixture = SignedRepositoryFixture.Create(signer, keyCreation: Clock.AddDays(-1), keyExpirationSeconds: 1);
         AssertInvalidMessage("key is expired", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
     [Fact]
     public void MissingValidUntilIsRejectedWhenPolicyRequiresIt()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = fixture.ReleaseText.Replace($"Valid-Until: {fixture.ValidUntil:R}\n", string.Empty, StringComparison.Ordinal);
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         AssertInvalidMessage("validity date is absent", () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
@@ -228,7 +229,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void MissingSignedShaSectionIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = fixture.ReleaseText[..fixture.ReleaseText.IndexOf("SHA256:", StringComparison.Ordinal)].TrimEnd() + "\n";
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         AssertInvalidMessage("SHA256 section is absent", () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
@@ -243,14 +244,14 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void ExpiredSignedValidityIsRejectedForNonHistoricalPolicy()
     {
-        var fixture = SignedRepositoryFixture.Create(validUntil: Clock.AddMinutes(-1));
+        var fixture = SignedRepositoryFixture.Create(signer, validUntil: Clock.AddMinutes(-1));
         AssertInvalidMessage("validity date mismatch", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, historical: false)));
     }
 
     [Fact]
     public void InvalidSignedValidityDateIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = fixture.ReleaseText.Replace($"Valid-Until: {fixture.ValidUntil:R}", "Valid-Until: not-a-date", StringComparison.Ordinal);
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         AssertInvalidMessage("validity date mismatch", () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
@@ -259,16 +260,16 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void UnsupportedSignerAlgorithmIsRejectedBeforeAcceptance()
     {
-        var fixture = SignedRepositoryFixture.Create(signatureHash: HashAlgorithmTag.Sha256);
+        var fixture = SignedRepositoryFixture.Create(signer, signatureHash: HashAlgorithmTag.Sha256);
         AssertInvalidMessage("algorithm", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
-        var binary = SignedRepositoryFixture.Create(signatureType: PgpSignature.BinaryDocument);
+        var binary = SignedRepositoryFixture.Create(signer, signatureType: PgpSignature.BinaryDocument);
         AssertInvalidMessage("algorithm", () => Verify(binary, binary.ReleaseSha256, binary.Fingerprint, binary.Policy(Clock, true)));
     }
 
     [Fact]
     public void RevokedSignerIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create(revoked: true);
+        var fixture = SignedRepositoryFixture.Create(signer, revoked: true);
         AssertInvalidMessage("revoked", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
@@ -294,16 +295,16 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void SixtyFourCharacterNonHexReleaseHashIsRejectedAsMalformedSha256()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidRelease("malformed", (release, source) => release.Replace(source.IndexSha256, new string('g', 64), StringComparison.Ordinal));
     }
 
     [Fact]
     public void DuplicatePackageParagraphAndWrongTupleAreRejected()
     {
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: SignedRepositoryFixture.PackageParagraph + "\n" + SignedRepositoryFixture.PackageParagraph);
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: SignedRepositoryFixture.PackageParagraph + "\n" + SignedRepositoryFixture.PackageParagraph);
         AssertInvalidMessage("ambiguous", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
-        var mismatch = SignedRepositoryFixture.Create();
+        var mismatch = SignedRepositoryFixture.Create(signer);
         using var release = mismatch.Release(); using var keyring = mismatch.Keyring();
         var exception = Assert.Throws<InvalidDataException>(() => SignedRepository.VerifyRelease(release, keyring, mismatch.ReleaseSha256, mismatch.KeyringSha256,
             mismatch.Fingerprint, mismatch.Policy(Clock, true), [new("missing", "1", "amd64")], mismatch.Indexes()));
@@ -313,7 +314,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void SameSizeCompressedIndexCorruptionIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var corrupted = fixture.IndexBytes.ToArray(); corrupted[corrupted.Length / 2] ^= 1;
         var indexes = new Dictionary<string, Stream>(StringComparer.Ordinal) { [fixture.IndexPath] = new MemoryStream(corrupted) };
         using var release = fixture.Release(); using var keyring = fixture.Keyring();
@@ -324,7 +325,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void SignedNonPackagePathIsIgnoredAndRequestedTupleIsAbsent()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = fixture.ReleaseText.Replace(fixture.IndexPath, "main/source/Sources.gz", StringComparison.Ordinal);
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         AssertInvalidMessage("absent or ambiguous", () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
@@ -334,7 +335,7 @@ public sealed class SignedRepositoryTests
     public void MalformedPackagesIndexRecordIsRejected()
     {
         var malformed = "Package: fixture-package\nVersion: 1.0\nArchitecture: amd64\nFilename: pool/main/f/fixture.deb\nSize: 4\nSHA256: not-a-sha\n";
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: malformed);
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: malformed);
         AssertInvalidMessage("record is incomplete", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
@@ -349,14 +350,14 @@ public sealed class SignedRepositoryTests
             "Filename: /absolute/path.deb\n" or "Filename: ../relative/path.deb\n" => SignedRepositoryFixture.PackageParagraph.Replace("Filename: pool/main/f/fixture-package_1.0_amd64.deb\n", replacement, StringComparison.Ordinal),
             _ => SignedRepositoryFixture.PackageParagraph.Replace("Package: fixture-package\n", replacement, StringComparison.Ordinal)
         };
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: text);
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: text);
         AssertInvalidMessage(expected, () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
     [Fact]
     public void PackageIndexSupportsCrLfAndAnUnterminatedFinalLine()
     {
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: SignedRepositoryFixture.PackageParagraph.TrimEnd('\n').Replace("\n", "\r\n", StringComparison.Ordinal));
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: SignedRepositoryFixture.PackageParagraph.TrimEnd('\n').Replace("\n", "\r\n", StringComparison.Ordinal));
         var result = Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true));
         Assert.Single(result.Packages);
     }
@@ -364,14 +365,14 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void PackageIndexContinuationWithoutFieldIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: " continuation-before-field\n" + SignedRepositoryFixture.PackageParagraph);
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: " continuation-before-field\n" + SignedRepositoryFixture.PackageParagraph);
         AssertInvalidMessage("metadata continuation", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
     [Fact]
     public void OversizedPackageIndexLineIsRejectedBeforeMetadataAcceptance()
     {
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: "Package: " + new string('x', SignedRepository.MaximumParagraphBytes + 1) + "\n");
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: "Package: " + new string('x', SignedRepository.MaximumParagraphBytes + 1) + "\n");
         AssertInvalidMessage("line exceeded", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
@@ -390,7 +391,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void CancellationIsObservedBeforeReadingInputs()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
         using var release = fixture.Release(); using var keyring = fixture.Keyring();
         Assert.Throws<OperationCanceledException>(() => SignedRepository.VerifyRelease(release, keyring, fixture.ReleaseSha256, fixture.KeyringSha256,
@@ -400,7 +401,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void ReleaseInputOverMaximumIsRejectedBeforeSignatureVerification()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var oversized = fixture.ReleaseBytes.Concat(new byte[checked((int)(SignedRepository.MaximumReleaseBytes + 1L - fixture.ReleaseBytes.LongLength))]).ToArray();
         using var release = new MemoryStream(oversized, writable: false);
         using var keyring = fixture.Keyring();
@@ -411,7 +412,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void KeyringInputOverMaximumIsRejectedBeforeSignerLookup()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         using var release = fixture.Release();
         using var keyring = new MemoryStream(fixture.KeyringBytes.Concat(new byte[checked((int)(SignedRepository.MaximumKeyringBytes + 1L - fixture.KeyringBytes.LongLength))]).ToArray(), writable: false);
         AssertInvalidMessage("bounded input exceeded", () => SignedRepository.VerifyRelease(release, keyring, fixture.ReleaseSha256, fixture.KeyringSha256,
@@ -421,7 +422,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void SignedCleartextMutationFailsEvenWhenMutatedBytesAreIndependentlyApproved()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var original = Encoding.UTF8.GetBytes("Suite: resolute-updates");
         var replacement = Encoding.UTF8.GetBytes("Suite: resolute-updatxs");
         var mutated = fixture.ReleaseBytes.ToArray();
@@ -435,7 +436,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void DuplicateKnownReleaseFieldIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = fixture.ReleaseText.Replace("Label: Fixture\n", "Label: Fixture\nLabel: Duplicate\n", StringComparison.Ordinal);
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         AssertInvalidMessage("duplicate or malformed", () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
@@ -444,7 +445,7 @@ public sealed class SignedRepositoryTests
     [Fact]
     public void MalformedReleaseFieldIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var changed = SignedRepositoryFixture.FromRelease("Malformed release field\n" + fixture.ReleaseText, fixture);
         AssertInvalidMessage("duplicate or malformed", () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));
     }
@@ -453,14 +454,14 @@ public sealed class SignedRepositoryTests
     public void OversizedMultiLinePackageParagraphIsRejected()
     {
         var packageIndex = string.Concat(Enumerable.Repeat("Description: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", 1200));
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: packageIndex);
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: packageIndex);
         AssertInvalidMessage("paragraph exceeded", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
     [Fact]
     public void ExactPolicyWithoutValidityApprovalIsRejected()
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         AssertInvalidMessage("validity policy is incomplete", () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint,
             SignedRepository.VerificationPolicy.Exact("resolute-updates", ["main"], ["amd64"])));
     }
@@ -481,7 +482,7 @@ public sealed class SignedRepositoryTests
     {
         var text = "\n\n" + SignedRepositoryFixture.PackageParagraph.Replace(
             "Depends: libc6 (>= 2.0)\n", "Depends: libc6\n\t(>= 2.0)\n", StringComparison.Ordinal);
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: text);
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: text);
         var result = Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true));
         Assert.Single(result.Packages);
         Assert.Equal("libc6\n(>= 2.0)", Assert.Single(result.DependencyFacts.Single().Dependencies));
@@ -492,7 +493,7 @@ public sealed class SignedRepositoryTests
     [InlineData("SHA256: 1111111111111111111111111111111111111111111111111111111111111111", "SHA256: g111111111111111111111111111111111111111111111111111111111111111", "incomplete")]
     public void SignedPackageRejectsNonNumericSizeAndNonHexDigest(string original, string replacement, string expected)
     {
-        var fixture = SignedRepositoryFixture.Create(packageIndexText: SignedRepositoryFixture.PackageParagraph.Replace(original, replacement, StringComparison.Ordinal));
+        var fixture = SignedRepositoryFixture.Create(signer, packageIndexText: SignedRepositoryFixture.PackageParagraph.Replace(original, replacement, StringComparison.Ordinal));
         AssertInvalidMessage(expected, () => Verify(fixture, fixture.ReleaseSha256, fixture.Fingerprint, fixture.Policy(Clock, true)));
     }
 
@@ -514,9 +515,9 @@ public sealed class SignedRepositoryTests
         Assert.Contains(expectedFragment, exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void AssertInvalidRelease(string expectedFragment, Func<string, SignedRepositoryFixture, string> mutate)
+    private void AssertInvalidRelease(string expectedFragment, Func<string, SignedRepositoryFixture, string> mutate)
     {
-        var fixture = SignedRepositoryFixture.Create();
+        var fixture = SignedRepositoryFixture.Create(signer);
         var release = mutate(fixture.ReleaseText, fixture);
         var changed = SignedRepositoryFixture.FromRelease(release, fixture);
         AssertInvalidMessage(expectedFragment, () => Verify(changed, changed.ReleaseSha256, changed.Fingerprint, changed.Policy(Clock, true)));

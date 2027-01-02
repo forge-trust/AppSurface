@@ -8,11 +8,8 @@ namespace ForgeTrust.AppSurface.Cli.Tests;
 
 [Collection("CoverageGate process state")]
 [Trait("TestHost", "coverage-native")]
-public sealed class CoverageFanInNativeWorkflowTests(
-    CoverageFanInNativeWorkflowTests.ConsumerTemplate template,
-    CoverageFanInNativeWorkflowTests.DependencyTemplate dependency)
-    : IClassFixture<CoverageFanInNativeWorkflowTests.ConsumerTemplate>,
-      IClassFixture<CoverageFanInNativeWorkflowTests.DependencyTemplate>
+public sealed class CoverageFanInNativeWorkflowTests(CoverageFanInNativeWorkflowTests.ConsumerTemplate template)
+    : IClassFixture<CoverageFanInNativeWorkflowTests.ConsumerTemplate>
 {
     [Theory]
     [InlineData("--assume-unchanged")]
@@ -21,27 +18,18 @@ public sealed class CoverageFanInNativeWorkflowTests(
     [InlineData("hidden-edit-in-submodule")]
     [InlineData("hidden-edit-in-inactive-submodule")]
     [InlineData("replaced-submodule-tree")]
-    [InlineData("clean-inactive-submodule")]
     public async Task CollectChecksSourceEvenWhenGitHidesChanges(string setting)
     {
-        using var fixture = await Fixture.CreateAsync(template, restore: setting == "clean-inactive-submodule");
-        if (setting is "ignored-submodule" or "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule" or "clean-inactive-submodule" or "replaced-submodule-tree")
-            await fixture.PrepareSubmoduleAsync(dependency, setting);
-        else
-            await fixture.HideTrackedEditAsync(setting);
+        var submodule = setting is "ignored-submodule" or "hidden-edit-in-submodule"
+            or "hidden-edit-in-inactive-submodule" or "replaced-submodule-tree";
+        using var fixture = await Fixture.CreateAsync(template, restore: false, submoduleSetting: submodule ? setting : null);
+        if (!submodule) await fixture.HideTrackedEditAsync(setting);
         var policy = await fixture.PolicyAsync();
         using var progress = new StringWriter();
 
         var result = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
             policy, fixture.Repository, fixture.PrimaryCapture, fixture.PrimaryCollection, "primary", 180,
             NoRestore: true), progress: progress);
-
-        if (setting == "clean-inactive-submodule")
-        {
-            Assert.Equal(CoverageOperationOutcome.Succeeded, result.Outcome);
-            Assert.Equal(CoverageObservation.CollectedExecution, result.Observation);
-            return;
-        }
 
         Assert.Equal(CoverageOperationOutcome.Rejected, result.Outcome);
         Assert.Equal("ASCOV302", Assert.Single(result.Diagnostics).Code);
@@ -146,44 +134,6 @@ public sealed class CoverageFanInNativeWorkflowTests(
         Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Repository, path)));
     }
 
-    [Fact]
-    public async Task CollectDoesNotCertifyOldBinariesForTheCurrentCommit()
-    {
-        using var fixture = await Fixture.CreateAsync(template, restore: false);
-        await fixture.BuildAsync();
-        await fixture.AddFailingNativeTestAsync();
-        var policy = await fixture.PolicyAsync(useAllNative: true);
-        var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.NativeCapture,
-            fixture.NativeCollection, "native", 180, SolutionPath: fixture.Solution, NoRestore: true, NoBuild: true);
-
-        var skippedBuild = await CoverageFanIn.CollectAndCaptureAsync(request);
-
-        Assert.Equal(CoverageOperationOutcome.Rejected, skippedBuild.Outcome);
-        Assert.Equal("noBuild", Assert.Single(skippedBuild.Diagnostics).Field);
-        Assert.Null(skippedBuild.Observation);
-        Assert.False(Directory.Exists(fixture.NativeCollection));
-        Assert.False(Directory.Exists(fixture.NativeCapture));
-
-        // The forced rebuild is the failed-project collection. Check the failure and its
-        // publication boundary on the same invocation that had stale binaries available.
-        using var progress = new StringWriter();
-        var rebuilt = await CoverageFanIn.CollectAndCaptureAsync(request with { NoBuild = false },
-            progress: progress, diagnostics: progress);
-
-        Assert.Equal(CoverageOperationOutcome.Incomplete, rebuilt.Outcome);
-        Assert.Null(rebuilt.Observation);
-        Assert.False(rebuilt.Accepted);
-        Assert.False(rebuilt.Verified);
-        Assert.False(rebuilt.Effects.GenerationCommitted);
-        Assert.DoesNotContain(fixture.Repository, progress.ToString(), StringComparison.Ordinal);
-        Assert.False(Directory.Exists(fixture.NativeCapture));
-        Assert.True(Directory.Exists(fixture.NativeCollection));
-        var path = TestPathUtils.PathUnder(fixture.NativeCollection, "timings.json");
-        using var timings = JsonDocument.Parse(await File.ReadAllBytesAsync(path));
-        Assert.Contains(timings.RootElement.GetProperty("projects").EnumerateArray(),
-            project => project.GetProperty("exitCode").GetInt32() != 0);
-    }
-
     [Theory]
     [InlineData("foreign-platform")]
     [InlineData("populated-collection")]
@@ -229,7 +179,7 @@ public sealed class CoverageFanInNativeWorkflowTests(
     [Fact]
     public async Task Public_collect_and_capture_runs_primary_normalization_and_exact_native_collector_projection()
     {
-        using var fixture = await Fixture.CreateAsync(template);
+        using var fixture = await Fixture.CreateAsync(template, submoduleSetting: "clean-inactive-submodule");
         // The two collector inventories have the same primary source, projects and instrumentation.
         // Declare both up front so the primary capture is bound to the complete policy exactly once.
         var single = await fixture.PolicyAsync();
@@ -265,8 +215,8 @@ public sealed class CoverageFanInNativeWorkflowTests(
         var imports = new List<string>();
         foreach (var producer in policy.Supplements)
         {
-            var capture = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-capture");
-            var collection = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-collection");
+            var capture = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-healthy-capture");
+            var collection = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-healthy-collection");
             var native = await CoverageFanIn.CollectAndCaptureAsync(new CoverageCollectRequest(
                 policy, fixture.Repository, capture, collection, producer.Id, 180,
                 SolutionPath: fixture.Solution, Parallelism: 1, NoRestore: true), progress: progress, diagnostics: progress);
@@ -311,11 +261,58 @@ public sealed class CoverageFanInNativeWorkflowTests(
         Assert.False(verified.PrimaryImported);
     }
 
+    // Give the forced rebuild its own VSTest completion boundary. Combining it with the three
+    // successful collections exceeded the native runner's two-minute inactivity window.
+    [Fact]
+    public async Task CollectDoesNotCertifyOldBinariesForTheCurrentCommit()
+    {
+        using var fixture = await Fixture.CreateAsync(template, restore: false);
+        await fixture.BuildHealthyConsumerAsync();
+        var healthy = await CoverageFanInFixtureSource.ReadAsync(fixture.Repository);
+        var assembly = TestPathUtils.PathUnder(fixture.Repository, "Consumer.Alpha.Tests", "bin", "Release",
+            "net10.0", "Consumer.Alpha.Tests.dll");
+        var healthyBytes = await File.ReadAllBytesAsync(assembly);
+        Assert.NotEmpty(healthyBytes);
+        await fixture.AddFailingNativeTestAsync();
+        var policy = await fixture.PolicyAsync(useAllNative: true);
+        Assert.NotEqual(healthy.Commit, policy.Source.Commit);
+        var request = new CoverageCollectRequest(policy, fixture.Repository, fixture.NativeCapture,
+            fixture.NativeCollection, "native", 180, SolutionPath: fixture.Solution, NoRestore: true, NoBuild: true);
+
+        var skippedBuild = await CoverageFanIn.CollectAndCaptureAsync(request);
+
+        Assert.Equal(CoverageOperationOutcome.Rejected, skippedBuild.Outcome);
+        Assert.Equal("noBuild", Assert.Single(skippedBuild.Diagnostics).Field);
+        Assert.Null(skippedBuild.Observation);
+        Assert.False(Directory.Exists(fixture.NativeCollection));
+        Assert.False(Directory.Exists(fixture.NativeCapture));
+        Assert.Equal(healthyBytes, await File.ReadAllBytesAsync(assembly));
+
+        // The forced rebuild is the failed-project collection. Check the failure and its
+        // publication boundary on the same invocation that had stale binaries available.
+        using var progress = new StringWriter();
+        var rebuilt = await CoverageFanIn.CollectAndCaptureAsync(request with { NoBuild = false },
+            progress: progress, diagnostics: progress);
+
+        Assert.Equal(CoverageOperationOutcome.Incomplete, rebuilt.Outcome);
+        Assert.Null(rebuilt.Observation);
+        Assert.False(rebuilt.Accepted);
+        Assert.False(rebuilt.Verified);
+        Assert.False(rebuilt.Effects.GenerationCommitted);
+        Assert.DoesNotContain(fixture.Repository, progress.ToString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(fixture.NativeCapture));
+        Assert.True(Directory.Exists(fixture.NativeCollection));
+        Assert.NotEqual(healthyBytes, await File.ReadAllBytesAsync(assembly));
+        var path = TestPathUtils.PathUnder(fixture.NativeCollection, "timings.json");
+        using var timings = JsonDocument.Parse(await File.ReadAllBytesAsync(path));
+        Assert.Contains(timings.RootElement.GetProperty("projects").EnumerateArray(),
+            project => project.GetProperty("exitCode").GetInt32() != 0);
+    }
+
     private static async Task<string> VerifyAndImportAsync(Fixture fixture, CoverageFanInPolicy policy,
         CoverageSupplement producer, string collection, string capture)
     {
-        var attachments = Directory.EnumerateFiles(collection, "coverage.cobertura.xml", SearchOption.AllDirectories)
-            .Where(path => path.Contains("collector-results", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var reports = Directory.GetFiles(collection, "coverage.cobertura.xml", SearchOption.AllDirectories);
         string[] expectedProjects = producer.Id switch
         {
             "native" => [fixture.TestProjects[0]],
@@ -323,7 +320,7 @@ public sealed class CoverageFanInNativeWorkflowTests(
             _ => throw new InvalidOperationException(producer.Id),
         };
         Assert.Equal(expectedProjects, producer.TestProjects);
-        Assert.Equal(expectedProjects.Length, attachments.Length);
+        Assert.Equal(expectedProjects.Length, reports.Count(path => path.Contains("collector-results", StringComparison.OrdinalIgnoreCase)));
         using var inventory = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "collector-inventory.json")));
         Assert.Equal(1, inventory.RootElement.GetProperty("schemaVersion").GetInt32());
         var entries = inventory.RootElement.GetProperty("reports").EnumerateArray().ToArray();
@@ -331,26 +328,29 @@ public sealed class CoverageFanInNativeWorkflowTests(
         using var timings = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "timings.json")));
         var executions = timings.RootElement.GetProperty("projects").EnumerateArray()
             .ToDictionary(entry => entry.GetProperty("project").GetString()!, StringComparer.Ordinal);
+        using var manifest = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "manifest.json")));
+        var sourceRoot = manifest.RootElement.GetProperty("sourceRoot").GetString()!;
+        var originals = new List<(XDocument Document, string SourceRoot)>(entries.Length);
         for (var index = 0; index < entries.Length; index++)
         {
             var name = "collector-" + index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) + ".cobertura.xml";
             Assert.Equal(name, entries[index].GetProperty("file").GetString());
             var invocation = executions[expectedProjects[index]].GetProperty("invocationDirectory").GetString()!;
-            var attachment = Assert.Single(Directory.EnumerateFiles(
-                TestPathUtils.PathUnder(collection, invocation), "coverage.cobertura.xml", SearchOption.AllDirectories));
-            Assert.Equal(File.ReadAllBytes(attachment), File.ReadAllBytes(TestPathUtils.PathUnder(capture, name)));
+            var directory = Path.TrimEndingDirectorySeparator(TestPathUtils.PathUnder(collection, invocation));
+            var attachment = Assert.Single(reports, path => path.Length > directory.Length
+                && path[directory.Length] == Path.DirectorySeparatorChar && path.StartsWith(directory, StringComparison.Ordinal));
+            var captured = File.ReadAllBytes(TestPathUtils.PathUnder(capture, name));
+            Assert.Equal(File.ReadAllBytes(attachment), captured);
+            using var stream = new MemoryStream(captured, writable: false);
+            originals.Add((XDocument.Load(stream), sourceRoot));
         }
-        using var manifest = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(capture, "manifest.json")));
-        var sourceRoot = manifest.RootElement.GetProperty("sourceRoot").GetString()!;
-        var originals = entries.Select(entry => (XDocument.Load(TestPathUtils.PathUnder(capture,
-            entry.GetProperty("file").GetString()!)), sourceRoot)).ToArray();
         var projection = XDocument.Load(TestPathUtils.PathUnder(capture, "coverage.cobertura.xml"));
         ForgeTrust.AppSurface.Evidence.Coverage.CoverageFanInIndependentVerifier.VerifyNativeCollection(originals, projection);
         Assert.False(File.Exists(TestPathUtils.PathUnder(capture, "collector.cobertura.xml")));
         var importedPath = TestPathUtils.PathUnder(fixture.Temp.Path, producer.Id + "-imported");
         var imported = await CoverageFanIn.CaptureAsync(new CoverageCaptureRequest(
             policy, fixture.Repository, importedPath, producer.Id, ImportDirectory: capture,
-            OriginalSourceRoot: manifest.RootElement.GetProperty("sourceRoot").GetString()));
+            OriginalSourceRoot: sourceRoot));
         Assert.Equal(CoverageOperationOutcome.Succeeded, imported.Outcome);
         Assert.True(imported.Effects.Imported);
         Assert.Equal(CoverageObservation.CollectedExecution, imported.Observation);
@@ -361,19 +361,46 @@ public sealed class CoverageFanInNativeWorkflowTests(
     public sealed class DependencyTemplate() : CoverageFanInTestRepository(
         [("dependency.txt", "pinned source")], ("dependency.txt", "replacement source"));
 
-    /// <summary>Owns the immutable two-commit consumer before restores, submodules and index mutations.</summary>
+    /// <summary>Owns the immutable two-commit consumer and a second history with a pinned gitlink.</summary>
     public sealed class ConsumerTemplate : IAsyncLifetime
     {
         private readonly TestDirectory _root = TestDirectory.Create();
+        private Task<string>? _pinned;
 
         /// <summary>Clean consumer history. Only use as the source of a private copy.</summary>
-        internal string Repository => _root.Path;
+        internal string Repository => TestPathUtils.PathUnder(_root.Path, "consumer");
+
+        /// <summary>Local remote with the pinned commit and a different tip for replacement tests.</summary>
+        internal DependencyTemplate Dependency { get; } = new();
+
+        /// <summary>Commits the same submodule declaration once for the serial cases that need it.</summary>
+        /// <remarks>Leave the submodule uninitialized. Git must clone it in each case's final location.</remarks>
+        internal Task<string> PinnedRepositoryAsync() => _pinned ??= PinDependencyAsync();
+
+        private async Task<string> PinDependencyAsync()
+        {
+            await Dependency.IdentityAsync();
+            var pinned = Assert.IsType<string>(Dependency.BaseCommit);
+            var repository = TestPathUtils.PathUnder(_root.Path, "pinned");
+            TestGitCommandRunner.CopyFixtureRepository(Repository, repository);
+            await EvidenceGitTestRunner.RunAsync(repository, "config", "-f", ".gitmodules", "submodule.dependency.path", "dependency");
+            await EvidenceGitTestRunner.RunAsync(repository, "config", "-f", ".gitmodules", "submodule.dependency.url", Dependency.Repository);
+            await EvidenceGitTestRunner.RunAsync(repository, "config", "-f", ".gitmodules", "submodule.dependency.ignore", "all");
+            await EvidenceGitTestRunner.RunAsync(repository, "add", ".gitmodules");
+            await EvidenceGitTestRunner.RunAsync(repository, "update-index", "--add", "--cacheinfo", $"160000,{pinned},dependency");
+            await EvidenceGitTestRunner.RunIdentityFixtureAsync(repository, "commit", "-m", "pin dependency and ignore submodule changes");
+            return repository;
+        }
 
         /// <inheritdoc />
         public Task InitializeAsync() => Fixture.CreateTemplateAsync(Repository);
 
         /// <inheritdoc />
-        public Task DisposeAsync() => _root.DisposeAsync().AsTask();
+        public Task DisposeAsync()
+        {
+            Dependency.Dispose();
+            return _root.DisposeAsync().AsTask();
+        }
     }
 
     private sealed class Fixture : CoverageFanInFixture
@@ -393,16 +420,20 @@ public sealed class CoverageFanInNativeWorkflowTests(
         internal string NativeCollection => TestPathUtils.PathUnder(Temp.Path, "native-collection");
         internal string Composition => TestPathUtils.PathUnder(Temp.Path, "composition");
 
-        /// <summary>Creates a private two-commit repository with optional SDK restore.</summary>
-        /// <param name="template">The clean checkout, including Git objects and the index.</param>
-        /// <param name="restore">Disable for pre-collection refusals or when the case performs its own restore.</param>
-        internal static Task<Fixture> CreateAsync(ConsumerTemplate template, bool restore = true) =>
+        /// <summary>Copies an unrestored history and optionally initializes its dependency before restore.</summary>
+        /// <param name="template">Immutable consumer histories shared by this class.</param>
+        /// <param name="restore">Restore the solution in place only for cases that execute it.</param>
+        /// <param name="submoduleSetting">Private submodule state to exercise, or null for the plain history.</param>
+        internal static Task<Fixture> CreateAsync(ConsumerTemplate template, bool restore = true, string? submoduleSetting = null) =>
             PrepareAsync(new Fixture(), async fixture =>
             {
-                TestGitCommandRunner.CopyFixtureRepository(template.Repository, fixture.Repository);
+                var repository = submoduleSetting is null ? template.Repository : await template.PinnedRepositoryAsync();
+                TestGitCommandRunner.CopyFixtureRepository(repository, fixture.Repository);
+                if (submoduleSetting is not null)
+                    await fixture.PrepareSubmoduleAsync(template.Dependency, submoduleSetting);
                 if (restore)
                     await Command(fixture.Repository, "dotnet", "restore", "Consumer.slnx", "--ignore-failed-sources");
-                Assert.Equal(string.Empty, await Command(fixture.Repository, "git", "status", "--porcelain"));
+                Assert.Equal(string.Empty, await Command(fixture.Repository, "git", "status", "--porcelain", "--untracked-files=all"));
             });
 
         /// <summary>Commits the baseline and measurable change once, without any absolute SDK restore paths.</summary>
@@ -515,18 +546,14 @@ public sealed class CoverageFanInNativeWorkflowTests(
             Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
         }
 
-        internal async Task PrepareSubmoduleAsync(DependencyTemplate dependency, string setting)
+        private async Task PrepareSubmoduleAsync(DependencyTemplate dependency, string setting)
         {
             var different = (await dependency.IdentityAsync()).Commit;
             var pinned = dependency.BaseCommit;
             Assert.NotNull(pinned);
-            await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "add", "--name", "dependency", "--", dependency.Repository, "dependency");
+            await Command(Repository, "git", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--checkout", "--", "dependency");
             var submodule = TestPathUtils.PathUnder(Repository, "dependency");
-            await Command(submodule, "git", "checkout", "--detach", pinned);
-            await Command(Repository, "git", "config", "-f", ".gitmodules", "submodule.dependency.ignore", "all");
-            await Command(Repository, "git", "add", ".gitmodules");
-            await Command(Repository, "git", "update-index", "--cacheinfo", $"160000,{pinned},dependency");
-            await CommitAsync("pin dependency and ignore submodule changes");
+            Assert.Equal(pinned, await Command(submodule, "git", "rev-parse", "HEAD"));
             if (setting is "hidden-edit-in-inactive-submodule" or "clean-inactive-submodule")
                 await Command(Repository, "git", "config", "submodule.dependency.active", "false");
             if (setting is "hidden-edit-in-submodule" or "hidden-edit-in-inactive-submodule")
@@ -549,18 +576,18 @@ public sealed class CoverageFanInNativeWorkflowTests(
                 Assert.Contains("dependency", await Command(Repository, "git", "status", "--porcelain", "--ignore-submodules=none"),
                     StringComparison.Ordinal);
             }
-            Assert.Equal(string.Empty, await Command(Repository, "git", "status", "--porcelain", "--untracked-files=all"));
+            // The caller checks the final superproject status after any restore.
         }
 
-        /// <summary>Restores and builds the healthy revision once before introducing a failing test.</summary>
-        internal Task<string> BuildAsync() =>
+        /// <summary>Restore and build both projects in one command before the stale-binary case edits its private copy.</summary>
+        internal Task<string> BuildHealthyConsumerAsync() =>
             Command(Repository, "dotnet", "build", "Consumer.slnx", "--configuration", "Release", "-p:RestoreIgnoreFailedSources=true");
 
         internal async Task AddFailingNativeTestAsync()
         {
-            await File.WriteAllTextAsync(Path.Join(Repository, "Consumer.Alpha.Tests", "RequiredFailureTests.cs"),
+            await File.WriteAllTextAsync(TestPathUtils.PathUnder(Repository, "Consumer.Alpha.Tests", "RequiredFailureTests.cs"),
                 "namespace Consumer.Alpha.Tests; public sealed class RequiredFailureTests { [Xunit.Fact] public void RequiredExecutionFails() => Xunit.Assert.Equal(1, 2); }");
-            await Command(Repository, "git", "add", ".");
+            await Command(Repository, "git", "add", "--", "Consumer.Alpha.Tests/RequiredFailureTests.cs");
             await CommitAsync("add required failing producer test");
         }
 

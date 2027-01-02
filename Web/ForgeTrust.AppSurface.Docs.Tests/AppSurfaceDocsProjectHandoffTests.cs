@@ -305,7 +305,9 @@ public sealed class AppSurfaceDocsProjectHandoffTests : IDisposable
             "appsurfacedocs.markdown_fence.handofftest.large_warning",
             DocHarvestDiagnosticSeverity.Warning,
             "Large provider warning.",
-            new string('x', AppSurfaceDocsProjectHandoffService.MaxHandoffBytes + 1),
+            // Web JSON writes a six-byte escape for each non-ASCII character.
+            // Exceed the serialized byte limit without scanning eight million input characters.
+            new string('\u2603', (AppSurfaceDocsProjectHandoffService.MaxHandoffBytes / 6) + 1),
             "Reduce the fixture payload.");
         await using var serviceProvider = BuildDocsServices(
             configuration,

@@ -17,19 +17,41 @@ public static class TestGitCommandRunner
     /// <remarks>Use for local mutations of a common baseline. Files, objects and the index are copied by value.
     /// Use a real Git clone for tests of remotes, checkout filters, submodules or linked worktrees.</remarks>
     /// <exception cref="InvalidOperationException">The source has no local Git directory or the destination exists.</exception>
-    public static void CopyFixtureRepository(string source, string destination)
-    {
-        if (!Directory.Exists(TestPathUtils.PathUnder(source, ".git")) || Path.Exists(destination))
-            throw new InvalidOperationException("A fixture copy requires a self-contained Git repository and a fresh destination.");
+    public static void CopyFixtureRepository(string source, string destination) =>
+        PrepareFixtureCopy(source)(destination);
 
-        // Snapshot the small inventory before creating the destination. Include empty Git directories.
-        var directories = Directory.GetDirectories(source, "*", SearchOption.AllDirectories);
-        var files = Directory.GetFiles(source, "*", SearchOption.AllDirectories);
-        Directory.CreateDirectory(destination);
-        foreach (var directory in directories)
-            Directory.CreateDirectory(TestPathUtils.PathUnder(destination, Path.GetRelativePath(source, directory)));
-        foreach (var file in files)
-            File.Copy(file, TestPathUtils.PathUnder(destination, Path.GetRelativePath(source, file)));
+    /// <summary>Enumerates a small, immutable Git fixture once for repeated private copies.</summary>
+    /// <param name="source">Initialized repository with its own .git directory, no links and no build outputs.</param>
+    /// <returns>A copier accepting an unused destination path. The caller owns each destination, including on failure.</returns>
+    /// <remarks>Prepare only after seeding the last commit and any additional files. The inventory includes empty
+    /// directories and hidden files. Keep the source alive and unchanged because each call copies its files by value.
+    /// Use <see cref="CopyFixtureRepository"/> for a single copy or when the inventory can change between calls.</remarks>
+    /// <exception cref="InvalidOperationException">The source lacks a Git directory or a destination already exists.</exception>
+    public static Action<string> PrepareFixtureCopy(string source)
+    {
+        var root = new DirectoryInfo(source);
+        if (!Directory.Exists(TestPathUtils.PathUnder(root.FullName, ".git")))
+            throw new InvalidOperationException("A fixture copy requires a self-contained Git repository.");
+
+        var directories = new List<string>();
+        var files = new List<(string Source, string Relative)>();
+        foreach (var entry in root.EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(root.FullName, entry.FullName);
+            if (entry is DirectoryInfo) directories.Add(relative);
+            else files.Add((entry.FullName, relative));
+        }
+
+        return destination =>
+        {
+            if (Path.Exists(destination))
+                throw new InvalidOperationException("A fixture copy requires a fresh destination.");
+            Directory.CreateDirectory(destination);
+            foreach (var directory in directories)
+                Directory.CreateDirectory(TestPathUtils.PathUnder(destination, directory));
+            foreach (var file in files)
+                File.Copy(file.Source, TestPathUtils.PathUnder(destination, file.Relative));
+        };
     }
 
     /// <summary>Runs Git and captures its exit code and unmodified standard output and error.</summary>

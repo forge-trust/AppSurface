@@ -374,57 +374,48 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
     }
 
     [Fact]
-    public void AttachmentDiscoveryEnforcesTheCumulativeEntryBudgetAcrossDirectories()
+    public void AttachmentDiscoveryEnforcesTheCumulativeEntryBudgetAcrossDirectoriesAndProjects()
     {
         using var temp = TestDirectory.Create();
         var collection = temp.CreateDirectory("collection");
-        var invocation = temp.CreateDirectory("collection/projects/a/collector-results/invocation");
-        var first = Directory.CreateDirectory(Path.Join(invocation, "first")).FullName;
-        var second = Directory.CreateDirectory(Path.Join(invocation, "second")).FullName;
-        for (var index = 0; index < 5001; index++)
+        const string invocationA = "projects/a/collector-results/invocation";
+        const string invocationB = "projects/b/collector-results/invocation";
+        var first = temp.CreateDirectory(TestPathUtils.RelativePath("collection", invocationA, "first"));
+        var second = temp.CreateDirectory(TestPathUtils.RelativePath("collection", invocationA, "second"));
+        // Two directories, 9,998 diagnostics and one report exceed the real budget by one.
+        for (var index = 0; index < 4999; index++)
         {
-            File.WriteAllBytes(Path.Join(first, "diagnostic-" + index), []);
-            File.WriteAllBytes(Path.Join(second, "diagnostic-" + index), []);
+            File.WriteAllBytes(TestPathUtils.PathUnder(first, "diagnostic-" + index), []);
+            File.WriteAllBytes(TestPathUtils.PathUnder(second, "diagnostic-" + index), []);
         }
-        File.WriteAllText(Path.Join(first, "coverage.cobertura.xml"), Fixture.Report);
-        WriteDiscoveryTimings(collection, new JsonArray(new JsonObject
+        File.WriteAllText(TestPathUtils.PathUnder(first, "coverage.cobertura.xml"), Fixture.Report);
+        WriteDiscoveryTimings(collection, new JsonArray(Project(0, invocationA)));
+        AssertOverBudget([Fixture.Projects[0]]);
+
+        // Move one intact subtree to a second project. Each invocation now has exactly
+        // one report and fits individually, but their combined inventory still exceeds the cap.
+        var other = temp.CreateDirectory(TestPathUtils.RelativePath("collection", invocationB));
+        var moved = TestPathUtils.PathUnder(other, "second");
+        Directory.Move(second, moved);
+        File.WriteAllText(TestPathUtils.PathUnder(moved, "coverage.cobertura.xml"), Fixture.Report);
+        WriteDiscoveryTimings(collection, new JsonArray(Project(0, invocationA), Project(1, invocationB)), 2);
+        AssertOverBudget(Fixture.Projects);
+
+        static JsonObject Project(int index, string invocation) => new()
         {
-            ["project"] = Fixture.Projects[0],
+            ["project"] = Fixture.Projects[index],
             ["exitCode"] = 0,
             ["executionStatus"] = "completed",
             ["coverageArtifactStatus"] = "produced",
-            ["invocationDirectory"] = "projects/a/collector-results/invocation"
-        }));
+            ["invocationDirectory"] = invocation
+        };
 
-        Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.FindNativeReports(
-            collection, [Fixture.Projects[0]], DiscoveryExpected(), CancellationToken.None));
-    }
-
-    [Fact]
-    public void AttachmentDiscoveryEnforcesTheEntryBudgetAcrossProjectsBeforeReturningSelection()
-    {
-        using var temp = TestDirectory.Create();
-        var collection = temp.CreateDirectory("collection");
-        var projects = new JsonArray();
-        for (var projectIndex = 0; projectIndex < Fixture.Projects.Length; projectIndex++)
+        void AssertOverBudget(string[] projects)
         {
-            var invocation = $"projects/project-{projectIndex}/collector-results/invocation";
-            var attachment = temp.CreateDirectory("collection/" + invocation + "/attachment");
-            for (var index = 0; index < 5999; index++)
-                File.WriteAllBytes(TestPathUtils.PathUnder(attachment, "diagnostic-" + index), []);
-            File.WriteAllText(TestPathUtils.PathUnder(attachment, "coverage.cobertura.xml"), Fixture.Report);
-            projects.Add(new JsonObject
-            {
-                ["project"] = Fixture.Projects[projectIndex],
-                ["exitCode"] = 0,
-                ["executionStatus"] = "completed",
-                ["coverageArtifactStatus"] = "produced",
-                ["invocationDirectory"] = invocation
-            });
+            var error = Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.FindNativeReports(
+                collection, projects, DiscoveryExpected(), CancellationToken.None));
+            Assert.Equal("Collector attachment discovery exceeds budget.", error.Message);
         }
-        WriteDiscoveryTimings(collection, projects, 2);
-        Assert.Throws<InvalidDataException>(() => CoverageFanInEngine.FindNativeReports(
-            collection, Fixture.Projects, DiscoveryExpected(), CancellationToken.None));
     }
 
     private static void WriteDiscoveryTimings(string collection, JsonArray projects, int count = 1) =>
@@ -480,60 +471,93 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
         return new(CoveragePolicyEncoding.ToElement(policy), CoveragePolicyEncoding.Digest(policy));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task IndexedOriginalsRetainBytesAndImportAcceptVerifyWithExplicitOrFallbackInventory(bool fallback)
+    [Fact]
+    public async Task IndexedOriginalsRetainBytesAndImportAcceptVerifyWithExplicitAndFallbackInventory()
     {
-        using var fixture = await source.CreateAsync(fallback);
+        using var fixture = await source.CreateAsync(includeFallback: true);
         await fixture.CapturePrimary();
         var inputs = NativeCoverageCaptureInputs.FromCollection(Path.GetDirectoryName(fixture.Timings)!,
             Fixture.Projects, checked((int)new CoverageOperationLimits().JsonBytes));
-        var request = fixture.NativeRequest() with { TimingsPath = inputs.TimingsPath, RawCoveragePaths = inputs.RawCoveragePaths };
-        var captured = await CoverageFanIn.CaptureAsync(request);
-        AssertSuccess(captured);
-        Assert.Equal(CoverageObservation.TrustedProducer, captured.Observation);
-        Assert.Equal(Fixture.PayloadNames.Append("generation.json").Order(StringComparer.Ordinal).ToArray(),
-            captured.Artifacts.Select(item => item.Role).Order(StringComparer.Ordinal).ToArray());
-        using var inventory = JsonDocument.Parse(File.ReadAllBytes(Path.Join(fixture.Native, "collector-inventory.json")));
-        Assert.Equal(1, inventory.RootElement.GetProperty("schemaVersion").GetInt32());
-        var reports = inventory.RootElement.GetProperty("reports").EnumerateArray().ToArray();
-        Assert.Equal(Fixture.Projects, reports.Select(item => item.GetProperty("project").GetString()).ToArray());
-        for (var index = 0; index < reports.Length; index++)
-        {
-            Assert.Equal(Fixture.Collector(index), reports[index].GetProperty("file").GetString());
-            Assert.Equal(File.ReadAllBytes(fixture.RawPaths[Fixture.Projects[index]]),
-                File.ReadAllBytes(Path.Join(fixture.Native, Fixture.Collector(index))));
-        }
-        Assert.Equal(File.ReadAllBytes(fixture.Timings), File.ReadAllBytes(Path.Join(fixture.Native, "timings.json")));
+        Assert.Equal(Fixture.Projects, fixture.Policy.TestProjects);
+        Assert.Collection(fixture.Policy.Supplements,
+            supplement => Assert.Equal(Fixture.Projects, supplement.TestProjects),
+            supplement => Assert.Null(supplement.TestProjects));
 
-        var transported = fixture.Transport();
-        var imported = await CoverageFanIn.CaptureAsync(fixture.Import(transported));
-        AssertSuccess(imported);
-        Assert.True(imported.Effects.Imported);
-        Assert.Equal(CoverageObservation.TrustedProducer, imported.Observation);
-        var replaced = await CoverageFanIn.CaptureAsync(fixture.Import(transported) with { OutputMode = CoverageOutputMode.ReplaceOwned });
-        AssertSuccess(replaced);
-        Assert.NotEqual(imported.Effects.Generation, replaced.Effects.Generation);
-        Assert.False(replaced.Effects.OutputCreated);
-        Assert.Equal(File.ReadAllBytes(Path.Join(transported, "manifest.json")), File.ReadAllBytes(Path.Join(fixture.Receiving, "manifest.json")));
-        AssertSuccess(await CoverageFanIn.ComposeAsync(fixture.Compose()));
-        var accepted = await CoverageFanIn.AcceptAsync(fixture.Accept());
+        var request = fixture.NativeRequest() with { TimingsPath = inputs.TimingsPath, RawCoveragePaths = inputs.RawCoveragePaths };
+        var receivingDirectories = new List<string>();
+        foreach (var supplement in fixture.Policy.Supplements)
+        {
+            var nativePath = TestPathUtils.PathUnder(fixture.Temp.Path, supplement.Id);
+            var captured = await CoverageFanIn.CaptureAsync(request with
+            {
+                ProducerId = supplement.Id,
+                OutputDirectory = nativePath
+            });
+            AssertSuccess(captured);
+            Assert.Equal(CoverageObservation.TrustedProducer, captured.Observation);
+            Assert.Equal(Fixture.PayloadNames.Append("generation.json").Order(StringComparer.Ordinal).ToArray(),
+                captured.Artifacts.Select(item => item.Role).Order(StringComparer.Ordinal).ToArray());
+
+            using var inventory = JsonDocument.Parse(File.ReadAllBytes(TestPathUtils.PathUnder(nativePath, "collector-inventory.json")));
+            Assert.Equal(1, inventory.RootElement.GetProperty("schemaVersion").GetInt32());
+            var reports = inventory.RootElement.GetProperty("reports").EnumerateArray().ToArray();
+            Assert.Equal(Fixture.Projects, reports.Select(item => item.GetProperty("project").GetString()).ToArray());
+            for (var index = 0; index < reports.Length; index++)
+            {
+                Assert.Equal(Fixture.Collector(index), reports[index].GetProperty("file").GetString());
+                Assert.Equal(File.ReadAllBytes(fixture.RawPaths[Fixture.Projects[index]]),
+                    File.ReadAllBytes(TestPathUtils.PathUnder(nativePath, Fixture.Collector(index))));
+            }
+            Assert.Equal(File.ReadAllBytes(fixture.Timings), File.ReadAllBytes(TestPathUtils.PathUnder(nativePath, "timings.json")));
+
+            var transported = fixture.Transport(nativePath);
+            var receivingPath = TestPathUtils.PathUnder(fixture.Temp.Path, "receiving-" + supplement.Id);
+            var importRequest = fixture.Import(transported) with
+            {
+                ProducerId = supplement.Id,
+                OutputDirectory = receivingPath
+            };
+            var imported = await CoverageFanIn.CaptureAsync(importRequest);
+            AssertSuccess(imported);
+            Assert.True(imported.Effects.Imported);
+            Assert.Equal(CoverageObservation.TrustedProducer, imported.Observation);
+            var replaced = await CoverageFanIn.CaptureAsync(importRequest with { OutputMode = CoverageOutputMode.ReplaceOwned });
+            AssertSuccess(replaced);
+            Assert.NotEqual(imported.Effects.Generation, replaced.Effects.Generation);
+            Assert.False(replaced.Effects.OutputCreated);
+            Assert.Equal(File.ReadAllBytes(TestPathUtils.PathUnder(transported, "manifest.json")),
+                File.ReadAllBytes(TestPathUtils.PathUnder(receivingPath, "manifest.json")));
+            receivingDirectories.Add(receivingPath);
+        }
+
+        var compose = fixture.Compose() with { SupplementaryCaptureDirectories = receivingDirectories };
+        var accept = fixture.Accept() with { SupplementaryCaptureDirectories = receivingDirectories };
+        var verify = fixture.Verify() with { SupplementaryCaptureDirectories = receivingDirectories };
+        AssertSuccess(await CoverageFanIn.ComposeAsync(compose));
+        var accepted = await CoverageFanIn.AcceptAsync(accept);
         AssertSuccess(accepted);
         Assert.True(accepted.Accepted);
         Assert.True(accepted.Verified);
         Assert.True(accepted.Effects.Imported);
         Assert.Equal("PatchAccepted", accepted.PatchOutcome);
-        var verified = await CoverageFanIn.VerifyAsync(fixture.Verify());
+        var verified = await CoverageFanIn.VerifyAsync(verify);
         AssertSuccess(verified);
         Assert.True(verified.Verified);
 
-        var original = File.ReadAllBytes(Path.Join(fixture.Receiving, Fixture.Collector(1)));
-        File.AppendAllText(Path.Join(fixture.Receiving, Fixture.Collector(1)), "\n<!-- changed after acceptance -->");
-        Assert.NotEqual(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.VerifyAsync(fixture.Verify())).Outcome);
-        Assert.True(File.Exists(Path.Join(fixture.Accepted, "acceptance.json")));
-        File.WriteAllBytes(Path.Join(fixture.Receiving, Fixture.Collector(1)), original);
-        AssertSuccess(await CoverageFanIn.VerifyAsync(fixture.Verify()));
+        foreach (var receivingPath in receivingDirectories)
+        {
+            var retainedCollector = TestPathUtils.PathUnder(receivingPath, Fixture.Collector(1));
+            var original = File.ReadAllBytes(retainedCollector);
+            File.AppendAllText(retainedCollector, "\n<!-- changed after acceptance -->");
+            Assert.NotEqual(CoverageOperationOutcome.Succeeded, (await CoverageFanIn.VerifyAsync(verify)).Outcome);
+            Assert.True(File.Exists(TestPathUtils.PathUnder(fixture.Accepted, "acceptance.json")));
+            File.WriteAllBytes(retainedCollector, original);
+            Assert.Equal(original, File.ReadAllBytes(retainedCollector));
+        }
+
+        // Both producer mutations were rejected independently. One clean verification after both exact restores
+        // proves the accepted composition remains valid without repeating the same full verification pass.
+        AssertSuccess(await CoverageFanIn.VerifyAsync(verify));
     }
 
     [Theory]
@@ -710,24 +734,36 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
         Assert.False(Directory.Exists(fixture.Receiving));
     }
 
-    [Theory]
-    [InlineData("changed-raw")]
-    [InlineData("changed-projection")]
-    [InlineData("duplicate-project")]
-    public async Task InvalidImportedReplacementPreservesThePriorOwnedGeneration(string fault)
+    [Fact]
+    public async Task InvalidImportedReplacementsPreserveThePriorOwnedGeneration()
     {
         using var fixture = await source.CreateImportAsync();
-        var transported = fixture.Transport();
-        AssertSuccess(await CoverageFanIn.CaptureAsync(fixture.Import(transported)));
+        var clean = fixture.Transport();
+        var imported = await CoverageFanIn.CaptureAsync(fixture.Import(clean));
+        AssertSuccess(imported);
+        Assert.True(imported.Effects.Imported);
         var before = Snapshot(fixture.Receiving);
-        Mutate(transported, fault);
-        RefreshHashes(transported);
 
-        var result = await CoverageFanIn.CaptureAsync(fixture.Import(transported) with { OutputMode = CoverageOutputMode.ReplaceOwned });
+        // Each attempt must leave exactly the same generation for the next one. Make a fresh
+        // transport per fault so that the first rejection cannot mask a later corruption.
+        foreach (var fault in new[] { "changed-raw", "changed-projection", "duplicate-project" })
+        {
+            var damaged = fixture.Transport();
+            Mutate(damaged, fault);
+            RefreshHashes(damaged);
 
-        Assert.NotEqual(CoverageOperationOutcome.Succeeded, result.Outcome);
-        Assert.False(result.Effects.GenerationCommitted);
-        Assert.Equal(before, Snapshot(fixture.Receiving));
+            var result = await CoverageFanIn.CaptureAsync(fixture.Import(damaged) with { OutputMode = CoverageOutputMode.ReplaceOwned });
+
+            Assert.True(result.Outcome != CoverageOperationOutcome.Succeeded, fault);
+            Assert.False(result.Effects.GenerationCommitted, fault);
+            Assert.Equal(before, Snapshot(fixture.Receiving));
+        }
+
+        // Check the receiver still admits a valid replacement, including its ownership marker.
+        var replaced = await CoverageFanIn.CaptureAsync(fixture.Import(clean) with { OutputMode = CoverageOutputMode.ReplaceOwned });
+        AssertSuccess(replaced);
+        Assert.True(replaced.Effects.Imported);
+        Assert.NotEqual(imported.Effects.Generation, replaced.Effects.Generation);
     }
 
     private static void Mutate(string directory, string fault)
@@ -812,8 +848,8 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
         }
 
         /// <summary>Creates private producer inputs against the same unmodified source history.</summary>
-        /// <param name="fallback">Omit the supplement inventory to exercise the primary inventory fallback.</param>
-        internal Task<Fixture> CreateAsync(bool fallback = false) => Fixture.CreateProducerAsync(this, fallback);
+        /// <param name="includeFallback">Add a second producer that inherits the primary project inventory.</param>
+        internal Task<Fixture> CreateAsync(bool includeFallback = false) => Fixture.CreateProducerAsync(this, includeFallback);
 
         private async Task<Fixture> CaptureAsync() =>
             await CoverageFanInFixture.PrepareAsync(await CreateAsync(), async producer =>
@@ -868,14 +904,19 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
         internal static string Collector(int index) => "collector-" + index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) + ".cobertura.xml";
 
         /// <summary>Shares the source identity but never the capture request or producer output.</summary>
-        internal static async Task<Fixture> CreateProducerAsync(NativeInputs inputs, bool fallback)
+        /// <remarks>With <paramref name="includeFallback"/>, two producers on this host use the same
+        /// raw inputs and primary capture. Each has its own native, transport and receiving directories.</remarks>
+        internal static async Task<Fixture> CreateProducerAsync(NativeInputs inputs, bool includeFallback)
         {
             var identity = await inputs.IdentityAsync();
+            var explicitInventory = new CoverageSupplement("native", CurrentPlatform, "FullyQualifiedName~Consumer.", Projects);
             return await PrepareAsync(new Fixture(inputs.Repository), row =>
             {
                 row.Policy = new(identity,
                     new("local", "native-collection-tests", Guid.NewGuid().ToString("N"), 1), Projects,
-                    [new("native", CurrentPlatform, "FullyQualifiedName~Consumer.", fallback ? null : Projects)],
+                    includeFallback
+                        ? [explicitInventory, explicitInventory with { Id = "native-fallback", TestProjects = null }]
+                        : [explicitInventory],
                     new(CoverageGateMode.AggregateAndPatch, DiffBase: inputs.BaseCommit));
                 row.WriteInputs();
                 return Task.CompletedTask;
@@ -932,10 +973,13 @@ public sealed class CoverageFanInNativeCollectionTests(CoverageFanInNativeCollec
         internal CoverageComposeRequest Compose() => new(Policy, Repository, Primary, [Receiving], Composed);
         internal CoverageAcceptRequest Accept() => new(Policy, Repository, Primary, [Receiving], Composed, Accepted);
         internal CoverageVerifyRequest Verify() => new(Policy, Repository, Primary, [Receiving], Composed, Accepted);
-        internal string Transport()
+        /// <summary>Copies a native bundle into a new private portable-input directory.</summary>
+        /// <param name="sourceDirectory">The bundle to copy, or null to use this fixture's native capture.</param>
+        /// <returns>The private transport directory containing a byte-for-byte bundle copy.</returns>
+        internal string Transport(string? sourceDirectory = null)
         {
             var path = Temp.CreateDirectory("transport-" + Guid.NewGuid().ToString("N"));
-            foreach (var item in Directory.EnumerateFiles(_original ?? Native).Where(item =>
+            foreach (var item in Directory.EnumerateFiles(sourceDirectory ?? _original ?? Native).Where(item =>
                 !Path.GetFileName(item).StartsWith('.') && Path.GetFileName(item) != "generation.json"))
                 File.Copy(item, TestPathUtils.PathUnder(path, Path.GetFileName(item)));
             return path;
