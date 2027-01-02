@@ -889,6 +889,49 @@ public sealed class RepositoryEvidenceWorkflowTests : IDisposable
     }
 
     [Fact]
+    public void Report_RedactsEmptyAndOversizedRuleIdsButKeepsTheMaximumLength()
+    {
+        var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
+        var longest = "native:v2.0+linux-x64/report_id".PadRight(128, 'a');
+        var report = new RepositoryEvidenceReport("native", plan, ["", longest, longest + "b"]);
+
+        Assert.Contains($"Matched policy rules: `[redacted]`, `{longest}`, `[redacted]`\n", report.PlanDetails);
+    }
+
+    [Fact]
+    public async Task Report_VerifiedStageWithoutABoundManifestCannotPublishSuccess()
+    {
+        var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
+        var report = new RepositoryEvidenceReport("native", plan, plan.MatchedRuleIds) { Stage = VerificationStage.Verified };
+        var github = NewPath("step-output");
+
+        await report.PublishAsync(github, summaryPath: null);
+
+        var output = await File.ReadAllTextAsync(github);
+        Assert.StartsWith("rejected_report<<END_EVIDENCE\n", output);
+        Assert.Contains("Verification did not establish a claim", output);
+        Assert.DoesNotContain("Manifest execution", output);
+    }
+
+    [Fact]
+    public async Task Report_CancellationAfterBindingCannotPublishACompleteClaim()
+    {
+        var evidence = await CreateSyntheticEvidenceAsync();
+        var report = new RepositoryEvidenceReport("native", evidence.Plan, evidence.Plan.MatchedRuleIds);
+        report.RecordBoundManifest(evidence.Manifest);
+        report.Stage = VerificationStage.Cancelled;
+        var github = NewPath("step-output");
+
+        await report.PublishAsync(github, summaryPath: null);
+
+        var output = await File.ReadAllTextAsync(github);
+        Assert.StartsWith("rejected_report<<END_EVIDENCE\n", output);
+        Assert.Contains("Verification was cancelled", output);
+        Assert.Contains(evidence.Manifest.ManifestDigest, output);
+        Assert.DoesNotContain("TargetedComplete", output);
+    }
+
+    [Fact]
     public void Report_BoundsLongListsAndOmitsFreeFormPolicyText()
     {
         var plan = RepositoryEvidenceWorkflow.ResolveScope(ReadCheckedInPolicy(), [new NormalizedDiffPath(StoragePath)], "native");
